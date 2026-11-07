@@ -473,7 +473,7 @@ void dump() {
         std::fprintf(stderr, "\n");
     }
     for (const auto &[id, s] : g_semas)
-        if (!s.waiters.empty()) std::fprintf(stderr, "[sema] %d count %d waiters %zu\n", id, s.count, s.waiters.size());
+        if (!s.waiters.empty()) std::fprintf(stderr, "[sema] %d count %d waiters %llu\n", id, s.count, static_cast<unsigned long long>(s.waiters.size()));
 }
 
 void handle_syscall(Cpu &c, std::uint32_t pc) {

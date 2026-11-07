@@ -356,7 +356,7 @@ bool save_state(const std::string &path) {
         std::ofstream out(path, std::ios::binary);
         out.write(reinterpret_cast<const char *>(w.out.data()), static_cast<std::streamsize>(w.out.size()));
         if (!out) throw std::runtime_error("cannot write " + path);
-        std::fprintf(stderr, "[state] saved frame %llu to %s (%zu KB)\n", static_cast<unsigned long long>(g_frames), path.c_str(), w.out.size() >> 10);
+        std::fprintf(stderr, "[state] saved frame %llu to %s (%llu KB)\n", static_cast<unsigned long long>(g_frames), path.c_str(), static_cast<unsigned long long>(w.out.size() >> 10));
         return true;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[state] cannot save: %s\n", e.what());

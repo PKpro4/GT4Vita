@@ -632,7 +632,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
             static const char *trace = std::getenv("PS2_TRACE_IPU");
             static std::uint64_t traced = 0, from = trace ? std::strtoull(trace, nullptr, 10) : 0;
             if (trace && ++traced >= from && traced < from + 200000)
-                std::fprintf(stderr, "[ipu] cmd 0x%08X -> result %08X ctrl %08X bit %zu next %08X%08X\n", v, g_result, g_ctrl, g_bit,
+                std::fprintf(stderr, "[ipu] cmd 0x%08X -> result %08X ctrl %08X bit %llu next %08X%08X\n", v, g_result, g_ctrl, static_cast<unsigned long long>(g_bit),
                              bits_at(g_bit, 32), bits_at(g_bit + 32, 32));
         }
         break;
@@ -678,9 +678,9 @@ void stats() {
     std::fprintf(stderr, "[ipu] commands:");
     for (int i = 0; i < 16; ++i)
         if (g_commands[i]) std::fprintf(stderr, " %X:%llu", i, static_cast<unsigned long long>(g_commands[i]));
-    std::fprintf(stderr, " stalls %llu out %llu qwords, busy %d decoding %d cmd 0x%08X in %zu bytes bit %zu out %zu\n",
+    std::fprintf(stderr, " stalls %llu out %llu qwords, busy %d decoding %d cmd 0x%08X in %llu bytes bit %llu out %llu\n",
                  static_cast<unsigned long long>(g_stalls), static_cast<unsigned long long>(g_out_qwords), g_busy, g_decoding, g_command,
-                 g_in.size(), g_bit, g_out.size() - g_out_pos);
+                 static_cast<unsigned long long>(g_in.size()), static_cast<unsigned long long>(g_bit), static_cast<unsigned long long>(g_out.size() - g_out_pos));
 }
 
 }

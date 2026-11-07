@@ -1157,7 +1157,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
             if (delta > 2) ++differ;
             worst = std::max(worst, delta);
         }
-        std::fprintf(stderr, "[gs] gpu differs in %zu of %zu pixels (max %d)\n", differ, rgba.size(), worst);
+        std::fprintf(stderr, "[gs] gpu differs in %llu of %llu pixels (max %d)\n", static_cast<unsigned long long>(differ), static_cast<unsigned long long>(rgba.size()), worst);
         if (std::strcmp(std::getenv("PS2_GS_COMPARE"), "show") == 0) rgba.swap(g_gpu_frame);
     }
 #endif

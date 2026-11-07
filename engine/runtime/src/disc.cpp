@@ -81,7 +81,7 @@ bool open(const std::string &path) {
         }
     }
     if (parts.empty()) return false;
-    if (parts.size() > 1) std::fprintf(stderr, "[disc] %s is split into %zu parts\n", path.c_str(), parts.size());
+    if (parts.size() > 1) std::fprintf(stderr, "[disc] %s is split into %llu parts\n", path.c_str(), static_cast<unsigned long long>(parts.size()));
     return open(path, parts.back().start + parts.back().size, [parts](std::uint64_t offset, void *out, std::size_t bytes) {
         std::size_t done = 0;
         for (const Part &p : parts) {
@@ -113,7 +113,7 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
             break;
         }
     }
-    std::fprintf(stderr, "[disc] %s: %zu files, %llu sectors, layer 1 at %u\n", name.c_str(), g_index.size(),
+    std::fprintf(stderr, "[disc] %s: %llu files, %llu sectors, layer 1 at %u\n", name.c_str(), static_cast<unsigned long long>(g_index.size()),
                  static_cast<unsigned long long>(g_size / kSector), g_layer1);
     return true;
 }

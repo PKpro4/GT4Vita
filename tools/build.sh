@@ -48,6 +48,11 @@ esac
 build=$engine/build/$dir
 cmake -S "$engine" -B "$build" "${common[@]}" "${flags[@]}" > /dev/null
 if [ "$target" = vita ]; then
+    # The Vita's newlib has no C99 printf length modifiers (z, j, t, hh): it prints them as
+    # text and skips the argument, so a later %s reads a number and crashes (PORT_NOTES).
+    if grep -rn -E '%[-+ #0-9.*]*(z|j|t|hh)[diouxXn]' "$engine/host" "$engine/runtime" | grep -v host/profile.cpp; then
+        echo "the printf formats above crash on the Vita; use %llu and a cast" >&2; exit 1
+    fi
     ninja -C "$build" GT4Vita.vpk
     "$VITASDK/bin/arm-vita-eabi-size" "$build/ps2run"
     echo "built $build/GT4Vita.vpk"

@@ -35,7 +35,7 @@ honestly).
 | 0 Recon | **done**; the owner said go and accepted D1–D4 | 2026-11-07 |
 | 1 Linux baseline | **done**; the owner said "go phase 2" | 2026-11-07 |
 | 2 Portability | **done**; the owner said "continue" (go for Phase 3) | 2026-11-07 |
-| 3 Vita bring-up | **in progress**: VPK builds, waiting for the first hardware test | 2026-11-07 |
+| 3 Vita bring-up | **in progress**: boots on hardware and reaches the title menu (about 10 min); input at the menu not yet confirmed | 2026-11-07 |
 
 ## Phase 3: Vita bring-up (in progress)
 
@@ -55,7 +55,10 @@ Phase 2 report, which recommended it): the Vita makes `core.elf` from the ISO it
     `[speed]` line every 5 s gives the emulated frame, fps and free memory.
   - `options.txt`: `KEY=VALUE` lines set the `PS2_*` switches, lines starting with `-` are
     runner arguments. A default is written at the first launch: one thread, software GS
-    with `PS2_DRAW_EVERY=60`, and the press schedule from a blank card to the title menu.
+    with `PS2_DRAW_EVERY=60`.
+  - While `card.ps2` does not exist, the app adds the press schedule from a blank card to
+    the title menu (below). A card with the save skips those dialogs, so the presses would
+    land on other screens; from the second launch the pad is the owner's.
   - `gt4.iso` (the owner copies it; `GT4_ISO=` in options.txt to use another path),
     `core.elf` (made from the disc's CORE.GT4 at the first launch), `card.ps2`.
   - On a FAT32 card (no file of 4 GB or more) the ISO is split into `gt4.iso.0`,
@@ -93,8 +96,7 @@ frame on the way to the title: a snapshot every 20–33 s and 25–40 minutes to
 2. With VitaShell (USB mode or FTP): create `ux0:data/gt4vita/`, copy the ISO there as
    `gt4.iso` (exFAT) or as the split parts `gt4.iso.0/.1/.2` (FAT32), copy `GT4Vita.vpk` to
    `ux0:Homebrew/` and install it (X on the file). Done for the owner on 2026-11-07 over USB:
-   the VPK was read back identical; the read-back check of the parts was cut off by the
-   disconnect and is still to do.
+   the VPK was read back identical, and the parts were checked by SHA-256 after test 1.
 3. Start GT4Vita from LiveArea with the charger connected and leave it. Snapshots should
    follow the Sony logo, name entry ("L"), card dialogs and the introduction, then the
    title menu. At the menu, try the D-pad and X (hold each for about a second).
@@ -104,6 +106,35 @@ frame on the way to the title: a snapshot every 20–33 s and 25–40 minutes to
 What the log answers: whether the 46 MB executable loads at all (`[vita] GT4Vita start` line
 with free memory), whether 64-bit disc reads work (`[disc] ... layer 1 at 1317040`), CORE
 extraction (`[core] CORE.GT4: 2 segments`), and the real speed (`[speed]` lines).
+
+### Hardware test 1 (2026-11-07, owner's Vita, FAT32 256 GB card, VitaGrafix plugin loaded)
+
+- **Launch 1 crashed** (C2 error; data abort). It wrote options.txt, made `core.elf` from the
+  ISO in about 2 s (6,123,004 bytes, identical to the PC's), then faulted in `strlen` under
+  `fprintf` in `extract_gt4_core`. Cause: the Vita's newlib has no C99 length modifiers.
+  It printed `%zu` as the text "zu" and skipped the argument, so the following `%s` read
+  the entry address as a string. The log shows the same thing harmlessly ("split into zu
+  parts"). Fixed: every `%zu` in Vita-built code is now `%llu` with a cast (`ll` works),
+  and `tools/build.sh vita` refuses `z`/`j`/`t`/`hh` formats. Found from
+  `ux0:data/psp2core-*.psp2dmp` with a small standard-library reader of the dump
+  (layout from xyzz/vita-parse-core) plus `arm-vita-eabi-addr2line`.
+- **Launch 2 ran:** boot, Sony screens, name entry, card format and save, introduction and
+  opening movie, all through the press schedule, with sound. The log reached frame 4043
+  (title menu) after **580 s** and ran on to frame 4654 (12.3 min in all).
+- Memory: 147.0 MB user memory free at start (after 46 MB code, 40.8 MB bss, 128 MB heap),
+  134 MB free while running, flat. CDRAM 112 MB free.
+- Speed (measured, `[speed]` every 5 s): 3–12 emulated fps on the way to the title, mostly
+  4–10; **about 3.5 fps at the title menu** (2.3–3.8), including the snapshot every 60
+  frames. Average to the title: 143 ms per frame, 6.6× this PC (21.8 ms), against my
+  15–25× estimate. The windows that hold a snapshot run at about half the rate of the
+  others, so one software-GS frame costs very roughly 1–1.5 s on the Vita.
+- Owner: "very laggy, sound works but very rough"; "0fps but loads and somehow made a
+  save". The save is the press schedule's card format and system data. Sound plays at
+  game speed (6–20% of real time), so it comes in bursts.
+- Read back from the card after the run: the three ISO parts together give the ISO's
+  SHA-256 (`e4d22e96…`), and the Vita's `core.elf` has the PC's MD5.
+- The `CPU`, `GPU` and `RAM` fields of the `[speed]` line are meaningless on the Vita (no
+  getrusage); `free` is the real figure.
 
 ## Phase 2: portability (`engine/` = ps2-web-recomp `e026b9713240` + GT4Vita commits)
 

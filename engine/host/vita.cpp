@@ -33,13 +33,10 @@ namespace {
 
 const std::string kDir = "ux0:data/gt4vita";
 
-// Written when options.txt is missing. The presses take a blank memory card through the
-// first-run dialogs (name "L", card format, introduction), skip the opening movie and stop
-// at the title menu (Arcade Mode / Gran Turismo Mode, from about frame 4100); after that
-// the pad is yours. Frame numbers are emulated frames, so they hold at any speed.
+// Written when options.txt is missing.
 const char kDefaultOptions[] =
-    "# GT4Vita options. KEY=VALUE sets a switch, lines starting with - are runner arguments.\n"
-    "# Delete this file to get the defaults back.\n"
+    "# GT4Vita options. KEY=VALUE sets a switch, lines starting with - are runner arguments\n"
+    "# (for example --press 5000:cross). Delete this file to get the defaults back.\n"
     "\n"
     "# One thread (the threaded mode is not tested on the Vita yet).\n"
     "PS2_ONE_THREAD=1\n"
@@ -47,13 +44,18 @@ const char kDefaultOptions[] =
     "# emulated second. PS2_GS=none draws nothing (fastest, black screen).\n"
     "PS2_GS=cpu\n"
     "PS2_DRAW_EVERY=60\n"
-    "# GT4_ISO=ux0:data/gt4vita/gt4.iso\n"
-    "\n"
-    "--press 300:start\n--press 600:cross\n--press 720:left\n--press 760:cross\n--press 800:right\n"
-    "--press 840:cross\n--press 960:cross\n--press 1150:cross\n--press 1350:cross\n--press 1450:right\n"
-    "--press 1500:cross\n--press 1750:cross\n--press 2000:cross\n--press 2250:cross\n--press 2500:cross\n"
-    "--press 2700:cross\n--press 2900:cross\n--press 3100:cross\n--press 3300:cross\n--press 3820:cross\n"
-    "--press 3940:cross\n--press 4060:cross\n";
+    "# GT4_ISO=ux0:data/gt4vita/gt4.iso\n";
+
+// Pressed only while card.ps2 does not exist yet: they take a blank card through the
+// first-run dialogs (name "L", card format, introduction), skip the opening movie and stop
+// at the title menu (Arcade Mode / Gran Turismo Mode, from about frame 4100); after that the
+// pad is yours. A card with the save on it skips those dialogs, so the same frames would
+// land on other screens. Frame numbers are emulated frames, so they hold at any speed.
+const char *const kFirstRunPresses[] = {
+    "300:start",  "600:cross",  "720:left",   "760:cross",  "800:right",  "840:cross",  "960:cross",
+    "1150:cross", "1350:cross", "1450:right", "1500:cross", "1750:cross", "2000:cross", "2250:cross",
+    "2500:cross", "2700:cross", "2900:cross", "3100:cross", "3300:cross", "3820:cross", "3940:cross",
+    "4060:cross"};
 
 std::vector<std::string> g_args;
 std::vector<char *> g_argv;
@@ -112,7 +114,13 @@ void vita_setup(int &argc, char **&argv) {
         }
     }
     const char *iso = std::getenv("GT4_ISO");
-    g_args = {"ps2run", kDir + "/core.elf", "--extract-core", "--disc", iso ? iso : kDir + "/gt4.iso", "--memcard", kDir + "/card.ps2", "--window"};
+    const std::string card = kDir + "/card.ps2";
+    g_args = {"ps2run", kDir + "/core.elf", "--extract-core", "--disc", iso ? iso : kDir + "/gt4.iso", "--memcard", card, "--window"};
+    SceIoStat stat;
+    if (sceIoGetstat(card.c_str(), &stat) < 0) {
+        std::fprintf(stderr, "[vita] new memory card: pressing through the first-run screens\n");
+        for (const char *press : kFirstRunPresses) g_args.insert(g_args.end(), {"--press", press});
+    }
     g_args.insert(g_args.end(), extra.begin(), extra.end());
     std::string joined;
     for (const std::string &a : g_args) joined += " " + a;

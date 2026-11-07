@@ -796,7 +796,7 @@ void pump() {
             ++it;
         }
     }
-    if (g_options.trace_iop_hle && !g_outgoing.empty() && !g_processed) std::fprintf(stderr, "[sif] %zu packets wait for the EE\n", g_outgoing.size());
+    if (g_options.trace_iop_hle && !g_outgoing.empty() && !g_processed) std::fprintf(stderr, "[sif] %llu packets wait for the EE\n", static_cast<unsigned long long>(g_outgoing.size()));
     if (!g_processed || g_outgoing.empty() || !g_ee_recv) return;
     if (g_options.trace_iop_modules) {
         std::uint32_t cid;
@@ -832,9 +832,9 @@ void register_hle_server(std::uint32_t id, HleServer server) {
 void dump() {
     for (const auto &[id, c] : g_held_calls) std::fprintf(stderr, "[sif] call to 0x%08X fn %u is waiting for its reply\n", id, c.rpc_number);
     for (const auto &[queue, list] : g_requests)
-        if (!list.empty()) std::fprintf(stderr, "[sif] queue 0x%08X has %zu requests\n", queue, list.size());
+        if (!list.empty()) std::fprintf(stderr, "[sif] queue 0x%08X has %llu requests\n", queue, static_cast<unsigned long long>(list.size()));
     for (const auto &[id, b] : g_binds) std::fprintf(stderr, "[sif] bind to 0x%08X is waiting\n", id);
-    std::fprintf(stderr, "[sif] %zu packets wait for the EE (processed %d)\n", g_outgoing.size(), g_processed ? 1 : 0);
+    std::fprintf(stderr, "[sif] %llu packets wait for the EE (processed %d)\n", static_cast<unsigned long long>(g_outgoing.size()), g_processed ? 1 : 0);
 }
 
 void complete_call(std::uint32_t id) {

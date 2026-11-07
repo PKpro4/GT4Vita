@@ -837,11 +837,11 @@ void check_jit(ProgramFn compiled, ProgramFn jit) {
             int vf = -1;
             for (int i = 0; i < 32 && vf < 0; ++i)
                 if (std::memcmp(&after.vf[i], &g_vu1.vf[i], 16) != 0) vf = i;
-            std::fprintf(stderr, "[jit] mismatch at tpc 0x%X escape %lld/%lld: vf%d acc %d vi %d q/p/i/r %d flags %d mem %d kicks %zu/%zu\n", before.tpc, static_cast<long long>(jit_escape), static_cast<long long>(escape), vf,
+            std::fprintf(stderr, "[jit] mismatch at tpc 0x%X escape %lld/%lld: vf%d acc %d vi %d q/p/i/r %d flags %d mem %d kicks %llu/%llu\n", before.tpc, static_cast<long long>(jit_escape), static_cast<long long>(escape), vf,
                          std::memcmp(&after.acc, &g_vu1.acc, 16) != 0, std::memcmp(after.vi, g_vu1.vi, sizeof after.vi) != 0,
                          after.q != g_vu1.q || after.p != g_vu1.p || after.i != g_vu1.i || after.r != g_vu1.r,
                          after.mac != g_vu1.mac || after.status != g_vu1.status || after.clip != g_vu1.clip,
-                         std::memcmp(jit_mem, g_vu1_mem, sizeof jit_mem) != 0, jit_kicks.size(), kicks.size());
+                         std::memcmp(jit_mem, g_vu1_mem, sizeof jit_mem) != 0, static_cast<unsigned long long>(jit_kicks.size()), static_cast<unsigned long long>(kicks.size()));
         }
     }
     if (calls % 2000 == 0)

@@ -199,7 +199,7 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
     };
     const std::uint8_t cmd = in[1];
     static const bool trace = std::getenv("PS2_TRACE_MC") != nullptr;
-    if (trace) std::fprintf(stderr, "[mc] cmd %02X in %zu out %zu page %zu\n", cmd, in.size(), n, c.address / kPageBytes);
+    if (trace) std::fprintf(stderr, "[mc] cmd %02X in %llu out %llu page %llu\n", cmd, static_cast<unsigned long long>(in.size()), static_cast<unsigned long long>(n), static_cast<unsigned long long>(c.address / kPageBytes));
     switch (cmd) {
     case 0x21: case 0x22: case 0x23: {
         const std::uint32_t page = in.size() > 5 ? static_cast<std::uint32_t>(in[2] | (in[3] << 8) | (in[4] << 16) | (in[5] << 24)) : 0u;

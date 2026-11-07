@@ -122,6 +122,6 @@ bool extract_gt4_core(const std::string &elf_path) {
     const bool written = out && std::fwrite(elf.data(), 1, elf.size(), out) == elf.size();
     if (out && std::fclose(out) != 0) return fail("cannot finish writing the ELF");
     if (!written) return fail("cannot write the ELF");
-    std::fprintf(stderr, "[core] CORE.GT4: %zu segments, entry 0x%08X -> %s\n", segments.size(), entry, elf_path.c_str());
+    std::fprintf(stderr, "[core] CORE.GT4: %llu segments, entry 0x%08X -> %s\n", static_cast<unsigned long long>(segments.size()), entry, elf_path.c_str());
     return true;
 }
