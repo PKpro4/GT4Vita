@@ -1,0 +1,5 @@
+#!/bin/sh
+# ninja with a job cap for this 7.6 GB machine (JOBS, default 6). It must live
+# at a stable path: CMake caches the ninja it was configured with and calls it
+# again whenever it re-runs (e.g. when new generated sources appear).
+exec /usr/bin/ninja -j"${JOBS:-6}" "$@"

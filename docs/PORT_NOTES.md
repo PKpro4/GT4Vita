@@ -33,7 +33,72 @@ honestly).
 | Phase | State | Date |
 |---|---|---|
 | 0 Recon | **done**; the owner said go and accepted D1–D4 | 2026-11-07 |
-| 1 Linux baseline | **in progress** | 2026-11-07 |
+| 1 Linux baseline | **done**, report delivered, waiting for go/no-go | 2026-11-07 |
+| 2 Portability | not started | |
+
+## Phase 1: Linux baseline (ps2-web-recomp `e026b9713240`, upstream code unchanged)
+
+How to reproduce (all game-derived output stays in `upstream/ps2-web-recomp/{games,generated,build}`,
+gitignored there and here):
+
+- `tools/baseline_linux.sh` runs upstream `scripts/port.sh gt4 ~/isos/gt4.iso --native-only`.
+  Workarounds for this machine only: `tools/host-clang++` (D5) and `tools/bin/ninja` (a `-j6`
+  cap; it needs a stable path because CMake caches it).
+- Upstream's default exploring input presses only Cross. GT4's first-run name entry needs a
+  letter plus Enter, so that run never left the name screen and recorded no VU1 programs.
+  The second run passed the race input schedule through upstream's own `--press`/`--frames`
+  options: blank card → name "L" → format → intro → Arcade → Single Race → Nürburgring
+  Nordschleife → Ford Ka '01 → race. The schedule is in the session notes below.
+  That run recorded 86 VU1 programs (14 of them jump targets) and found 0 new code entry
+  points.
+- Save states and cards are in `games/gt4/p1/`: `name_entry.state` (frame 700),
+  `intro.state` + `card_intro.ps2` (3790), `carsel.state` + `card_carsel.ps2` (4980),
+  `race.state` + `card_race.ps2` (6600, mid-race). States are only valid for this build.
+- `tools/measure_linux.sh <state> <card> [frames] [hold]` uses upstream `bench.sh`'s method
+  (PS2_TIME, then the PS2_PROFILE sampler) plus held input. It also splits VU1 AOT code out
+  of upstream's "game code" group.
+- Windowed FPS: `LD_PRELOAD` of `tools/title_to_stderr.c` (prints the runner's title stats)
+  with `SDL_AUDIODRIVER=disk` (silent, real-time paced).
+
+Verified on this machine (frame dumps, logs, measurements; no human play yet):
+- IOP reboot with IOPRP300, and all 22 IRX modules from the disc load. No BIOS file needed.
+- Memory card: format, game data creation, "Save successful", autosave notice.
+- Name entry, intro dialogs, the opening movie (IPU/MPEG-2), title, Arcade menus, track and
+  car selection.
+- A race with 5 AI cars, 3D track, cars and HUD rendered correctly by eye.
+- Audio is produced: 48 kHz stereo, RMS 2,364 over a race (it has gaps when the
+  emulation is too slow).
+
+Not verified: listening quality, keyboard/pad input in the window, GT Mode, license tests,
+replays, long sessions.
+
+| Measurement (i5-8250U, UHD 620) | Value |
+|---|---|
+| Translation (eerecomp) | 9 s → 328 units, 1,742,470 lines, 87 MB C++ |
+| Full native build, -j6 | 963 s; peak system RAM used 2.2 GB; about 190 MB per clang job. Incremental (VU1 units): 47 s |
+| Binary | `ps2run` 67.7 MB. Translated EE code is 49.6 MB of x86-64 text; runtime 1.1 MB; wgpu-native 9.2 MB |
+| Headless, single thread, ms/frame | 2D menu **5.9**; car selection **9.6**; race **81.7** |
+| Race profile split | VU1 AOT 29.9%, GS 19.0%, outside the binary (libc, Mesa) 17.1%, runtime plumbing (VIF/DMA/dispatch) 15.4%, **EE game code 9.6%**, VU runtime 4.9%, IOP 3.0% |
+| VU1 interpreter vs AOT | the same race segment ran about 2.4× slower with the interpreter |
+| Windowed (threads) | menus **60 fps** at about 0.9 cores. Race **14–22 fps** (mostly 16–20) at 1.6–2.2 cores; GPU 1–2% busy; the GS thread is never idle and is the critical path |
+| Memory | headless race peak RSS 275 MiB; windowed 334–353 MiB (includes wgpu/Mesa) |
+| Disk | games/ 559 MB (states and dumps), generated/ 89 MB, build/ 230 MB |
+
+So the unchanged base is **not full speed in races on this laptop**: about 30%, running in
+slow motion. GT4Recomp's published numbers suggest its optimized fork needs roughly 3–5×
+less CPU per frame (different scene, rough comparison).
+
+Vita implication (estimate): the race costs 81.7 ms of work on one i5-8250U core. Even if one
+A9 at 444 MHz were only 10× slower (15–30× is more likely), that is ≥ 817 ms of work per
+16.7 ms frame. Spread perfectly over 3 cores that is ≥ 270 ms, so **≤ 6% speed (realistic
+2–4%)**. Menus at 5.9–9.6 ms would be 60–290 ms, so 6–28% speed. Phase 3's "reaches menus" is
+reachable in slow motion. Races are not playable on this path.
+
+Race input schedule (absolute frames from boot, blank card): `300:start 600:cross
+720:left 760:cross 800:right 840:cross 960:cross 1150:cross 1350:cross 1450:right
+1500:cross`, then `:cross` at 1750 2000 2250 2500 2700 2900 3100 3300 3820 3940 4060 4180
+4300 4420 4540 4660 5000 5120 5240 5360 5480 5600 5720 5840 5960 6080 6300 6500 6700 6900
+7100.
 
 ## The owner's disc (verified 2026-11-07, read-only)
 
@@ -176,7 +241,9 @@ Native floats would desync license-test demos recorded on the PS2.
 
 ## Risks (ranked)
 
-1. **Race performance on the recomp path** (estimate above). Phases 1–3 are reachable.
+1. **Race performance on the recomp path.** Phase 1 measured 81.7 ms/frame single-thread
+   on the laptop and 14–22 fps windowed, which projects to 2–6% speed on the Vita. Phases
+   1–3 are reachable.
    Phase 5's "stable framerate in races" is very likely **not** reachable unless most of
    the race loop runs as native code (decomp-derived) and VU1/GS are replaced by a native
    GXM renderer. That is research-level work.
