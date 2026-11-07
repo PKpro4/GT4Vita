@@ -35,9 +35,9 @@ honestly).
 | 0 Recon | **done**; the owner said go and accepted D1–D4 | 2026-11-07 |
 | 1 Linux baseline | **done**; the owner said "go phase 2" | 2026-11-07 |
 | 2 Portability | **done**; the owner said "continue" (go for Phase 3) | 2026-11-07 |
-| 3 Vita bring-up | **in progress**: boots on hardware and reaches the title menu (about 10 min); input at the menu not yet confirmed | 2026-11-07 |
+| 3 Vita bring-up | **done, report given**: boots on hardware, menus, input and a race work; race about 1 fps. Waiting for "go" | 2026-11-07 |
 
-## Phase 3: Vita bring-up (in progress)
+## Phase 3: Vita bring-up (done 2026-11-07, waiting for go)
 
 Goal: boots on the Vita, reads the owner's ISO from ux0:, reaches the menus with a minimal
 renderer and logs to ux0:data. Decided at the start (the owner said "continue" after the
@@ -135,6 +135,55 @@ extraction (`[core] CORE.GT4: 2 segments`), and the real speed (`[speed]` lines)
   SHA-256 (`e4d22e96…`), and the Vita's `core.elf` has the PC's MD5.
 - The `CPU`, `GPU` and `RAM` fields of the `[speed]` line are meaningless on the Vita (no
   getrusage); `free` is the real figure.
+
+### Hardware test 2 (2026-11-07, card with the save, owner pressing the buttons)
+
+- New build (91b8e44): no crash, `[disc] ... split into 3 parts, 146 files`. The log says
+  `ARM 500 MHz`: an overclock plugin on the owner's Vita overrides our 444 MHz request.
+- The owner pressed X every few seconds from about 3 minutes in, as asked. 34 minutes
+  logged, up to frame 5296. No crash, memory flat (134 MB free).
+- **Input works**, shown by replaying the owner's `card.ps2` on Linux. With no presses
+  the opening movie plays on past frame 5400. With X every 34 frames from frame 913, the
+  screens change at the same frames where the Vita's speed changes. Movie skipped and GT
+  logo loading at 1000–1110 (Vita: jumps to 13–15 fps). Title and Arcade car selection
+  at 1140–1320 (3.4 fps). Then the 3D Ford Ka car viewer from 1320 (2.2 fps for 19 min).
+  Continuing the replay with more presses from 3860 gives colour, driving options,
+  loading Nürburgring Nordschleife and a race. The Vita's matching steady 1 fps from frame
+  4944 fits a race, but the owner's exact press frames are unknown.
+- Measured speed, emulated frames per second (full speed is 60):
+
+  | Screen | Vita (500 MHz, snapshot every 60) | PC, `GS=none`, one thread | Vita/PC |
+  |---|---|---|---|
+  | Boot to title, first run | 7.0 average (143 ms) | 21.8 ms (cpu + DRAW_EVERY=60) | 6.6× |
+  | Title menu | 3.4–3.5 | | |
+  | 3D car viewer (Ford Ka) | 2.2 (about 440 ms) | 51.3 ms | about 8.6× |
+  | Race (probably) | about 1.0 (about 1000 ms) | 49.5 ms (frames 4980–5280 of the replay) | about 20× |
+
+  In the race, a 5-second window with a snapshot holds a single frame. So the two
+  software-GS frames cost several seconds, and the frames without drawing still take
+  about 1 s each. That cost is CPU (EE, VU1, IOP and runtime), not drawing.
+
+### Phase 3 end report
+
+- **Works on hardware:** the VPK installs and runs. It makes `core.elf` from the owner's
+  ISO and reads the ISO split across three files on a FAT32 card. Boot, memory card
+  format and save, movie, menus, the 3D car viewer and (very probably) a race all run.
+  Input works, sound plays, the log goes to ux0:data, and no crash after the fix. Memory
+  is not a concern: 134 MB stays free.
+- **Does not work well:** speed. Menus run at about 6% of full speed, the car viewer at
+  about 4%, a race at about 1.7%. The screen shows one picture per emulated second, so
+  it looks frozen, and sound comes in bursts.
+- **What the next phases can and cannot fix (estimate, not a measurement):**
+  - A GXM renderer (Phase 4) shows every frame and removes the software-GS cost, which
+    is about half the time in menus. It does not touch the CPU cost that dominates races.
+  - Phase 5 levers: NEON for the scalarized VU1 code, the runtime's threaded mode across
+    the Vita's three app cores, compiler work.
+  - Even if those gave 5–10×, races would reach roughly 5–10 fps and menus perhaps
+    20–30 fps. Full-speed races on the Vita look out of reach for the recomp approach.
+    That needs the native-code route (decomp plus native renderer) named in Phase 0.
+- **Go/no-go:** Phase 3 is a go: its goals are met. Phase 4 is a conditional go: worth it
+  for a watchable, slow game with smooth pictures, but not on its own a path to playable
+  races. The owner decides.
 
 ## Phase 2: portability (`engine/` = ps2-web-recomp `e026b9713240` + GT4Vita commits)
 
