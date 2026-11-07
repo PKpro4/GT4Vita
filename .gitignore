@@ -1,0 +1,31 @@
+# --- Game data: NEVER commit (user supplies their own disc at runtime) ---
+*.iso
+*.ISO
+*.bin
+*.cue
+*.chd
+*.elf
+*.ELF
+SCUS_*
+SLUS_*
+*.VOL
+*.vol
+*.irx
+*.IRX
+extracted/
+gamedata/
+work/
+
+# --- Upstream clones (tracked by URL + commit SHA in docs/PORT_NOTES.md) ---
+upstream/
+
+# --- Build output ---
+build/
+build-*/
+*.o
+*.a
+*.vpk
+*.velf
+*.self
+eboot.bin
+param.sfo
