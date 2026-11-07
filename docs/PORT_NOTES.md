@@ -58,6 +58,9 @@ Phase 2 report, which recommended it): the Vita makes `core.elf` from the ISO it
     with `PS2_DRAW_EVERY=60`, and the press schedule from a blank card to the title menu.
   - `gt4.iso` (the owner copies it; `GT4_ISO=` in options.txt to use another path),
     `core.elf` (made from the disc's CORE.GT4 at the first launch), `card.ps2`.
+  - On a FAT32 card (no file of 4 GB or more) the ISO is split into `gt4.iso.0`,
+    `gt4.iso.1`, ... (`split -b 2G -d -a 1 gt4.iso gt4.iso.`). `disc::open` reads the parts
+    as one image when `gt4.iso` itself is missing and logs `[disc] ... is split into N parts`.
   - ARM 444 MHz, newlib heap 128 MB, main thread stack 1 MB. Idle timers are reset every
     5 s so an unattended run does not dim or suspend.
 - `--extract-core` (any platform) writes `<elf>` from the disc's CORE.GT4 if it is missing.
@@ -70,7 +73,8 @@ Phase 2 report, which recommended it): the Vita makes `core.elf` from the ISO it
 
 ### Verified on Linux, not yet on the Vita
 
-- Regression unchanged by all Phase 3 code (72/72 checkpoints).
+- Regression unchanged by all Phase 3 code (72/72 checkpoints), also with the ISO read as
+  six 999,999,999-byte parts (not sector-aligned, so many reads cross a part boundary).
 - The Vita's default press schedule reaches the title menu (Arcade Mode / Gran Turismo
   Mode) from about frame 4100: 300 start, then cross at 600, 760, 840, 960, 1150, 1350,
   1500, 1750, 2000, 2250, 2500, 2700, 2900, 3100, 3300, 3820, 3940 (Start), 4060 (skips the
@@ -85,10 +89,12 @@ frame on the way to the title: a snapshot every 20–33 s and 25–40 minutes to
 
 ### First hardware test (owner)
 
-1. Free 5.5 GB on ux0: (the memory card must be exFAT; a FAT32 SD2Vita card cannot hold the
-   5.3 GB ISO).
+1. Free 5.5 GB on ux0:. The owner's card is FAT32, so the ISO goes in as three parts.
 2. With VitaShell (USB mode or FTP): create `ux0:data/gt4vita/`, copy the ISO there as
-   `gt4.iso`, copy `GT4Vita.vpk` to `ux0:` and install it (X on the file).
+   `gt4.iso` (exFAT) or as the split parts `gt4.iso.0/.1/.2` (FAT32), copy `GT4Vita.vpk` to
+   `ux0:Homebrew/` and install it (X on the file). Done for the owner on 2026-11-07 over USB:
+   the VPK was read back identical; the read-back check of the parts was cut off by the
+   disconnect and is still to do.
 3. Start GT4Vita from LiveArea with the charger connected and leave it. Snapshots should
    follow the Sony logo, name entry ("L"), card dialogs and the introduction, then the
    title menu. At the menu, try the D-pad and X (hold each for about a second).

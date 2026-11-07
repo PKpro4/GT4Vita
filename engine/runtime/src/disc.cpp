@@ -64,9 +64,36 @@ void index_layer(std::uint32_t pvd_sector, std::uint32_t base) {
 }
 
 bool open(const std::string &path) {
-    platform::File *file = platform::open_read(path.c_str());
-    if (!file) return false;
-    return open(path, platform::size(file), [file](std::uint64_t offset, void *out, std::size_t bytes) { return platform::read_at(file, offset, out, bytes); });
+    // FAT32 (for example a Vita memory card on an SD2Vita adapter) holds no file of 4 GB or
+    // more, so when <path> is missing the image may be split into <path>.0, <path>.1, ...
+    struct Part {
+        platform::File *file;
+        std::uint64_t start, size;
+    };
+    std::vector<Part> parts;
+    if (platform::File *whole = platform::open_read(path.c_str())) {
+        parts.push_back({whole, 0, platform::size(whole)});
+    } else {
+        for (std::uint64_t start = 0;; start += parts.back().size) {
+            platform::File *file = platform::open_read((path + "." + std::to_string(parts.size())).c_str());
+            if (!file) break;
+            parts.push_back({file, start, platform::size(file)});
+        }
+    }
+    if (parts.empty()) return false;
+    if (parts.size() > 1) std::fprintf(stderr, "[disc] %s is split into %zu parts\n", path.c_str(), parts.size());
+    return open(path, parts.back().start + parts.back().size, [parts](std::uint64_t offset, void *out, std::size_t bytes) {
+        std::size_t done = 0;
+        for (const Part &p : parts) {
+            const std::uint64_t at = offset + done;
+            if (done == bytes || at < p.start || at >= p.start + p.size) continue;
+            const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(bytes - done, p.start + p.size - at));
+            const std::size_t got = platform::read_at(p.file, at - p.start, static_cast<std::uint8_t *>(out) + done, n);
+            done += got;
+            if (got != n) break;
+        }
+        return done;
+    });
 }
 
 bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {

@@ -3,7 +3,8 @@
 //   log.txt      everything the runner prints, rewritten at every launch
 //   options.txt  KEY=VALUE lines become environment variables (the PS2_* switches);
 //                lines starting with "-" are runner arguments (for example --press 300:start)
-//   gt4.iso      the owner's disc image (GT4_ISO=<path> in options.txt to use another)
+//   gt4.iso      the owner's disc image (GT4_ISO=<path> in options.txt to use another);
+//                on a FAT32 card it is split into gt4.iso.0, gt4.iso.1, ... (under 4 GB each)
 //   core.elf     made from the disc's CORE.GT4 at the first launch
 //   card.ps2     memory card
 
