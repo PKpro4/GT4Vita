@@ -1,6 +1,7 @@
 #include "kernel.hpp"
 
 #include "ps2/disc.hpp"
+#include "ps2/platform.hpp"
 
 #include "ps2/state.hpp"
 
@@ -122,7 +123,7 @@ void install_cdvd() {
         c.r[2] = 1;
     });
     def("cdvdman", 24, "sceCdReadClock", [](Cpu &c) {
-        const std::time_t t = std::time(nullptr);
+        const std::time_t t = ps2::platform::wall_clock();
         const std::tm *tm = std::gmtime(&t);
         const std::uint32_t p = arg(c, 0);
         write8(p + 0, 0);

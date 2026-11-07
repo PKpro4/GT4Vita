@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
+option(PS2_WGPU "Use the WebGPU renderer when wgpu-native is present" ON)
+option(PS2_WINDOW "Build the SDL2 window frontend when SDL2 is found" ON)
 
 if(EMSCRIPTEN)
     add_compile_options(-msimd128 -mtail-call -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -pthread)
@@ -55,12 +57,17 @@ add_library(ps2runtime STATIC
     runtime/src/iop/io.cpp
     runtime/src/iop/cdvd.cpp
     runtime/src/iop/sif.cpp
-    runtime/src/iop/cdvdfsv.cpp)
+    runtime/src/iop/cdvdfsv.cpp
+    $<IF:$<BOOL:${VITA}>,runtime/src/platform/vita.cpp,runtime/src/platform/posix.cpp>)
 target_include_directories(ps2runtime PUBLIC runtime/include)
+if(NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    target_link_libraries(ps2runtime PUBLIC Threads::Threads)
+endif()
 target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
 
 set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
-if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
+if(PS2_WGPU AND (EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a"))
     set(PS2_GS_WGSL "${CMAKE_BINARY_DIR}/gs_wgsl.cpp")
     add_custom_command(OUTPUT "${PS2_GS_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/gs.wgsl -DOUT=${PS2_GS_WGSL} -DNAME=kGsShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
@@ -112,12 +119,14 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp)
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
     endif()
-    find_package(SDL2 QUIET)
-    if(SDL2_FOUND AND NOT EMSCRIPTEN)
+    if(PS2_WINDOW)
+        find_package(SDL2 QUIET)
+    endif()
+    if(PS2_WINDOW AND SDL2_FOUND AND NOT EMSCRIPTEN)
         target_sources(ps2run PRIVATE host/window.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         target_link_libraries(ps2run PRIVATE SDL2::SDL2)

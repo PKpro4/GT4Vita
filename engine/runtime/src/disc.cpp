@@ -1,5 +1,7 @@
 #include "ps2/disc.hpp"
 
+#include "ps2/platform.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -10,7 +12,6 @@ namespace ps2::disc {
 
 namespace {
 
-std::FILE *g_file = nullptr;
 Reader g_reader;
 Probe g_probe;
 std::uint64_t g_size = 0;
@@ -63,24 +64,9 @@ void index_layer(std::uint32_t pvd_sector, std::uint32_t base) {
 }
 
 bool open(const std::string &path) {
-    g_file = std::fopen(path.c_str(), "rb");
-    if (!g_file) return false;
-#if defined(_WIN32)
-    _fseeki64(g_file, 0, SEEK_END);
-    const std::uint64_t size = static_cast<std::uint64_t>(_ftelli64(g_file));
-#else
-    fseeko(g_file, 0, SEEK_END);
-    const std::uint64_t size = static_cast<std::uint64_t>(ftello(g_file));
-#endif
-    std::FILE *file = g_file;
-    return open(path, size, [file](std::uint64_t offset, void *out, std::size_t bytes) {
-#if defined(_WIN32)
-        _fseeki64(file, static_cast<long long>(offset), SEEK_SET);
-#else
-        fseeko(file, static_cast<off_t>(offset), SEEK_SET);
-#endif
-        return std::fread(out, 1, bytes, file);
-    });
+    platform::File *file = platform::open_read(path.c_str());
+    if (!file) return false;
+    return open(path, platform::size(file), [file](std::uint64_t offset, void *out, std::size_t bytes) { return platform::read_at(file, offset, out, bytes); });
 }
 
 bool open(const std::string &name, std::uint64_t size, Reader reader, Probe probe) {
