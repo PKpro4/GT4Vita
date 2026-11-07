@@ -34,8 +34,70 @@ honestly).
 |---|---|---|
 | 0 Recon | **done**; the owner said go and accepted D1–D4 | 2026-11-07 |
 | 1 Linux baseline | **done**; the owner said "go phase 2" | 2026-11-07 |
-| 2 Portability | **done**, report delivered, waiting for go/no-go | 2026-11-07 |
-| 3 Vita bring-up | not started | |
+| 2 Portability | **done**; the owner said "continue" (go for Phase 3) | 2026-11-07 |
+| 3 Vita bring-up | **in progress**: VPK builds, waiting for the first hardware test | 2026-11-07 |
+
+## Phase 3: Vita bring-up (in progress)
+
+Goal: boots on the Vita, reads the owner's ISO from ux0:, reaches the menus with a minimal
+renderer and logs to ux0:data. Decided at the start (the owner said "continue" after the
+Phase 2 report, which recommended it): the Vita makes `core.elf` from the ISO itself.
+
+### What exists (commit a9cdd40)
+
+- `tools/build.sh vita` → `engine/build/vita-gt4/GT4Vita.vpk` (21 MB; TITLE_ID GT4V00001;
+  `ATTRIBUTE2=12` for the extended memory budget; placeholder LiveArea art made by
+  `tools/make_livearea.sh`, no game artwork). After a runtime-only change it rebuilds in
+  about 3 minutes; the translated code is only recompiled when a `ps2/*.hpp` header changes.
+- The app is the shared SDL2 frontend (`host/window.cpp`) plus `host/vita.cpp`. Everything
+  lives in `ux0:data/gt4vita/`:
+  - `log.txt`: everything the runner prints, line-buffered, rewritten at each launch. A
+    `[speed]` line every 5 s gives the emulated frame, fps and free memory.
+  - `options.txt`: `KEY=VALUE` lines set the `PS2_*` switches, lines starting with `-` are
+    runner arguments. A default is written at the first launch: one thread, software GS
+    with `PS2_DRAW_EVERY=60`, and the press schedule from a blank card to the title menu.
+  - `gt4.iso` (the owner copies it; `GT4_ISO=` in options.txt to use another path),
+    `core.elf` (made from the disc's CORE.GT4 at the first launch), `card.ps2`.
+  - ARM 444 MHz, newlib heap 128 MB, main thread stack 1 MB. Idle timers are reset every
+    5 s so an unattended run does not dim or suspend.
+- `--extract-core` (any platform) writes `<elf>` from the disc's CORE.GT4 if it is missing.
+  The C++ port of `gt4_core.py` gives a byte-identical file (6,123,004 bytes).
+- `PS2_DRAW_EVERY=n`: rasterize only the two frames before every nth vblank and present only
+  those, so the software GS costs about 2/n of its full price. Checked on Linux against
+  WebGPU frames (identical screens at the same frames; the movie renders too).
+- The guest's argv[0] is now the program's bare name: a `ux0:` path looked like a PS2 device
+  to `ps2::boot`. Same result on Linux (regression unchanged).
+
+### Verified on Linux, not yet on the Vita
+
+- Regression unchanged by all Phase 3 code (72/72 checkpoints).
+- The Vita's default press schedule reaches the title menu (Arcade Mode / Gran Turismo
+  Mode) from about frame 4100: 300 start, then cross at 600, 760, 840, 960, 1150, 1350,
+  1500, 1750, 2000, 2250, 2500, 2700, 2900, 3100, 3300, 3820, 3940 (Start), 4060 (skips the
+  opening movie), with left at 720 and right at 800 and 1450.
+- Boot to title on this PC: 17.5 ms/frame with `PS2_GS=none`, 21.8 ms/frame with the
+  snapshot renderer (`cpu` + `DRAW_EVERY=60`).
+- Memory on 32-bit Linux (closest to the Vita): peak resident 88 MB, data 53 MB of which
+  40.5 MB is the static guest memory. The runtime's heap use is about 13 MB.
+
+**Estimate, not a measurement:** at 15–25× slower than this PC, the Vita needs 0.3–0.55 s per
+frame on the way to the title: a snapshot every 20–33 s and 25–40 minutes to the menu.
+
+### First hardware test (owner)
+
+1. Free 5.5 GB on ux0: (the memory card must be exFAT; a FAT32 SD2Vita card cannot hold the
+   5.3 GB ISO).
+2. With VitaShell (USB mode or FTP): create `ux0:data/gt4vita/`, copy the ISO there as
+   `gt4.iso`, copy `GT4Vita.vpk` to `ux0:` and install it (X on the file).
+3. Start GT4Vita from LiveArea with the charger connected and leave it. Snapshots should
+   follow the Sony logo, name entry ("L"), card dialogs and the introduction, then the
+   title menu. At the menu, try the D-pad and X (hold each for about a second).
+4. Send back `ux0:data/gt4vita/log.txt`, any `ux0:data/psp2core-*.psp2dmp` from that day,
+   a photo of the screen, and any error code the Vita shows.
+
+What the log answers: whether the 46 MB executable loads at all (`[vita] GT4Vita start` line
+with free memory), whether 64-bit disc reads work (`[disc] ... layer 1 at 1317040`), CORE
+extraction (`[core] CORE.GT4: 2 segments`), and the real speed (`[speed]` lines).
 
 ## Phase 2: portability (`engine/` = ps2-web-recomp `e026b9713240` + GT4Vita commits)
 
