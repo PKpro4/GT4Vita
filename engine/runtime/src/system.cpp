@@ -109,6 +109,28 @@ void dump_frame() {
     std::fclose(f);
 }
 
+// PS2_HASH_EVERY=n prints hashes of EE, IOP and SPU2 RAM and GS memory every n frames,
+// so two builds can be compared frame by frame (tools/regress.sh).
+void hash_state() {
+    static const std::uint64_t every = [] {
+        const char *e = std::getenv("PS2_HASH_EVERY");
+        return e ? std::strtoull(e, nullptr, 10) : 0ull;
+    }();
+    if (!every || g_frames % every) return;
+    const auto hash = [](const void *data, std::size_t bytes) {
+        const auto *p = static_cast<const std::uint8_t *>(data);
+        std::uint64_t h = 0xCBF29CE484222325ull;
+        for (std::size_t i = 0; i + 8 <= bytes; i += 8) {
+            std::uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            h = (h ^ w) * 0x100000001B3ull;
+        }
+        return static_cast<unsigned long long>(h);
+    };
+    std::fprintf(stderr, "[hash] frame %llu ee %016llx iop %016llx spu2 %016llx gs %016llx\n", static_cast<unsigned long long>(g_frames), hash(g_ram, kRamSize),
+                 hash(iop::ram_ptr(0), iop::kRamSize), hash(iop::spu2::ram(), 2u << 20), hash(gs::memory(), gs::kMemorySize));
+}
+
 void apply_presses() {
     // Once the last press is over the pad is left alone, so the web page's live input works after a scripted start.
     std::uint64_t last = 0;
@@ -171,6 +193,7 @@ void vblank() {
     iop::sio2::flush_cards();
     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
     if (!g_options.frames_dir.empty() && g_options.frame_every && g_frames % g_options.frame_every == 0) dump_frame();
+    hash_state();
     hw::vblank_start();
     iop::vblank(true);
     schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });

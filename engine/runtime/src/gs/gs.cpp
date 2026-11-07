@@ -48,6 +48,16 @@ constexpr bool gpu_on() { return false; }
 constexpr bool cpu_raster() { return true; }
 #endif
 
+// PS2_GS=none draws nothing and keeps the rest (registers, transfers, CLUT loads,
+// local copies): fast headless regression runs, and a stub renderer for bring-up.
+bool draws() {
+    static const bool on = [] {
+        const char *backend = std::getenv("PS2_GS");
+        return !backend || std::strcmp(backend, "none") != 0;
+    }();
+    return on;
+}
+
 bool trace_display() {
     static const bool enabled = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
     return enabled;
@@ -666,7 +676,7 @@ void kick(bool draw) {
     const int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
     if (s.count < needed) return;
     if (draw) {
-        if (cpu_raster()) raster::draw(s, s.queue, needed);
+        if (cpu_raster() && draws()) raster::draw(s, s.queue, needed);
 #ifdef PS2_GPU
         if (gpu_on()) gpu::draw(s, s.queue, needed);
 #endif
