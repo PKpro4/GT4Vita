@@ -50,12 +50,21 @@ constexpr bool cpu_raster() { return true; }
 
 // PS2_GS=none draws nothing and keeps the rest (registers, transfers, CLUT loads,
 // local copies): fast headless regression runs, and a stub renderer for bring-up.
+// PS2_DRAW_EVERY=n rasterizes only the two frames before every nth vblank, so the frame
+// shown then is complete: a snapshot view for a host too slow to rasterize every frame
+// (single-threaded runs only; effects that reuse older frames come out wrong).
 bool draws() {
     static const bool on = [] {
         const char *backend = std::getenv("PS2_GS");
         return !backend || std::strcmp(backend, "none") != 0;
     }();
-    return on;
+    static const std::uint64_t every = [] {
+        const char *e = std::getenv("PS2_DRAW_EVERY");
+        return e ? std::strtoull(e, nullptr, 10) : 0ull;
+    }();
+    if (!on || every <= 1) return on;
+    const std::uint64_t shown_at = frame_count() + 1;
+    return shown_at % every == 0 || shown_at % every == every - 1;
 }
 
 bool trace_display() {

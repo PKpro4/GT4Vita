@@ -1,6 +1,9 @@
 #include "window.hpp"
 
 #include "ps2/system.hpp"
+#ifdef __vita__
+#include "vita.hpp"
+#endif
 
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -329,7 +332,11 @@ void show_speed() {
     }
     ++frames;
     const double seconds = static_cast<double>(now - start) / static_cast<double>(SDL_GetPerformanceFrequency());
+#ifdef __vita__
+    if (seconds < 5.0) return; // into the log file, so less often
+#else
     if (seconds < 1.0) return;
+#endif
     const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms(), emu = emu_idle(), vu = ps2::vu_thread_idle_ms(), gs = ps2::thread_waited_ms(2);
     const std::uint64_t interpreted = ps2::vu1_interpreted_calls();
     char title[256];
@@ -342,6 +349,10 @@ void show_speed() {
         std::snprintf(title + used, sizeof title - used, "  vu1 interpreted %.0f/s", static_cast<double>(interpreted - interpreted_start) / seconds);
     }
     SDL_SetWindowTitle(g_window, title);
+#ifdef __vita__
+    std::fprintf(stderr, "[speed] frame %llu: %s, free %.0f MB\n", static_cast<unsigned long long>(ps2::frame_count()), title, vita_free_mb());
+    vita_keep_awake();
+#endif
     start = now;
     frames = 0;
     emu_start = emu;
@@ -352,10 +363,19 @@ void show_speed() {
     gpu_start = gpu;
 }
 
+// With PS2_DRAW_EVERY=n only every nth frame is complete (gs.cpp, draws), so only those are shown.
+bool complete_frame() {
+    static const std::uint64_t every = [] {
+        const char *e = std::getenv("PS2_DRAW_EVERY");
+        return e ? std::strtoull(e, nullptr, 10) : 0ull;
+    }();
+    return every <= 1 || ps2::frame_count() % every == 0;
+}
+
 void on_vblank() {
     show_speed();
     poll();
-    present();
+    if (complete_frame()) present();
     pace();
 }
 

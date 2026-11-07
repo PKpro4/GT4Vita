@@ -5,8 +5,7 @@
 #   linux  x86-64 clang, WebGPU + SDL2 window   -> engine/build/native-gt4/ps2run
 #   i386   32-bit clang, headless, software GS  -> engine/build/i386-gt4/ps2run
 #   gcc    x86-64 GCC, headless, software GS    -> engine/build/gcc-gt4/ps2run
-#   vita   vitasdk-hardfp GCC, headless          -> engine/build/vita-gt4/{ps2run,eboot.bin}
-#          (links and packs; it does not run yet, that is Phase 3)
+#   vita   vitasdk-hardfp GCC, SDL2 frontend     -> engine/build/vita-gt4/GT4Vita.vpk
 #
 # Needs engine/games/gt4/{core.elf,vu1/} (game data, gitignored), made once by
 # engine/scripts/port.sh (see docs/PORT_NOTES.md, Phase 1). Generated C++ goes to
@@ -42,16 +41,17 @@ gcc)   dir=gcc-gt4; flags=(-DCMAKE_CXX_COMPILER=g++ "${headless[@]}") ;;
 vita)  export VITASDK=/usr/local/vitasdk-hardfp
        # sched1 and RTL PRE take half of GCC's time on the one-function-per-16-KiB units
        # and barely change the code (PORT_NOTES, Phase 2)
-       dir=vita-gt4; flags=(-DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" "${headless[@]}"
+       dir=vita-gt4; flags=(-DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" -DPS2_WGPU=OFF -DPS2_WINDOW=ON
            "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG -fno-schedule-insns -fno-gcse") ;;
 *) echo "unknown target $target" >&2; exit 2 ;;
 esac
 build=$engine/build/$dir
 cmake -S "$engine" -B "$build" "${common[@]}" "${flags[@]}" > /dev/null
-ninja -C "$build" ps2run
 if [ "$target" = vita ]; then
-    "$VITASDK/bin/vita-elf-create" "$build/ps2run" "$build/ps2run.velf"
-    "$VITASDK/bin/vita-make-fself" -c "$build/ps2run.velf" "$build/eboot.bin"
+    ninja -C "$build" GT4Vita.vpk
     "$VITASDK/bin/arm-vita-eabi-size" "$build/ps2run"
+    echo "built $build/GT4Vita.vpk"
+else
+    ninja -C "$build" ps2run
+    echo "built $build/ps2run"
 fi
-echo "built $build/ps2run"

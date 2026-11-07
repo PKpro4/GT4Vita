@@ -117,8 +117,9 @@ if(PS2_GENERATED)
         return()
     endif()
 
-    add_executable(ps2run host/main.cpp)
-    target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    add_executable(ps2run host/main.cpp host/gt4_core.cpp)
+    find_package(ZLIB REQUIRED)
+    target_link_libraries(ps2run PRIVATE ps2game ps2runtime ZLIB::ZLIB)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
@@ -130,5 +131,18 @@ if(PS2_GENERATED)
         target_sources(ps2run PRIVATE host/window.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_WINDOW)
         target_link_libraries(ps2run PRIVATE SDL2::SDL2)
+    endif()
+    if(VITA)
+        # The Vita app: the SDL2 frontend plus host/vita.cpp (log, options file, paths under
+        # ux0:data/gt4vita), packed as a VPK. ATTRIBUTE2=12 asks for the extended memory budget.
+        target_sources(ps2run PRIVATE host/vita.cpp)
+        include("${VITASDK}/share/vita.cmake" REQUIRED)
+        set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
+        vita_create_self(eboot.bin ps2run)
+        vita_create_vpk(GT4Vita.vpk GT4V00001 eboot.bin VERSION 00.03 NAME "GT4Vita"
+            FILE host/vita/sce_sys/icon0.png sce_sys/icon0.png
+                 host/vita/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
+                 host/vita/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+                 host/vita/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml)
     endif()
 endif()

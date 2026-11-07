@@ -1,5 +1,10 @@
+#include "gt4_core.hpp"
+#include "ps2/disc.hpp"
 #include "ps2/system.hpp"
 
+#ifdef __vita__
+#include "vita.hpp"
+#endif
 #ifdef PS2_WINDOW
 #include "window.hpp"
 #endif
@@ -24,16 +29,24 @@ int usage() {
                  "              [--disc image.iso] [--memcard card.ps2] [--pal | --ntsc] [--trace-syscalls] [--trace-io] [--trace-threads]\n"
                  "              [--trace-iop] [--trace-iop-hle] [--frames-dir dir] [--frame-every n]\n"
                  "              [--press frame:button[+button][:frames]]... [--window] [--fullscreen]\n"
-                 "              [--save-state frame:file] [--load-state file] [--widescreen] [--patches file]\n");
+                 "              [--save-state frame:file] [--load-state file] [--widescreen] [--patches file]\n"
+                 "              [--extract-core]   (make <elf> from the disc's CORE.GT4 if it does not exist)\n");
     return 2;
 }
 
 }
 
 int main(int argc, char **argv) {
+#ifdef __vita__
+    vita_setup(argc, argv);
+#endif
     if (argc < 2) return usage();
-    std::vector<std::string> args{argv[1]};
+    // The guest sees its program as cdrom0:\NAME;1 (ps2::boot). A host path can hold a device
+    // or drive prefix such as "ux0:" that boot would take for a PS2 device: pass the bare name.
+    const std::string program = argv[1];
+    std::vector<std::string> args{program.substr(program.find_last_of("/\\") + 1)};
     [[maybe_unused]] bool window = false, fullscreen = false;
+    bool extract_core = false;
     std::string load_path;
     std::uint64_t run_frames = 0;
     for (int i = 2; i < argc; ++i) {
@@ -81,7 +94,12 @@ int main(int argc, char **argv) {
             ps2::g_options.save_state_path = spec.substr(colon + 1);
         }
         else if (a == "--load-state" && i + 1 < argc) load_path = argv[++i];
+        else if (a == "--extract-core") extract_core = true;
         else return usage();
+    }
+    if (extract_core) {
+        if (std::FILE *existing = std::fopen(argv[1], "rb")) std::fclose(existing);
+        else if (ps2::g_options.disc_path.empty() || !ps2::disc::open(ps2::g_options.disc_path) || !extract_gt4_core(argv[1])) return 1;
     }
 
 #ifdef PS2_WINDOW
