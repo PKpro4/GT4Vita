@@ -288,9 +288,13 @@ void pace() {
 }
 
 double process_cpu_seconds() {
+#ifdef __vita__
+    return 0.0; // newlib on the Vita has no getrusage; only the title's CPU figure uses it
+#else
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
     return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+#endif
 }
 
 double resident_mb() {

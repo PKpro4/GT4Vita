@@ -1,7 +1,8 @@
 # GT4Vita
 
 Work in progress: Gran Turismo 4 (PS2, NTSC-U SCUS-97328) as native PS Vita homebrew.
-Nothing runs yet. Status, decisions and known issues are in [docs/PORT_NOTES.md](docs/PORT_NOTES.md).
+It runs on Linux (from the original disc image); the Vita build compiles and links but has
+not run yet. Status, decisions and known issues are in [docs/PORT_NOTES.md](docs/PORT_NOTES.md).
 
 **No game data is included or will be.** You need your own disc image; the port reads it at runtime.
 Never commit the ISO, extracted files, translated/generated game code or dumps.

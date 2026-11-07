@@ -33,8 +33,123 @@ honestly).
 | Phase | State | Date |
 |---|---|---|
 | 0 Recon | **done**; the owner said go and accepted D1–D4 | 2026-11-07 |
-| 1 Linux baseline | **done**, report delivered, waiting for go/no-go | 2026-11-07 |
-| 2 Portability | not started | |
+| 1 Linux baseline | **done**; the owner said "go phase 2" | 2026-11-07 |
+| 2 Portability | **done**, report delivered, waiting for go/no-go | 2026-11-07 |
+| 3 Vita bring-up | not started | |
+
+## Phase 2: portability (`engine/` = ps2-web-recomp `e026b9713240` + GT4Vita commits)
+
+The base now lives in the repo. `engine/` is upstream's tree unchanged in commit 6e40385
+(minus `docs/media/`, which is GT4 footage), and every later change is a GT4Vita commit on
+top (`git log -- engine/`). Game inputs and outputs are gitignored by `engine/.gitignore`:
+`engine/games/gt4` (core.elf, disc/, vu1/ recordings, disc.iso symlink, copied from the
+Phase 1 run), `engine/generated/gt4` and `engine/build/`. `upstream/ps2-web-recomp` stays
+untouched as the Phase 1 reference build.
+
+How to build and check (all targets read the same generated C++):
+- `tools/build.sh <linux|i386|gcc|vita>` translates `core.elf` and the VU1 recordings, then
+  builds `engine/build/{native,i386,gcc,vita}-gt4/ps2run`. For `vita` it also runs
+  `vita-elf-create` and `vita-make-fself` (→ `eboot.bin`).
+- `tools/regress.sh <ps2run> <out.txt>` boots a blank card through the Phase 1 race input
+  schedule to frame 7200 (name entry, card format, opening movie, menus, about 10 s of race)
+  and records hashes of EE, IOP and SPU2 RAM, GS memory and VU0/VU1 data memory every 100
+  frames (`PS2_HASH_EVERY`), plus final RAM and the memory card. `GS=none` (default) skips
+  rasterizing; `GS=cpu` uses the software rasterizer and also hashes the displayed frames.
+  Compare two outputs with `diff`.
+
+### What changed in engine/
+
+- **Platform layer (D6).** The runtime already talked to its host through a small API
+  (`ps2/system.hpp`: pad state, audio sink, frame output, vblank hook), and the Linux host
+  `host/window.cpp` is plain SDL2 (window, keyboard and game controllers, audio queue,
+  frame pacing). vitasdk-hardfp has SDL2, so input, audio and pacing need no new layer.
+  What the runtime itself took from the OS is now in `ps2/platform.hpp`:
+  - a read-only file with 64-bit offsets for the disc: `platform/posix.cpp` (open/pread with
+    `_FILE_OFFSET_BITS=64`) and `platform/vita.cpp` (sceIoOpen/sceIoPread, 64-bit SceOff);
+  - the wall clock for the PS2 RTC, with `PS2_RTC=<seconds>` to fix it.
+  Monotonic timing stays `std::chrono::steady_clock` and threads stay `std::thread`. The
+  GS/VU queues use a futex on Linux and C++20 `std::atomic::wait` elsewhere (upstream code).
+- **32-bit bug fixed.** `disc.cpp` read the ISO with `fseeko(off_t)`. `off_t` is 32-bit on
+  newlib ARM (the Vita) and on 32-bit Linux, and GT4's layer 1 starts at sector 1,317,040
+  (2.6 GB in), so half the disc was out of reach there. `posix.cpp` static-asserts a
+  64-bit `off_t`; that assert fired for the Vita target, hence its own file.
+- **Clang-only builtins** in `vu_ops.hpp` (`__builtin_elementwise_min`,
+  `__builtin_reduce_or`) replaced with vector-extension code GCC also accepts.
+- **CMake:** `PS2_WGPU` and `PS2_WINDOW` options; the sampling profiler only on 64-bit x86
+  Linux; `Threads::Threads` linked explicitly (only wgpu pulled pthread in before).
+- `host/window.cpp`: no `getrusage` on the Vita (title CPU figure only).
+- **Determinism.** The only wall-clock input to the emulation was the RTC (CDVD
+  `sceCdReadClock` and the cdvdfsv RPC), which ends up in save timestamps. With `PS2_RTC`
+  fixed, headless runs repeat bit for bit.
+- `PS2_GS=none`: no rasterizing, everything else kept (GS registers, image transfers, CLUT
+  loads, local copies). It is the fast regression mode and a stub renderer for bring-up.
+
+### Verified (this machine)
+
+| Check | Result |
+|---|---|
+| Upstream, software GS, run twice | 72/72 frame hashes and cycle count identical; final RAM and card differ (host clock in save timestamps) |
+| engine/ x86-64 clang, `GS=none`, run twice | identical (all hashes, RAM, card) |
+| engine/ x86-64 clang vs **unchanged upstream**, software GS | **all 72 frames identical**, same cycle count |
+| engine/ **i386** clang (`-m32 -msse2 -mfpmath=sse`, no wgpu or SDL) vs x86-64 | **identical**: all 72 checkpoints incl. VU0/VU1, RAM, card |
+| engine/ x86-64 **GCC 16.2** vs clang | **identical**: all 72 checkpoints incl. VU0/VU1, RAM, card |
+| engine/ Linux windowed (threads, WebGPU, SDL audio) | runs: 60 fps in boot/menus, audio queue steady at about 85 ms |
+| **Full Vita build**: runtime + 336 generated units + `host/main.cpp`, vitasdk GCC 15.2 | **builds and links**, 0 errors; `vita-elf-create` and `vita-make-fself` accept it. **Not run** (Phase 3) |
+| SDL2 frontend (`host/window.cpp`) linked for the Vita with SDL2/vitaGL/Sce stubs | **links**; `vita-elf-create` accepts it. Not run |
+| `std::thread`, `std::atomic::wait`, steady_clock, fstream, `<filesystem>` on vitasdk | link (small test program). Not run |
+
+`GS=none` vs `GS=cpu` on the same build: EE/IOP/SPU2 state is identical through frame
+5600 and differs from frame 5700, around race start. **The game reads rendered pixels
+back** (in this runtime the only GS-to-EE data path is `gs::read_image`: VIF1 reverse DMA
+and BUSDIR reads). A stub renderer therefore changes game state from there on, and the
+real renderer must support readback. `GS=none` stays valid for comparing two builds,
+since both run the same stub.
+
+### Measured (i5-8250U; the machine was running 8–10 jobs during most of these)
+
+| What | Value |
+|---|---|
+| x86-64 clang build (WebGPU + SDL2), -j5 | 23:40, 6,173 CPU-s; text 60.7 MB (incl. wgpu) |
+| i386 clang build, headless, -j4 | 21:05, 4,723 CPU-s; text 45.4 MB, bss 40.5 MB |
+| x86-64 GCC 16 build, headless, -O3, -j2 | 1:42:00, 11,571 CPU-s; text 54.4 MB |
+| **Vita build**, GCC 15.2 `-O2 -fno-schedule-insns -fno-gcse`, -j5 | **2:08:12, 36,505 CPU-s (10.1 CPU-hours)**; 336 units |
+| Vita ELF | **text 44.9 MB** (one R+X segment at 0x81000000), data 5 KB, **bss 40.8 MB**; 757 long-branch stubs (Thumb-2 B.W reaches ±16 MB); `.velf` 80 MB; `eboot.bin` 21 MB (compressed fself, 86 s to make) |
+| x86-64 bss | 108 MB, of which 64 MB is the sampling profiler's tables (not in other builds) |
+| Software GS, headless, car selection | **124.7 ms/frame** vs 10.1 ms with WebGPU; 88% of samples in `gs::raster`, `read_pixel`, `write_pixel` |
+| `tools/regress.sh` | `GS=none` 390–530 s, `GS=cpu` 5,702 s (both under load) |
+
+### Findings that shape Phase 3 and later
+
+- **The software GS is not a Vita renderer**, only a correctness reference. At 125 ms/frame
+  on x86 (per-pixel swizzled VRAM access) it would cost seconds per frame on an A9. Phase 3
+  bring-up should run with `PS2_GS=none` plus a cheap view of the display buffer (FMV and 2D
+  uploads still land in GS memory). Phase 4 needs the native GXM renderer, with readback.
+- **GCC and giant functions.** Each generated unit is one function covering 16 KiB of guest
+  code (about 5,000 lines, 700 labels). GCC 15 ARM at `-O2` on one 280 KB unit: 292 s and
+  249 MB (loaded machine). `-ftime-report`: first-pass scheduling 36%, RTL PRE 14%.
+  `-O2 -fno-schedule-insns -fno-gcse`: 125 s with the same code size (136,934 vs 138,078
+  bytes). `-O1`: 80 s, 3% larger. Runtime effect of those flags: unmeasured (hardware).
+  The recompiler's unit size is a constant (`unit_bits = 14` in `recomp/codegen.hpp`) if
+  smaller functions are ever needed. A full ARM rebuild takes about 2 hours here; headers
+  the generated code includes (`ps2/*.hpp`) trigger one, runtime `.cpp` changes do not.
+- **ARM code size ≈ x86-64 for EE code** (Thumb-2 138 KB vs 169 KB and 169 KB vs 169 KB for
+  two units; whole binary 44.9 MB vs 45.4 MB i386).
+- **VU1 AOT code is scalarized on ARM.** GCC maps vector-extension float math to NEON only
+  under `-funsafe-math-optimizations` (NEON is not IEEE: it flushes denormals). vu1_003 has
+  5,752 scalar VFP `.f32` ops and no NEON q-register float ops; 677 KB vs 418 KB on x86-64;
+  668 s and 553 MB to compile. VU1 was 30% of a race frame in Phase 1. Fix in Phase 5: NEON
+  intrinsics in `vu_ops.hpp` (the VU flushes denormals too, and `vfix` already does).
+- **`char` is signed** on arm-vita-eabi (`CHAR_MIN` = -128), the same as on x86, so no
+  signedness class of bugs. Target defaults: `armv7-a+simd`, Thumb-2, hard float, NEON,
+  tuned for Cortex-A9.
+- The runner needs `core.elf` (the decrypted CORE.GT4) at runtime for its data sections.
+  On the Vita, either the owner makes it on a PC with `scripts/gt4_core.py`, or the runtime
+  decrypts CORE.GT4 from the ISO itself. The second keeps "only your own ISO" literally true.
+- A Vita app has no environment: the many `PS2_*` getenv switches need a config file (e.g.
+  `ux0:data/gt4vita/options.txt`, loaded with `setenv` at startup).
+- vurecomp rewrites its outputs unconditionally; `tools/build.sh` only runs it when the
+  recordings change, otherwise each build recompiles the 7 VU1 units (11 min for vu1_003
+  on ARM).
 
 ## Phase 1: Linux baseline (ps2-web-recomp `e026b9713240`, upstream code unchanged)
 
@@ -238,6 +353,13 @@ Native floats would desync license-test demos recorded on the PS2.
   silently falls back to g++, which fails on clang-only builtins. The wrapper passes
   `--ld-path=/usr/bin/ld`. Ninja is capped at 6 jobs (`JOBS`) because of 7.6 GB RAM.
   `tools/baseline_linux.sh` runs upstream's `port.sh` unchanged with both workarounds.
+- **D6 Platform layer** (Phase 2): the host frontend owns window, input, audio and frame
+  pacing through SDL2 (Linux now, the Vita's SDL2 port in Phase 3 unless it proves too
+  slow), driving the runtime through `ps2/system.hpp`. The runtime's own OS needs (64-bit
+  disc file, wall clock) sit behind `ps2/platform.hpp` with one file per OS. No wider
+  abstraction until a second frontend needs it.
+- **D7 Vita compiler flags**: `-O2 -fno-schedule-insns -fno-gcse` for the generated code
+  (2.3× faster to compile, same size). Revisit with hardware timings in Phase 5.
 
 ## Risks (ranked)
 
@@ -251,13 +373,16 @@ Native floats would desync license-test demos recorded on the PS2.
    palettes and reads back a flare buffer every frame at night. A faithful GS on GXM is a
    project in itself. A native renderer needs GT4 scene and model knowledge the decomp
    hasn't named yet.
-3. Code size of the translated game on ARM (unmeasured; estimated 50–100 MB): loader limits,
-   I-cache thrash.
-4. Build cost: about 1.8M lines of generated C++ through GCC 15 on this machine (i5-8250U,
-   7.5 GB RAM, 16 GB free disk).
-5. Upstream churn: every base is weeks old, AI-assisted, and changes daily (GT4Recomp: 1,436
+3. Code size on ARM, now measured: a 44.9 MB text segment and 40.8 MB bss. Whether the Vita
+   loader accepts an executable this large is **untested** (first Phase 3 hardware check).
+   I-cache thrash is likely regardless.
+4. Build cost, measured: a full Vita build is about 2 hours (10 CPU-hours) on this machine;
+   peak about 550 MB per GCC job (VU1 units).
+5. The game reads rendered pixels back from GS memory (diverges at race start without
+   drawing). A stub or native renderer must provide readback or game state differs.
+6. Upstream churn: every base is weeks old, AI-assisted, and changes daily (GT4Recomp: 1,436
    commits in 5 weeks). Pin SHAs.
-6. Decomp path, if taken later: TImode types (212 files) and 64-bit `long` (437 files) on
+7. Decomp path, if taken later: TImode types (212 files) and 64-bit `long` (437 files) on
    ARM32, about 270 real asm sites, 600 KB unmatched, 71% of data unlifted. Mapping PS2 RAM
    at its original address (Waimate's trick) is **unknown on the Vita**: kubridge has
    `kuKernelMemReserve`, but whether a low fixed address is allowed needs a hardware test.
@@ -267,4 +392,6 @@ Native floats would desync license-test demos recorded on the PS2.
 Bedrock Linux (arch stratum), i5-8250U (4c/8t, up to 3.4 GHz), UHD 620 (Mesa Vulkan 1.4),
 7.5 GB RAM, 16 GB free on /home. Phase 1 prerequisites found: clang 23.1.4, cmake, ninja,
 SDL2 2.32 and SDL3 3.4 dev files, Vulkan. ps2-web-recomp downloads wgpu-native v29.0.1.1 from
-GitHub releases. No `ld.lld` installed (not needed for the GCC path).
+GitHub releases. No `ld.lld` installed (not needed for the GCC path). GCC 16.2.1 is the host g++;
+lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`, no
+`/usr/bin/time` (use zsh `TIMEFMT` with `%M` for peak memory).
