@@ -32,13 +32,13 @@ honestly).
 
 | Phase | State | Date |
 |---|---|---|
-| 0 Recon | **done**, report delivered, waiting for go/no-go | 2026-11-07 |
-| 1 Linux baseline | not started | |
+| 0 Recon | **done**; the owner said go and accepted D1–D4 | 2026-11-07 |
+| 1 Linux baseline | **in progress** | 2026-11-07 |
 
 ## The owner's disc (verified 2026-11-07, read-only)
 
-- Actual path: **`~/GT4Vita/gt4.iso`** (gitignored). The brief said `~/isos/gt4.iso`, but
-  `~/isos/` is empty. Scripts should take the path from `GT4_ISO`.
+- Path: **`~/isos/gt4.iso`** (moved there from `~/GT4Vita/` on 2026-11-07 with the owner's OK).
+  Scripts take the path from `GT4_ISO` and default to `~/isos/gt4.iso`.
 - 5,314,478,080 bytes, dual layer. CRC32 `d1d25931` = **Redump disc 955**, the dump gt4-decomp
   names. SHA-256 `e4d22e964729739e89099d42828a55b75cd0e1ff702ea85a3a5d793733dc1981`.
 - `SYSTEM.CNF`: `BOOT2 = cdrom0:\SCUS_973.28;1`, `VER = 1.01`, `VMODE = NTSC`.
@@ -134,8 +134,8 @@ Native floats would desync license-test demos recorded on the PS2.
 
 ## Decisions
 
-- **D1 Base: snuri00/ps2-web-recomp** (MIT) for Phases 1–3, on recommendation, pending the
-  owner's go. Reasons:
+- **D1 Base: snuri00/ps2-web-recomp** (MIT) for Phases 1–3. The owner accepted it on
+  2026-11-07. Reasons:
   - It's the only candidate that runs GT4 on **Linux** unchanged today. Its native
     runner and `port.sh` take an ISO, which is exactly what Phase 1 needs.
   - The runtime is small (about 25k lines), generic and portable:
@@ -161,13 +161,18 @@ Native floats would desync license-test demos recorded on the PS2.
   vitaGL, SDL2, SDL3, vitashark, mathneon, kubridge, libpib, zlib). This is native
   homebrew; nothing forces softfp. The global `VITASDK` stays on the softfp SDK for the
   `~/vita` so_loader projects, so this project sets `VITASDK` in its own build scripts.
-- **D3 (owner decision needed)**: a static recomp **translates the game's executable at
-  build time** and links it into the binary. The VPK would then contain game-derived code:
-  personal use only, never shared. Assets are still read from the ISO at runtime. This is
-  not the GT3 Revisited model (no game code in the binary). A decomp-based native build
-  would match that model but is far from runnable.
-- **D4 Repo license**: open. Recommendation: MIT, compatible with all three MIT upstreams.
-  Upstream notices must be kept on any copied file.
+- **D3 Translated code in the binary: accepted** by the owner on 2026-11-07. A static recomp
+  translates the game's executable at build time and links it into the binary, so the VPK
+  contains game-derived code. It is **personal use only and never shared or committed**.
+  Assets are still read from the ISO at runtime.
+- **D4 Repo license: MIT** (accepted 2026-11-07; `LICENSE`). Any copied upstream file keeps
+  its own notice.
+- **D5 Host build on this Bedrock machine**: use `tools/host-clang++`. Plain `clang++` picks
+  `x86_64-pc-linux-gnu-ld`, which `/bedrock/cross` resolves to the gentoo stratum's binutils,
+  and that linker can't find arch's crt files or libstdc++. ps2-web-recomp's `cxx.sh` then
+  silently falls back to g++, which fails on clang-only builtins. The wrapper passes
+  `--ld-path=/usr/bin/ld`. Ninja is capped at 6 jobs (`JOBS`) because of 7.6 GB RAM.
+  `tools/baseline_linux.sh` runs upstream's `port.sh` unchanged with both workarounds.
 
 ## Risks (ranked)
 

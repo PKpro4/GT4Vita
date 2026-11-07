@@ -1,0 +1,7 @@
+#!/bin/sh
+# Host clang++ for this Bedrock Linux machine. clang picks the linker named
+# x86_64-pc-linux-gnu-ld, which /bedrock/cross resolves to the gentoo stratum's
+# binutils; that ld cannot see the arch stratum's crt files and libstdc++.
+# Point clang at arch's own ld instead. -Qunused-arguments keeps compile-only
+# invocations quiet about --ld-path.
+exec /usr/bin/clang++ --ld-path=/usr/bin/ld -Qunused-arguments "$@"
