@@ -12,7 +12,7 @@ This port builds on the work of others (exact revisions in PORT_NOTES.md):
 
 | Project | Author | License | Role here |
 |---|---|---|---|
-| [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) | snuri00 | MIT | planned base: EE recompiler and PS2 runtime |
+| [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) | snuri00 | MIT | base: EE recompiler and PS2 runtime, vendored and modified in `engine/` |
 | [gt4-staticrecomp](https://github.com/moesuito/gt4-staticrecomp) (GT4Recomp) | João Alano (moesuito) and contributors, from Kaezzey's original | MIT | GT4-specific reference (VU1 microcode, fixes, studies) |
 | [gt4-decomp](https://github.com/gustavocanepa/gt4-decomp) | Gustavo Canepa and contributors | MIT | names, layouts and engine knowledge; source for native code |
 | [gt4-decomp fork](https://github.com/WaimateWihongi/gt4-decomp) | WaimateWihongi | MIT | native-host experiment (reference) |

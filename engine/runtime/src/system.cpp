@@ -109,7 +109,7 @@ void dump_frame() {
     std::fclose(f);
 }
 
-// PS2_HASH_EVERY=n prints hashes of EE, IOP and SPU2 RAM and GS memory every n frames,
+// PS2_HASH_EVERY=n prints hashes of EE, IOP and SPU2 RAM, GS memory and VU data memory every n frames,
 // so two builds can be compared frame by frame (tools/regress.sh).
 void hash_state() {
     static const std::uint64_t every = [] {
@@ -127,8 +127,9 @@ void hash_state() {
         }
         return static_cast<unsigned long long>(h);
     };
-    std::fprintf(stderr, "[hash] frame %llu ee %016llx iop %016llx spu2 %016llx gs %016llx\n", static_cast<unsigned long long>(g_frames), hash(g_ram, kRamSize),
-                 hash(iop::ram_ptr(0), iop::kRamSize), hash(iop::spu2::ram(), 2u << 20), hash(gs::memory(), gs::kMemorySize));
+    std::fprintf(stderr, "[hash] frame %llu ee %016llx iop %016llx spu2 %016llx gs %016llx vu0 %016llx vu1 %016llx\n", static_cast<unsigned long long>(g_frames),
+                 hash(g_ram, kRamSize), hash(iop::ram_ptr(0), iop::kRamSize), hash(iop::spu2::ram(), 2u << 20), hash(gs::memory(), gs::kMemorySize),
+                 hash(g_vu0_mem, sizeof g_vu0_mem), hash(g_vu1_mem, sizeof g_vu1_mem));
 }
 
 void apply_presses() {
