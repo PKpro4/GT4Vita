@@ -172,6 +172,42 @@ First try (2026-11-08, 12:42): the vitaGL loading logo spun with no sound.
 - Fixed by ignoring the result.
 - `ur0:data/libshacccg.suprx` is present (the check passed).
 
+Second try (13:15, commit a4bd8f7): **the renderer runs on the Vita** and draws every frame.
+The owner: faster, still laggy, rough sound, then a crash (C2-…) while loading into a race.
+- `[hw] GLES2 renderer: SGX543MP4+ / OpenGL ES 2.0 VitaGL`; 64 MB of user RAM free after vitaGL
+  took its share.
+- Speed (the `[speed]` lines):
+  - Boot and menus: 2.6–3.2 fps, about what 00.03 did while drawing only 1 frame in 60. The
+    menus are bound by emulation, not drawing.
+  - Car viewer: 0.5 fps (00.03: 2.2 fps drawing 1 frame in 60).
+  - Car viewer work, over about 120 frames: 685 targets made, 1,600 downloads and 3,668 uploads
+    (about 1 Mpx each way per frame, every pixel through the GS swizzle), 5,832 copies.
+- Shaders: 26 built, **14 s in total (about 0.5 s each)**: a stutter at every new effect.
+- Crash dump: a data abort inside SceGxm, called from `glClear` in `find_target` while a new
+  target was being cleared.
+  - Likely cause: vitaGL ran out of memory. It frees a deleted texture, framebuffer and depth
+    buffer only 4 frames later.
+  - The renderer was making about 6 targets a frame, each with its own GXM render target and
+    depth buffer.
+  - It also made 48 copies a frame through `glCopyTexSubImage2D`, which is a readback into a
+    temporary buffer plus a texture upload, so each copy allocates two buffers the size of
+    the target.
+
+Changes for the third try:
+- Targets are kept and reused. When another target draws over their pages, they hand their
+  pixels to RAM and go stale; they are reloaded from RAM when drawn into again. The least
+  recently used go beyond 8 Mpx.
+- The decoded-texture cache is also capped at 8 Mtexels.
+- Copies are drawn on the GPU into scratch framebuffers that only grow: no CPU wait, no
+  temporary buffers.
+- Downloads on the Vita read the texture memory directly.
+- vitaGL is rebuilt with `HAVE_SHADER_CACHE=1`: shaders built once are kept in
+  `ux0:data/shader_cache/GT4V00001`.
+- vitaGL is also rebuilt with `LOG_ERRORS=1`. `host/vita.cpp` replaces `sceClibPrintf`, so
+  vitaGL's messages (GL errors, failed allocations) land in log.txt, the first 300.
+- `tools/build_vitagl.sh` now forces the hardfp SDK. The shell's `VITASDK` points at the
+  softfp one, and the first rebuild came out softfp and did not link.
+
 1. With the owner's OK, copy `engine/build/vita-gt4/eboot.bin` to `ux0:app/GT4V00001/`.
    An untouched `options.txt` switches itself to `PS2_GS=hw`.
 2. The owner plays as in test 2 (title, menus, car viewer, a race) for a few minutes.
@@ -532,7 +568,7 @@ Race input schedule (absolute frames from boot, blank card): `300:start 600:cros
 | [gustavocanepa/gt4-native](https://github.com/gustavocanepa/gt4-native) (not cloned) | `65e10e4b0edc` (10-19) | **GPL-3.0** (MIT up to `5799594b`) | The decomp author's native 64-bit PC port | Planning stage: 15 original functions run over a guest-memory model. Not playable, idle since 10-19. Don't copy code from it unless we accept GPL. |
 | [moesuito/gt4-staticrecomp](https://github.com/moesuito/gt4-staticrecomp) (GT4Recomp) | `59f27aa16598` (11-07) | MIT (third-party: ps2-web-recomp MIT, paraLLEl-GS LGPL-3.0+, Granite MIT; the GSdx fork is GPL-3.0 in a separate process). Launcher bundles official GT4 logo and cover art: **don't copy** | Windows x86-64 static recomp of GT4, forked from ps2-web-recomp | Release 1.2.5, beta 1.3.0-rc15 (11-06). 60 fps on PC. **Windows only** (clang-cl, VS2022, Win32/WinMM, Vulkan 1.2); its build also needs files the repo marks private. Linux and Android are plans only. |
 | [snuri00/ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) | `e026b9713240` (10-29) | MIT (`runtime/src/ipu/tables.hpp` BSD-2 from Play!) | Generic PS2 static recomp: C++ to WASM, plus a **native Linux/macOS runner** (SDL2 + wgpu-native/Vulkan) | GT4 (PAL) plays boot to races. God of War II also runs. `scripts/port.sh` goes from ISO to binary. About 25k lines for recompiler, runtime and host. |
-| [Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL) | `2bdbe895ddc6` (the commit the hardfp SDK ships) | LGPL-2.1 | OpenGL on GXM for the Vita | Linked into the VPK (static, unmodified source). Rebuilt with `STORE_DEPTH_STENCIL=1` by `tools/build_vitagl.sh`. The LGPL's relinking terms apply when a binary is shared; the VPK is personal use only (D3). |
+| [Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL) | `2bdbe895ddc6` (the commit the hardfp SDK ships) | LGPL-3.0 | OpenGL on GXM for the Vita | Linked into the VPK (static, unmodified source). Rebuilt with `STORE_DEPTH_STENCIL=1` by `tools/build_vitagl.sh`. The LGPL's relinking terms apply when a binary is shared; the VPK is personal use only (D3). |
 | [matt-pulsipher/GT3-revisited](https://github.com/matt-pulsipher/GT3-revisited) | `9214e88450fd` (11-06) | MIT | Clean reimplementation of the GT3 engine (about 150k lines), reads the disc at runtime | Full game playable on Windows, macOS, Linux, Android (arm64), iOS and Quest. Reference for structure only (GT3 formats ≠ GT4). |
 
 ### How each handles the PS2 hardware

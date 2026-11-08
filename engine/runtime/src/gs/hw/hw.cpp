@@ -135,7 +135,9 @@ struct Target {
     GLuint tex = 0, fbo = 0, depth = 0;
     Span span;
     bool dirty = false;      // GL has pixels RAM lacks
+    bool stale = false;      // another target drew over these pages since: reload from RAM before use
     std::uint32_t zbp = ~0u; // Z buffer last drawn with (depth lives with the target, as in vitaGL)
+    std::uint64_t used = 0;
 };
 
 std::vector<std::unique_ptr<Target>> g_targets;
@@ -160,9 +162,15 @@ struct Texture {
     std::uint64_t used = 0;
 };
 std::unordered_map<TexKey, Texture, TexHash> g_textures;
-std::uint64_t g_use_clock = 0;
+std::uint64_t g_use_clock = 0, g_texture_texels = 0;
 
-GLuint g_scratch[2];  // copies of a target: 0 for destination reads, 1 for sampling the target drawn into
+// vitaGL frees GPU memory a few frames after a delete, so the renderer keeps targets and
+// textures for reuse up to these sizes rather than making and dropping them as needed.
+constexpr std::uint64_t kTargetPixels = 8u << 20, kTextureTexels = 8u << 20;
+
+// Copies of a target, drawn on the GPU: 0 for destination reads, 1 for sampling the target
+// drawn into. They only grow, and keep the target's layout (pixel x, y at x, y).
+GLuint g_scratch[2], g_scratch_fbo[2];
 std::uint32_t g_scratch_w[2], g_scratch_h[2];
 
 // ---------------------------------------------------------------- draw state
@@ -484,6 +492,14 @@ void main() {
 }
 )";
 
+const char *kCopyFragment = R"(
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+void main() {
+    gl_FragColor = texture2D(u_tex, v_uv);
+}
+)";
+
 const char *kBlitFragment = R"(
 varying vec2 v_uv;
 uniform sampler2D u_tex;
@@ -497,7 +513,7 @@ struct Program {
     GLint xform, st, off, wrap, fog, ref, dstn, sa, sb, sd, sc, mask;
 };
 std::unordered_map<std::uint32_t, Program> g_programs;
-GLuint g_blit = 0;
+GLuint g_blit = 0, g_copy = 0;
 double g_compile_ms = 0.0;  // the Vita compiles shaders on the device
 
 GLuint compile(GLenum type, const std::string &src) {
@@ -613,14 +629,18 @@ bool ensure() {
         return false;
     }
     g_blit = link(kPrecision + kBlitVertex, kPrecision + kBlitFragment, {"a_pos", "a_uv"});
-    if (!g_blit || !program(kTex)) {
+    g_copy = link(kPrecision + kBlitVertex, kPrecision + kCopyFragment, {"a_pos", "a_uv"});
+    if (!g_blit || !g_copy || !program(kTex)) {
         std::fprintf(stderr, "[hw] shaders did not build; using the software renderer\n");
         g_broken = true;
         return false;
     }
     glUseProgram(g_blit);
     glUniform1i(glGetUniformLocation(g_blit, "u_tex"), 0);
+    glUseProgram(g_copy);
+    glUniform1i(glGetUniformLocation(g_copy, "u_tex"), 0);
     glGenTextures(2, g_scratch);
+    glGenFramebuffers(2, g_scratch_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     std::fprintf(stderr, "[hw] GLES2 renderer: %s / %s\n", reinterpret_cast<const char *>(glGetString(GL_RENDERER)),
@@ -664,11 +684,18 @@ void upload(Target &t, std::uint32_t y0, std::uint32_t y1) {
 
 void download(Target &t) {
     if (!t.dirty) return;
-    g_pixels.resize(static_cast<std::size_t>(t.w) * t.h);
     gpu_wait();
+#ifdef __vita__
+    // Straight from the texture memory: vitaGL's glReadPixels goes through a temporary
+    // buffer as large as the target.
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    const std::uint32_t *in = static_cast<const std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D));
+#else
+    g_pixels.resize(static_cast<std::size_t>(t.w) * t.h);
     glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
     glReadPixels(0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.h), GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
     const std::uint32_t *in = g_pixels.data();
+#endif
     for (std::uint32_t y = 0; y < t.h; ++y)
         for (std::uint32_t x = 0; x < t.w; ++x) write_pixel(t.psm, t.bp, t.bw, x, y, from_gl(t.psm, *in++));
     bump(t.span);
@@ -688,18 +715,7 @@ void drop_target(std::size_t i) {
     g_targets.erase(g_targets.begin() + static_cast<std::ptrdiff_t>(i));
 }
 
-Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t height) {
-    std::uint32_t pw, ph;
-    page_dims(psm, pw, ph);
-    height = std::min<std::uint32_t>((std::max<std::uint32_t>(height, 1) + ph - 1) / ph * ph, 2048);
-    for (std::size_t i = 0; i < g_targets.size(); ++i) {
-        Target &t = *g_targets[i];
-        if (t.bp != bp || t.bw != bw || t.psm != psm) continue;
-        if (t.h >= height) return &t;
-        download(t);  // grows: recreated from RAM below
-        drop_target(i);
-        break;
-    }
+Target *make_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t height) {
     auto made = std::make_unique<Target>();
     Target &t = *made;
     t.bp = bp;
@@ -708,11 +724,7 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     t.w = bw * 64;
     t.h = height;
     t.span = span_of(bp, bw, psm, 0, 0, t.w, t.h);
-    for (std::size_t i = g_targets.size(); i-- > 0;) {
-        if (!g_targets[i]->span.hits(t.span.first, t.span.end)) continue;
-        download(*g_targets[i]);
-        drop_target(i);
-    }
+    t.stale = true;  // filled from RAM by find_target
     glGenTextures(1, &t.tex);
     glBindTexture(GL_TEXTURE_2D, t.tex);
     texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
@@ -736,10 +748,59 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     glClearDepthf(0.0f);
     glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     g_gpu_busy = true;
-    upload(t, 0, t.h);
     ++g_count.targets;
     g_targets.push_back(std::move(made));
     return g_targets.back().get();
+}
+
+// Drops the least recently used targets beyond kTargetPixels (their pixels go to RAM first).
+void evict_targets(const Target *keep) {
+    for (;;) {
+        std::uint64_t total = 0;
+        std::size_t oldest = g_targets.size();
+        for (std::size_t i = 0; i < g_targets.size(); ++i) {
+            const Target &t = *g_targets[i];
+            total += static_cast<std::uint64_t>(t.w) * t.h;
+            if (&t != keep && (oldest == g_targets.size() || t.used < g_targets[oldest]->used)) oldest = i;
+        }
+        if (total <= kTargetPixels || oldest == g_targets.size()) return;
+        download(*g_targets[oldest]);
+        drop_target(oldest);
+    }
+}
+
+// The target for frame buffer bp/bw/psm, at least `height` rows, holding what RAM holds.
+// One target owns any page at a time: others that overlap it hand their pixels to RAM and
+// go stale (kept, and reloaded when drawn into again).
+Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t height) {
+    std::uint32_t pw, ph;
+    page_dims(psm, pw, ph);
+    height = std::min<std::uint32_t>((std::max<std::uint32_t>(height, 1) + ph - 1) / ph * ph, 2048);
+    Target *found = nullptr;
+    for (std::size_t i = 0; i < g_targets.size(); ++i) {
+        Target &t = *g_targets[i];
+        if (t.bp != bp || t.bw != bw || t.psm != psm) continue;
+        if (t.h >= height) {
+            found = &t;
+        } else {
+            download(t);  // grows: made again below and filled from RAM
+            drop_target(i);
+        }
+        break;
+    }
+    if (!found && !(found = make_target(bp, bw, psm, height))) return nullptr;
+    for (auto &o : g_targets) {
+        if (o.get() == found || o->stale || !o->span.hits(found->span.first, found->span.end)) continue;
+        download(*o);
+        o->stale = true;
+    }
+    if (found->stale) {
+        upload(*found, 0, found->h);
+        found->stale = false;
+    }
+    found->used = ++g_use_clock;
+    evict_targets(found);
+    return found;
 }
 
 void apply_written() {
@@ -748,7 +809,7 @@ void apply_written() {
         bump(w);
         for (auto &tp : g_targets) {
             Target &t = *tp;
-            if (!t.span.hits(w.first, w.end)) continue;
+            if (t.stale || !t.span.hits(w.first, w.end)) continue;
             std::uint32_t pw, ph;
             page_dims(t.psm, pw, ph);
             const std::uint32_t per_row = std::max<std::uint32_t>(1, t.bw * 64 / pw), base = t.bp * 256;
@@ -784,21 +845,64 @@ std::uint32_t texel(const Setup &s, std::uint32_t raw) {
     }
 }
 
+// Past 768 entries or kTextureTexels, drops the least recently used third.
 void evict_textures() {
-    if (g_textures.size() < 768) return;
+    if (g_textures.size() < 768 && g_texture_texels < kTextureTexels) return;
     std::vector<std::uint64_t> ages;
     ages.reserve(g_textures.size());
     for (const auto &e : g_textures) ages.push_back(e.second.used);
-    std::nth_element(ages.begin(), ages.begin() + 256, ages.end());
-    const std::uint64_t cut = ages[256];
+    const std::size_t third = ages.size() / 3;
+    std::nth_element(ages.begin(), ages.begin() + static_cast<std::ptrdiff_t>(third), ages.end());
+    const std::uint64_t cut = ages[third];
     for (auto it = g_textures.begin(); it != g_textures.end();) {
         if (it->second.used <= cut) {
             glDeleteTextures(1, &it->second.tex);
+            g_texture_texels -= (1ull << it->first.tw) << it->first.th;
             it = g_textures.erase(it);
         } else {
             ++it;
         }
     }
+}
+
+// Copies x0..x1, y0..y1 of target t into scratch copy i by drawing it (vitaGL's
+// glCopyTexSubImage2D is a CPU readback through a temporary buffer, then an upload).
+// Leaves the scratch framebuffer bound and blending, depth test and scissor off.
+GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
+    if (t.w > g_scratch_w[i] || t.h > g_scratch_h[i]) {
+        g_scratch_w[i] = std::max(g_scratch_w[i], t.w);
+        g_scratch_h[i] = std::max(g_scratch_h[i], t.h);
+        glBindTexture(GL_TEXTURE_2D, g_scratch[i]);
+        texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(g_scratch_w[i]), static_cast<GLsizei>(g_scratch_h[i]), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     nullptr);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_scratch_fbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_scratch[i], 0);
+    }
+    const float sw = static_cast<float>(g_scratch_w[i]), sh = static_cast<float>(g_scratch_h[i]);
+    const float tw = static_cast<float>(t.w), th = static_cast<float>(t.h);
+    const float ax = static_cast<float>(x0) / sw * 2 - 1, bx = static_cast<float>(x1) / sw * 2 - 1;
+    const float ay = static_cast<float>(y0) / sh * 2 - 1, by = static_cast<float>(y1) / sh * 2 - 1;
+    const float u0 = static_cast<float>(x0) / tw, u1 = static_cast<float>(x1) / tw, v0 = static_cast<float>(y0) / th, v1 = static_cast<float>(y1) / th;
+    const float quad[16] = {ax, ay, u0, v0, bx, ay, u1, v0, ax, by, u0, v1, bx, by, u1, v1};
+    glBindFramebuffer(GL_FRAMEBUFFER, g_scratch_fbo[i]);
+    glViewport(0, 0, static_cast<GLsizei>(g_scratch_w[i]), static_cast<GLsizei>(g_scratch_h[i]));
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(g_copy);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quad);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, quad + 2);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    g_gpu_busy = true;
+    ++g_count.copies;
+    return g_scratch[i];
 }
 
 // The texture of setup s, for drawing into target `into`. RAM must be current for the
@@ -827,18 +931,9 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         out.tex = t.tex;
         if (&t == &into) {
             // The GS reads the frame it draws into; GL may not, so sample a copy.
-            GLuint &copy = g_scratch[1];
-            glBindTexture(GL_TEXTURE_2D, copy);
-            if (g_scratch_w[1] != t.w || g_scratch_h[1] != t.h) {
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-                g_scratch_w[1] = t.w;
-                g_scratch_h[1] = t.h;
-            }
-            gpu_wait();
-            glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.h));
-            ++g_count.copies;
-            out.tex = copy;
+            out.tex = copy_target(1, t, 0, 0, static_cast<int>(t.w), static_cast<int>(t.h));
+            out.norm_w = 1.0f / static_cast<float>(g_scratch_w[1]);
+            out.norm_h = 1.0f / static_cast<float>(g_scratch_h[1]);
         }
         ++g_count.direct;
         return true;
@@ -851,7 +946,10 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         std::uint32_t *px = g_pixels.data();
         for (std::uint32_t y = 0; y < th; ++y)
             for (std::uint32_t x = 0; x < tw; ++x) *px++ = texel(s, read_pixel(s.tpsm, s.tbp, s.tbw, x, y));
-        if (!e.tex) glGenTextures(1, &e.tex);
+        if (!e.tex) {
+            glGenTextures(1, &e.tex);
+            g_texture_texels += static_cast<std::uint64_t>(tw) * th;
+        }
         glBindTexture(GL_TEXTURE_2D, e.tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(tw), static_cast<GLsizei>(th), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
         e.span = span;
@@ -976,21 +1074,9 @@ struct Pass {
 };
 
 void copy_for_reads(Target &t, int x0, int y0, int x1, int y1) {
-    GLuint &copy = g_scratch[0];
-    glBindTexture(GL_TEXTURE_2D, copy);
-    if (g_scratch_w[0] != t.w || g_scratch_h[0] != t.h) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
-        g_scratch_w[0] = t.w;
-        g_scratch_h[0] = t.h;
-    }
     x0 = std::max(x0, 0), y0 = std::max(y0, 0);
     x1 = std::min(x1, static_cast<int>(t.w)), y1 = std::min(y1, static_cast<int>(t.h));
-    if (x0 >= x1 || y0 >= y1) return;
-    gpu_wait();
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, x0, y0, x1 - x0, y1 - y0);
-    ++g_count.copies;
+    if (x0 < x1 && y0 < y1) copy_target(0, t, x0, y0, x1, y1);
 }
 
 int wrap_mode(std::uint32_t wm, bool direct) {
@@ -1127,17 +1213,18 @@ void run(Batch &b) {
     }
     if (passes.empty()) return;
 
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-    glViewport(0, 0, static_cast<GLsizei>(t->w), static_cast<GLsizei>(t->h));
-    glEnable(GL_SCISSOR_TEST);
     const int sx0 = static_cast<int>(s.scax0), sy0 = static_cast<int>(s.scay0);
     const int sx1 = std::min(static_cast<int>(s.scax1), static_cast<int>(t->w) - 1), sy1 = std::min(static_cast<int>(s.scay1), static_cast<int>(t->h) - 1);
     if (sx1 < sx0 || sy1 < sy0) return;
+    if (fetch || date)
+        copy_for_reads(*t, std::max(sx0, static_cast<int>(std::floor(b.minx))), std::max(sy0, static_cast<int>(std::floor(b.miny))),
+                       std::min(sx1, static_cast<int>(std::ceil(b.maxx))) + 1, std::min(sy1, static_cast<int>(std::ceil(b.maxy))) + 1);
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glViewport(0, 0, static_cast<GLsizei>(t->w), static_cast<GLsizei>(t->h));
+    glEnable(GL_SCISSOR_TEST);
     glScissor(sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1);
 
     if (fetch || date) {
-        copy_for_reads(*t, std::max(sx0, static_cast<int>(std::floor(b.minx))), std::max(sy0, static_cast<int>(std::floor(b.miny))),
-                       std::min(sx1, static_cast<int>(std::ceil(b.maxx))) + 1, std::min(sy1, static_cast<int>(std::ceil(b.maxy))) + 1);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, g_scratch[0]);
         glActiveTexture(GL_TEXTURE0);
@@ -1420,6 +1507,7 @@ void reset() {
     g_targets.clear();
     for (auto &e : g_textures) glDeleteTextures(1, &e.second.tex);
     g_textures.clear();
+    g_texture_texels = 0;
     g_generation = ~0u;
 }
 
@@ -1427,8 +1515,8 @@ void stats() {
     if (!g_wanted) return;
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "
-                 "%llu texture decodes (%llu texels), %llu direct target samples, %llu copies, %llu fetch batches, %llu passes dropped; %llu cached textures; "
-                 "%llu shaders (%.0f ms to build)\n",
+                 "%llu texture decodes (%llu texels), %llu direct target samples, %llu copies, %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "
+                 "%llu targets kept; %llu shaders (%.0f ms to build)\n",
                  static_cast<unsigned long long>(g_count.batches), static_cast<unsigned long long>(g_count.passes), static_cast<unsigned long long>(g_count.prims),
                  static_cast<unsigned long long>(g_count.targets), static_cast<unsigned long long>(g_count.downloads),
                  static_cast<unsigned long long>(g_count.download_px), static_cast<unsigned long long>(g_count.uploads),
@@ -1436,6 +1524,7 @@ void stats() {
                  static_cast<unsigned long long>(g_count.decode_px), static_cast<unsigned long long>(g_count.direct),
                  static_cast<unsigned long long>(g_count.copies), static_cast<unsigned long long>(g_count.fetch),
                  static_cast<unsigned long long>(g_count.dropped), static_cast<unsigned long long>(g_textures.size()),
+                 static_cast<unsigned long long>(g_texture_texels), static_cast<unsigned long long>(g_targets.size()),
                  static_cast<unsigned long long>(g_programs.size()), g_compile_ms);
 }
 

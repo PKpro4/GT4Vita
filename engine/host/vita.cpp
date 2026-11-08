@@ -11,10 +11,12 @@
 #include "vita.hpp"
 
 #include <psp2/io/stat.h>
+#include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/power.h>
 
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +29,22 @@
 extern "C" {
 int _newlib_heap_size_user = 128 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
+
+// vitaGL (built with LOG_ERRORS=1, tools/build_vitagl.sh) reports GL errors and failed
+// allocations through sceClibPrintf, which only a debug console sees. This definition takes
+// the place of the system stub, so the first 300 messages go to log.txt instead. Formatted
+// by the system's own sceClibVsnprintf: newlib lacks some of the length modifiers vitaGL uses.
+int sceClibPrintf(const char *format, ...) {
+    static int count = 0;
+    if (count >= 300) return 0;
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    const int n = sceClibVsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    std::fprintf(stderr, "[vitaGL] %s%s", text, ++count == 300 ? "[vitaGL] (no more messages)\n" : "");
+    return n;
+}
 }
 
 namespace {
