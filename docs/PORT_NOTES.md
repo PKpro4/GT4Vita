@@ -571,6 +571,31 @@ Race input schedule (absolute frames from boot, blank card): `300:start 600:cros
 | [Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL) | `2bdbe895ddc6` (the commit the hardfp SDK ships) | LGPL-3.0 | OpenGL on GXM for the Vita | Linked into the VPK (static, unmodified source). Rebuilt with `STORE_DEPTH_STENCIL=1` by `tools/build_vitagl.sh`. The LGPL's relinking terms apply when a binary is shared; the VPK is personal use only (D3). |
 | [matt-pulsipher/GT3-revisited](https://github.com/matt-pulsipher/GT3-revisited) | `9214e88450fd` (11-06) | MIT | Clean reimplementation of the GT3 engine (about 150k lines), reads the disc at runtime | Full game playable on Windows, macOS, Linux, Android (arm64), iOS and Quest. Reference for structure only (GT3 formats ≠ GT4). |
 
+### GT4Recomp revisited for speed (2026-11-08, owner asked)
+
+Still at `59f27aa` (no newer commits). Its `docs/FRAME-COST-STUDY.md` (2026-10-21) measured
+a headless day race on a Ryzen 7 5700X:
+- **8.2 ms a frame**, of which translated game code (with what it calls) is **2.9 ms**.
+- The rest is emulation plumbing: VIF1 posting 1.2, GS stream 0.8, run loop 0.8, IOP 0.5,
+  and 1.4 ms waiting for the VU1 worker thread.
+
+What it means here (estimate):
+- The Vita ran a race about 20× slower than this laptop (Phase 3), and a 5700X core is
+  about 1.5–2× this laptop's. So their whole frame would be roughly 250–330 ms on one Vita
+  core (3–4 fps).
+- **The game code alone would be about 90–115 ms, a ceiling near 10 fps** even if every
+  other cost went to zero.
+- Their work does not make races playable on the Vita. It does point at real Phase 5
+  gains, all in their own MIT code:
+  - VU1 on its own core (MTVU), with VIF1 jobs coalesced per DMA chain (their per-job
+    overhead made MTVU slower until batched);
+  - the night flare readback deferred;
+  - NEON for the 4-wide float helpers (a fifth of EE time in races on arm64, per their
+    Android plan).
+- Not usable directly: it is Windows and Vulkan only, its build needs private files, and
+  its renderers need Vulkan compute or storage images (the Vita has neither).
+- A decompilation-based source port is out of scope for that project too.
+
 ### How each handles the PS2 hardware
 
 | | GS (graphics) | VU1 microcode | VU0 | EE game code | IOP, sound, movies |
