@@ -164,6 +164,14 @@ vitaGL findings (all handled in `hw.cpp` or the vitaGL build):
 
 ### Hardware test 3 (pending): VPK 00.04 with `PS2_GS=hw`
 
+First try (2026-11-08, 12:42): the vitaGL loading logo spun with no sound.
+- The log said "vitaGL did not start", then SDL's GXM init failed.
+- Cause: `vglInitExtended` returns whether it **lowered the resolution**
+  (`res_fallback` in vgl.c), not whether it started. `window.cpp` read the normal `false` as a
+  failure, switched to the software renderer, and SDL then tried to start GXM a second time.
+- Fixed by ignoring the result.
+- `ur0:data/libshacccg.suprx` is present (the check passed).
+
 1. With the owner's OK, copy `engine/build/vita-gt4/eboot.bin` to `ux0:app/GT4V00001/`.
    An untouched `options.txt` switches itself to `PS2_GS=hw`.
 2. The owner plays as in test 2 (title, menus, car viewer, a race) for a few minutes.

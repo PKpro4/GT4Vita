@@ -90,13 +90,9 @@ bool start_vitagl() {
         setenv("PS2_DRAW_EVERY", "60", 0);  // the software renderer is far too slow for every frame
         return false;
     }
-    // Textures in CDRAM; leave 64 MB of user RAM to the runtime.
-    if (!vglInitExtended(0, 960, 544, 64 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
-        std::fprintf(stderr, "[window] vitaGL did not start: software renderer instead of PS2_GS=hw\n");
-        setenv("PS2_GS", "cpu", 1);
-        setenv("PS2_DRAW_EVERY", "60", 0);  // the software renderer is far too slow for every frame
-        return false;
-    }
+    // Textures in CDRAM; leave 64 MB of user RAM to the runtime. The result only says whether
+    // vitaGL lowered the resolution (vgl.c returns res_fallback), not whether it started.
+    if (vglInitExtended(0, 960, 544, 64 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) std::fprintf(stderr, "[window] vitaGL lowered the resolution\n");
     return true;
 }
 #endif
