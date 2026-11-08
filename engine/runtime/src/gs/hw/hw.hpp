@@ -1,0 +1,56 @@
+#pragma once
+
+// Hardware GS renderer on GLES2 (vitaGL on the Vita, Mesa EGL on Linux). GS memory stays
+// in RAM and stays the master for transfers, CLUT loads and readback; render targets are
+// GL textures, downloaded into GS memory when the CPU needs those bytes and re-uploaded
+// when RAM writes land on them. Selected with PS2_GS=hw (docs/PORT_NOTES.md, D8).
+
+#include "../gs.hpp"
+
+#include <cstdint>
+
+namespace ps2::gs::hw {
+
+#ifdef PS2_HW
+
+// True when PS2_GS=hw asked for this renderer and GL has not failed.
+bool on();
+// Reads PS2_GS. GL itself comes up on first use (on Linux: a headless EGL context).
+void init();
+
+void draw(const State &s, const Vertex *v, int count);
+
+// The CPU is about to read GS memory bytes [first, end): targets drawn there since their
+// last download are downloaded first.
+void before_read(std::uint32_t first, std::uint32_t end);
+// The CPU is about to write [first, end): as before_read, and the bytes are marked changed,
+// so targets and cached textures there are refreshed before the GPU uses them again.
+void before_write(std::uint32_t first, std::uint32_t end);
+// Byte range of GS memory a rectangle of a buffer covers (whole 8 KB pages).
+void range(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h,
+           std::uint32_t &first, std::uint32_t &end);
+
+// Draws the displayed buffer into the default framebuffer, sized width x height.
+bool present(const DisplayRegs &regs, std::uint32_t width, std::uint32_t height);
+void flush();
+// Forgets every target and texture (GS memory was cleared or replaced).
+void reset();
+void stats();
+
+#else
+
+inline bool on() { return false; }
+inline void init() {}
+inline void draw(const State &, const Vertex *, int) {}
+inline void before_read(std::uint32_t, std::uint32_t) {}
+inline void before_write(std::uint32_t, std::uint32_t) {}
+inline void range(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t &first,
+                  std::uint32_t &end) { first = end = 0; }
+inline bool present(const DisplayRegs &, std::uint32_t, std::uint32_t) { return false; }
+inline void flush() {}
+inline void reset() {}
+inline void stats() {}
+
+#endif
+
+}

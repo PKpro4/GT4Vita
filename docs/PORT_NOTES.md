@@ -35,9 +35,134 @@ honestly).
 | 0 Recon | **done**; the owner said go and accepted D1–D4 | 2026-11-07 |
 | 1 Linux baseline | **done**; the owner said "go phase 2" | 2026-11-07 |
 | 2 Portability | **done**; the owner said "continue" (go for Phase 3) | 2026-11-07 |
-| 3 Vita bring-up | **done, report given**: boots on hardware, menus, input and a race work; race about 1 fps. Waiting for "go" | 2026-11-07 |
+| 3 Vita bring-up | **done**: boots on hardware, menus, input and a race work; race about 1 fps. The owner said go | 2026-11-07 |
+| 4 Vita renderer | **in progress**: vitaGL hardware GS renderer (D8), built and checked on Linux GLES2 first | 2026-11-08 |
 
-## Phase 3: Vita bring-up (done 2026-11-07, waiting for go)
+## Phase 4: real Vita renderer (in progress)
+
+The owner said "continue with phase 4" after the Phase 3 report (2026-11-08).
+
+### D8: vitaGL, a hardware GS renderer of our own, developed against Linux GLES2
+
+- **The engine's WebGPU renderer cannot run on the Vita.** It emulates GS memory in a storage
+  buffer with compute shaders (`gs/gpu/gs.wgsl`: atomics, swizzle tables). The SGX543 has
+  no compute shaders.
+- **vitaGL rather than raw GXM.** vitaGL is already in the hardfp SDK, built with its GLSL
+  translator. It compiles shaders on the device through vitaShaRK and
+  `ur0:data/libshacccg.suprx`. The owner's ACM port (Godot GLES2 on vitaGL) already needs
+  that file, so it is very likely installed. Raw GXM would need precompiled GXP shaders.
+  The SDK has no compiler for them, so we would need the same libshacccg at runtime anyway.
+  It would also mean about three times the code (memory, sync, display queue, shader
+  patcher), none of it testable off the hardware.
+- The renderer is written against the **GLES2 subset vitaGL implements**, so the same code
+  runs on Linux through Mesa EGL without a window. Every frame can be compared with the
+  software GS (the reference that matches upstream bit for bit) before the Vita sees it.
+- **Architecture:**
+  - GS memory stays in RAM and stays the master for image transfers, CLUT loads, local
+    copies and GS→EE readback (the existing CPU code).
+  - Render targets live as GL textures with a depth/stencil renderbuffer. They are
+    downloaded into GS memory when the CPU or a texture of another format needs those
+    bytes, and re-uploaded when RAM writes hit them.
+  - Textures are decoded on the CPU into a cache keyed by address, format and CLUT. Cache
+    entries are invalidated per 8 KB page.
+  - A target sampled in its own format is used directly as a texture.
+
+### What GT4 asks of the GS (capture survey, 2026-11-08)
+
+`PS2_CAPTURE` on Linux, replaying the owner's card: the movie, the title, the 3D car
+viewer and a Nürburgring race, two frames each.
+- **Race:** about 1,040 draw batches, 10,500 primitives and 157 render-target switches per
+  frame. The main scene is in a CT32 640×448 buffer (block 0D2), post-processed into
+  CT24 display buffers 000/08C. Small targets are 1EA (640×32), 15E (256-wide), 1D4/1DE
+  (64-wide) and 17E (drawn with PSM Z24 as colour).
+- **Features in use:**
+  - Textures: T4/T8 with CT32 CLUTs, CT32.
+  - Blending: additive (`(Cs-0)*FIX+Cd`), normal (`(Cs-Cd)*As+Cd`), destination-alpha
+    weighted (`(Cs-0)*Ad+Cd`), and constant mixes.
+  - Alpha test with AFAIL `rgb_only` and `zb_only`. DATE on 6–16% of primitives.
+  - FBMSK on whole bytes (alpha-only and colour-only passes) and, in the car viewer, **on
+    single alpha bits**: the car is drawn into two 320-wide buffers once per bit
+    (self-shadowing).
+  - Region clamp and region repeat. Mipmaps on about 3% of race primitives.
+  - Targets read back as textures: same format (post-processing), **CT32 read as T8**
+    (palette colour remap of the frame) and a Z24-format target read as T4.
+- **Car viewer:** 44,000 primitives per frame.
+- **Title:** 500 primitives. **Movie:** IPU frames uploaded as CT24 images.
+- vitaGL lacks `glBlendColor` (FIX is carried in the shader's output alpha) and framebuffer
+  fetch (blends GL cannot express and single-bit masks read a copy of the target instead).
+
+### What exists
+
+`PS2_GS=hw` selects the renderer; without it nothing changes (the regression below).
+- `engine/runtime/src/gs/hw/`: `hw.cpp` (the renderer, about 1,400 lines), `hw.hpp` (the
+  calls `gs.cpp` makes), `gl.hpp` (GLES2 headers, or `vitaGL.h` on the Vita).
+- `gs.cpp` sends draws to it and tells it before the CPU reads or writes GS memory (image
+  transfers, CLUT loads, local copies, the display read, state saves).
+- Linux: GLES2 through Mesa EGL without a window (`EGL_PLATFORM_SURFACELESS_MESA`).
+- Vita: `host/window.cpp` starts vitaGL when `PS2_GS=hw`. It falls back to the software
+  renderer (one frame per emulated second) when `ur0:data/libshacccg.suprx` is missing or
+  vitaGL does not start. `host/vita.cpp` now writes `PS2_GS=hw` as the default option and
+  replaces an untouched 00.03 `options.txt`; an edited one is kept. VPK version 00.04.
+- `tools/build_vitagl.sh` builds vitaGL into `upstream/vitaGL` (gitignored, see the table of
+  upstream projects); CMake links it when the library is there.
+
+How it follows the GS (the software rasterizer is the reference):
+- One fragment shader per feature set, generated from defines: texture functions,
+  fog, alpha test, the wrap modes, RGB24 alpha from TEXA, DATE, FBA.
+  - Region repeat is done as the GS does it, `(u & MINU) | MAXU`. GT4 uses masks that are not
+    2^n−1 (CLAMP `0x3F73` in the race's colour-remap pass).
+- Blending:
+  - GL blending where the GS equation maps onto it.
+  - Ad (where the GS's 0x80 means 1.0) as two DST_ALPHA passes.
+  - FIX carried in the output alpha.
+  - Everything else, and FBMSK that masks single bits, runs in the shader against a copy of
+    the target ("fetch"). The car viewer's bit-by-bit alpha passes come out exact.
+- Alpha test fail modes (`fb_only`, `zb_only`, `rgb_only`) as extra passes with colour and
+  depth masks.
+- Targets:
+  - A texture plus a 24-bit depth/stencil buffer per frame buffer address, width and format.
+  - Downloaded into GS memory when the CPU or a texture of another format needs those
+    pages, and re-uploaded when RAM writes land on them (page generation counters).
+  - A target read in its own format is sampled directly; a copy is made when it is also the
+    target being drawn.
+
+vitaGL findings (all handled in `hw.cpp` or the vitaGL build):
+1. **Depth is lost on every target switch** in the SDK's vitaGL build. It needs
+   `STORE_DEPTH_STENCIL=1` (`tools/build_vitagl.sh`). GT4 switches targets about 157 times a
+   frame and comes back to the 3D scene's depth.
+2. **`glTexSubImage2D` moves a texture sampled in the last 4 frames to new memory**, but the
+   framebuffer it is attached to keeps the old address. Uploads into targets therefore write
+   the texture memory directly on the Vita.
+3. **`glReadPixels` only waits for the GPU on the framebuffer being drawn right now.** The
+   renderer calls `glFinish` before the CPU reads or writes any target (only when draws are
+   pending). `glCopyTexSubImage2D` is a CPU readback plus an upload in vitaGL.
+4. **The GLSL translator rewrites with macros:** `mod` becomes Cg `fmod` (wrong for negative
+   values), and `s`, `t`, `st` become swizzles. The shader avoids those names and has its own
+   `mod`. It runs at full float precision.
+
+### Verified on Linux (Mesa 26.2.6 GLES2, Intel UHD 620), 2026-11-08
+
+`PS2_GS=hw` against `PS2_GS=cpu`, the same input, every 60th frame compared:
+- **Boot and movie** (1,100 frames): no pixel differs by more than 8; PSNR 52–99 dB.
+- **Replay to a Nürburgring race** (5,300 frames, 88 compared frames: menus, car select,
+  car viewer, race start):
+  - The worst frame has 0.65% of pixels differing by more than 8 (PSNR 38.9 dB); race frames
+    are at 39–40 dB.
+  - Before the region-repeat fix, race frames were 42–48% off.
+- Work over those 5,300 frames:
+  - 71,944 batches, 4.15 million primitives, 730 targets made.
+  - 6,311 downloads (542 Mpx) and 143,473 uploads (3.5 Gpx).
+  - 31,538 texture decodes, 4,085 direct target samples, 12,509 copies, 10,560 fetch batches.
+- **Not exact yet** (the log says so once each):
+  - The darken pass `Cd*FIX>>7` rounds where the GS floors (+1 or +2).
+  - Z buffers live only on the GPU. GT4 copies the race Z buffer into a colour buffer once
+    a frame (not used later in the frame we captured), reads it as a texture, and draws one
+    target with two Z buffers.
+- **The software path is unchanged:** the 7,200-frame `tools/regress.sh` run (GS=none) gives
+  the same hashes as before Phase 4.
+- **Not verified:** anything on the Vita (shader translation on the device, speed, memory).
+
+## Phase 3: Vita bring-up (done 2026-11-07)
 
 Goal: boots on the Vita, reads the owner's ISO from ux0:, reaches the menus with a minimal
 renderer and logs to ux0:data. Decided at the start (the owner said "continue" after the
@@ -388,6 +513,7 @@ Race input schedule (absolute frames from boot, blank card): `300:start 600:cros
 | [gustavocanepa/gt4-native](https://github.com/gustavocanepa/gt4-native) (not cloned) | `65e10e4b0edc` (10-19) | **GPL-3.0** (MIT up to `5799594b`) | The decomp author's native 64-bit PC port | Planning stage: 15 original functions run over a guest-memory model. Not playable, idle since 10-19. Don't copy code from it unless we accept GPL. |
 | [moesuito/gt4-staticrecomp](https://github.com/moesuito/gt4-staticrecomp) (GT4Recomp) | `59f27aa16598` (11-07) | MIT (third-party: ps2-web-recomp MIT, paraLLEl-GS LGPL-3.0+, Granite MIT; the GSdx fork is GPL-3.0 in a separate process). Launcher bundles official GT4 logo and cover art: **don't copy** | Windows x86-64 static recomp of GT4, forked from ps2-web-recomp | Release 1.2.5, beta 1.3.0-rc15 (11-06). 60 fps on PC. **Windows only** (clang-cl, VS2022, Win32/WinMM, Vulkan 1.2); its build also needs files the repo marks private. Linux and Android are plans only. |
 | [snuri00/ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) | `e026b9713240` (10-29) | MIT (`runtime/src/ipu/tables.hpp` BSD-2 from Play!) | Generic PS2 static recomp: C++ to WASM, plus a **native Linux/macOS runner** (SDL2 + wgpu-native/Vulkan) | GT4 (PAL) plays boot to races. God of War II also runs. `scripts/port.sh` goes from ISO to binary. About 25k lines for recompiler, runtime and host. |
+| [Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL) | `2bdbe895ddc6` (the commit the hardfp SDK ships) | LGPL-2.1 | OpenGL on GXM for the Vita | Linked into the VPK (static, unmodified source). Rebuilt with `STORE_DEPTH_STENCIL=1` by `tools/build_vitagl.sh`. The LGPL's relinking terms apply when a binary is shared; the VPK is personal use only (D3). |
 | [matt-pulsipher/GT3-revisited](https://github.com/matt-pulsipher/GT3-revisited) | `9214e88450fd` (11-06) | MIT | Clean reimplementation of the GT3 engine (about 150k lines), reads the disc at runtime | Full game playable on Windows, macOS, Linux, Android (arm64), iOS and Quest. Reference for structure only (GT3 formats ≠ GT4). |
 
 ### How each handles the PS2 hardware
@@ -508,6 +634,8 @@ Native floats would desync license-test demos recorded on the PS2.
   abstraction until a second frontend needs it.
 - **D7 Vita compiler flags**: `-O2 -fno-schedule-insns -fno-gcse` for the generated code
   (2.3× faster to compile, same size). Revisit with hardware timings in Phase 5.
+- **D8 Vita renderer: vitaGL** and a GS renderer of our own, tested against Linux GLES2
+  (Phase 4 section).
 
 ## Risks (ranked)
 

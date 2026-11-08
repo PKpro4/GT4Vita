@@ -114,6 +114,7 @@ bool attach_window(const WindowTarget &target);
 void resize_window(std::uint32_t width, std::uint32_t height);
 bool present_frame();
 void init_graphics();
+void renderer_stats(); // PS2_GS=hw counters so far, to stderr
 void start_render_thread();
 void start_vu_thread();
 void run_vu_thread();

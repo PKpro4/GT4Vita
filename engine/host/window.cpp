@@ -4,6 +4,10 @@
 #ifdef __vita__
 #include "vita.hpp"
 #endif
+#if defined(__vita__) && defined(PS2_HW)
+#include <psp2/io/stat.h>
+#include <vitaGL.h>
+#endif
 
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -70,6 +74,32 @@ std::uint32_t g_tex_w = 0, g_tex_h = 0;
 std::uint64_t g_last = 0;
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
+bool g_vitagl = false;
+
+#if defined(__vita__) && defined(PS2_HW)
+// PS2_GS=hw on the Vita: vitaGL draws the frames, so no SDL renderer (it would claim GXM).
+// vitaGL compiles its shaders on the console with ur0:data/libshacccg.suprx; without that
+// file the software renderer is used.
+bool start_vitagl() {
+    const char *gs = std::getenv("PS2_GS");
+    if (!gs || std::strcmp(gs, "hw") != 0) return false;
+    SceIoStat stat;
+    if (sceIoGetstat("ur0:data/libshacccg.suprx", &stat) < 0) {
+        std::fprintf(stderr, "[window] ur0:data/libshacccg.suprx is missing: software renderer instead of PS2_GS=hw\n");
+        setenv("PS2_GS", "cpu", 1);
+        setenv("PS2_DRAW_EVERY", "60", 0);  // the software renderer is far too slow for every frame
+        return false;
+    }
+    // Textures in CDRAM; leave 64 MB of user RAM to the runtime.
+    if (!vglInitExtended(0, 960, 544, 64 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) {
+        std::fprintf(stderr, "[window] vitaGL did not start: software renderer instead of PS2_GS=hw\n");
+        setenv("PS2_GS", "cpu", 1);
+        setenv("PS2_DRAW_EVERY", "60", 0);  // the software renderer is far too slow for every frame
+        return false;
+    }
+    return true;
+}
+#endif
 
 bool create_renderer() {
     g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
@@ -254,6 +284,9 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
 void present() {
     if (g_gpu_present) {
         ps2::present_frame();
+#if defined(__vita__) && defined(PS2_HW)
+        if (g_vitagl) vglSwapBuffers(GL_FALSE);
+#endif
         return;
     }
     std::uint32_t w = 0, h = 0;
@@ -351,6 +384,8 @@ void show_speed() {
     SDL_SetWindowTitle(g_window, title);
 #ifdef __vita__
     std::fprintf(stderr, "[speed] frame %llu: %s, free %.0f MB\n", static_cast<unsigned long long>(ps2::frame_count()), title, vita_free_mb());
+    static int reports = 0;
+    if (++reports % 12 == 0) ps2::renderer_stats(); // once a minute: the app is closed, never exits
     vita_keep_awake();
 #endif
     start = now;
@@ -420,9 +455,12 @@ bool open_window(bool fullscreen) {
 }
 
 int run_window(const std::function<int()> &emulate) {
+#if defined(__vita__) && defined(PS2_HW)
+    g_vitagl = start_vitagl();
+#endif
     ps2::init_graphics();
-    g_gpu_present = attach_gpu();
-    std::fprintf(stderr, "[window] %s\n", g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
+    g_gpu_present = g_vitagl || attach_gpu();
+    std::fprintf(stderr, "[window] %s\n", g_vitagl ? "presenting through vitaGL" : g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
     if (!g_gpu_present && !create_renderer()) return 1;
     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {

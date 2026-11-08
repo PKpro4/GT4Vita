@@ -3,6 +3,7 @@
 #include "gif.hpp"
 #include "queue.hpp"
 #include "raster.hpp"
+#include "hw/hw.hpp"
 #include "../hw.hpp"
 #ifdef PS2_GPU
 #include "gpu/gpu.hpp"
@@ -155,7 +156,7 @@ std::uint32_t page_address(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, 
 
 void raise(std::uint32_t bit) {
     g_csr |= bit;
-    if (!(g_imr & (bit << 8))) hw::intc_raise(0);
+    if (!(g_imr & (bit << 8))) ps2::hw::intc_raise(0);
 }
 
 std::uint32_t bits_per_pixel(std::uint32_t psm) {
@@ -293,6 +294,24 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
     }
 }
 
+// PS2_GS=hw: the pages a transfer is about to read (dir 1, 2) or write (dir 0, 2).
+void hw_transfer(std::uint64_t dir) {
+    if (!hw::on()) return;
+    const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+    const std::uint32_t w = static_cast<std::uint32_t>(reg) & 0xFFFu, h = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
+    std::uint32_t first, end;
+    if (dir == 1 || dir == 2) {
+        hw::range(static_cast<std::uint32_t>(buf) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, static_cast<std::uint32_t>(buf >> 24) & 0x3Fu,
+                  static_cast<std::uint32_t>(pos) & 0x7FFu, static_cast<std::uint32_t>(pos >> 16) & 0x7FFu, w, h, first, end);
+        hw::before_read(first, end);
+    }
+    if (dir == 0 || dir == 2) {
+        hw::range(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
+                  static_cast<std::uint32_t>(pos >> 32) & 0x7FFu, static_cast<std::uint32_t>(pos >> 48) & 0x7FFu, w, h, first, end);
+        hw::before_write(first, end);
+    }
+}
+
 void local_copy() {
     const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
     const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, spsm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
@@ -338,6 +357,13 @@ void load_clut(std::uint64_t tex0) {
     const bool eight = psm == PSMT8 || psm == PSMT8H;
     const std::uint32_t entries = eight ? 256u : 16u;
     const std::uint32_t texclut = static_cast<std::uint32_t>(g_state.texclut);
+    if (hw::on()) {
+        std::uint32_t first, end;
+        const std::uint32_t cformat = cpsm == 0 ? PSMCT32 : cpsm;
+        if (csm) hw::range(cbp, texclut & 0x3Fu, cformat, ((texclut >> 6) & 0x3Fu) * 16, (texclut >> 12) & 0x3FFu, entries, 1, first, end);
+        else hw::range(cbp, 1, cformat, 0, 0, eight ? 16 : 8, eight ? 16 : 2, first, end);
+        hw::before_read(first, end);
+    }
     for (std::uint32_t i = 0; i < entries; ++i) {
         std::uint32_t x, y;
         if (csm) {
@@ -457,6 +483,7 @@ void init() {
     if (built) return;
     build_tables();
     built = true;
+    hw::init();
 #ifdef PS2_GPU
     const char *backend = std::getenv("PS2_GS");
     const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 ? gpu::Mode::primary : std::strcmp(backend, "both") == 0 ? gpu::Mode::mirror : gpu::Mode::off;
@@ -476,6 +503,7 @@ void render_reset() {
     g_transfer = Transfer{};
     g_primitives = 0;
     raster::reset();
+    hw::reset();
 }
 
 // A reset through CSR clears the drawing environment, not just the vertex queue,
@@ -556,6 +584,7 @@ bool active() {
 void dump_target(std::uint64_t frame, int rows, const char *why) {
     const std::uint32_t fbp = static_cast<std::uint32_t>(frame) & 0x1FFu, fbw = static_cast<std::uint32_t>(frame >> 16) & 0x3Fu, psm = static_cast<std::uint32_t>(frame >> 24) & 0x3Fu;
     if (!fbw || rows <= 0) return;
+    hw::before_read(0, kMemorySize);
 #ifdef PS2_GPU
     if (gpu_on() && !cpu_raster()) gpu::download(g_memory);
 #endif
@@ -685,7 +714,11 @@ void kick(bool draw) {
     const int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
     if (s.count < needed) return;
     if (draw) {
-        if (cpu_raster() && draws()) raster::draw(s, s.queue, needed);
+        if (hw::on()) {
+            if (draws()) hw::draw(s, s.queue, needed);
+        } else if (cpu_raster() && draws()) {
+            raster::draw(s, s.queue, needed);
+        }
 #ifdef PS2_GPU
         if (gpu_on()) gpu::draw(s, s.queue, needed);
 #endif
@@ -806,6 +839,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
                          static_cast<unsigned long long>(s.bitbltbuf), static_cast<unsigned long long>(s.trxpos), static_cast<unsigned long long>(s.trxreg));
         }
         capture::transfer(s, value);
+        hw_transfer(value & 3u);
         s.trxdir = value;
         g_transfer = Transfer{};
         g_carried = 0;
@@ -1036,7 +1070,7 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
         break;
     case 0x1010:
         g_imr = value;
-        if (g_csr & ~(g_imr >> 8) & 0x1Fu) hw::intc_raise(0);
+        if (g_csr & ~(g_imr >> 8) & 0x1Fu) ps2::hw::intc_raise(0);
         break;
     case 0x1040: g_busdir = value; break;
     case 0x1080: g_siglblid = value; break;
@@ -1069,7 +1103,12 @@ bool attach_window(int kind, void *display, std::uint64_t window, void *surface,
 #endif
 }
 
+// Size of the default framebuffer hw::present draws into (the Vita screen unless a host says otherwise).
+std::uint32_t g_hw_width = 960, g_hw_height = 544;
+
 void resize_window(std::uint32_t width, std::uint32_t height) {
+    g_hw_width = width;
+    g_hw_height = height;
 #ifdef PS2_GPU
     gpu::resize_surface(width, height);
 #else
@@ -1098,6 +1137,7 @@ DisplayRegs display_regs() { return DisplayRegs{g_pmode, g_smode2, {g_dispfb[0],
 bool present() { return present(display_regs()); }
 
 bool present(const DisplayRegs &r) {
+    if (hw::on()) return hw::present(r, g_hw_width, g_hw_height);
 #ifdef PS2_GPU
     if (!gpu::has_surface()) return false;
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
@@ -1138,6 +1178,11 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
         if (compare) g_gpu_frame.clear(), gpu::display(src, g_gpu_frame, gw, gh);
     }
 #endif
+    if (hw::on()) {
+        std::uint32_t first, end;
+        hw::range(fbp * 32, fbw, psm, dbx, dby, width, halved ? (height + 1) / 2 : height, first, end);
+        hw::before_read(first, end);
+    }
     rgba.resize(static_cast<std::size_t>(width) * height);
     for (std::uint32_t y = 0; y < height; ++y)
         for (std::uint32_t x = 0; x < width; ++x) {
@@ -1275,6 +1320,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
 std::uint64_t primitives_drawn() { return g_primitives; }
 
 void dump_region(const char *spec) {
+    hw::before_read(0, kMemorySize);
 #ifdef PS2_GPU
     if (gpu_on() && !cpu_raster()) gpu::download(g_memory);
 #endif
@@ -1295,6 +1341,7 @@ void dump_region(const char *spec) {
 
 void stats() {
     if (const char *spec = std::getenv("PS2_DUMP_VRAM")) dump_region(spec);
+    hw::stats();
 #ifdef PS2_GPU
     gpu::stats();
 #endif
@@ -1343,6 +1390,8 @@ void render_state(ps2::state::Stream &s) {
     s.size(g_carried);
     std::vector<std::uint32_t> vram, clut;
     std::uint32_t scale = 1;
+    if (s.saving()) hw::before_read(0, kMemorySize);
+    else hw::reset();
 #ifdef PS2_GPU
     if (s.saving() && gpu_on()) {
         gpu::download(g_memory);

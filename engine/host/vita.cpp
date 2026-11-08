@@ -40,6 +40,20 @@ const char kDefaultOptions[] =
     "\n"
     "# One thread (the threaded mode is not tested on the Vita yet).\n"
     "PS2_ONE_THREAD=1\n"
+    "# GPU renderer (vitaGL; needs ur0:data/libshacccg.suprx). PS2_GS=cpu is the software\n"
+    "# rasterizer (add PS2_DRAW_EVERY=60 to draw one frame per emulated second);\n"
+    "# PS2_GS=none draws nothing (fastest, black screen).\n"
+    "PS2_GS=hw\n"
+    "# GT4_ISO=ux0:data/gt4vita/gt4.iso\n";
+
+// The defaults up to 00.03 (software renderer). An untouched copy on the card is replaced by
+// the current defaults; an edited one is kept.
+const char kOldDefaultOptions[] =
+    "# GT4Vita options. KEY=VALUE sets a switch, lines starting with - are runner arguments\n"
+    "# (for example --press 5000:cross). Delete this file to get the defaults back.\n"
+    "\n"
+    "# One thread (the threaded mode is not tested on the Vita yet).\n"
+    "PS2_ONE_THREAD=1\n"
     "# Software rasterizer, but only for the two frames before every 60th: a snapshot per\n"
     "# emulated second. PS2_GS=none draws nothing (fastest, black screen).\n"
     "PS2_GS=cpu\n"
@@ -67,7 +81,7 @@ std::string read_options() {
         char buffer[4096];
         for (std::size_t n; (n = std::fread(buffer, 1, sizeof buffer, f)) > 0;) text.append(buffer, n);
         std::fclose(f);
-        return text;
+        if (text != kOldDefaultOptions) return text;
     }
     if (std::FILE *f = std::fopen(path.c_str(), "wb")) {
         std::fputs(kDefaultOptions, f);

@@ -3,6 +3,7 @@
 #include "vif.hpp"
 #include "vu_micro.hpp"
 #include "gs/gs.hpp"
+#include "gs/hw/hw.hpp"
 #include "gs/queue.hpp"
 #include "hw.hpp"
 #include "iop/iop.hpp"
@@ -526,6 +527,7 @@ bool attach_window(const WindowTarget &t) { return gs::attach_window(static_cast
 void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_window(width, height); }
 bool present_frame() { return gs::present(); }
 void init_graphics() { gs::init(); }
+void renderer_stats() { gs::hw::stats(); }
 void start_render_thread() { gs::start_thread(); }
 void start_vu_thread() { gs::queue::vu().start(32u << 20); }
 

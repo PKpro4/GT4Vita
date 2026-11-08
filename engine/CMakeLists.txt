@@ -66,6 +66,31 @@ if(NOT EMSCRIPTEN)
 endif()
 target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
 
+# Hardware GS renderer (PS2_GS=hw, GT4Vita D8): GLES2 through Mesa EGL on Linux, vitaGL on
+# the Vita. The Vita needs vitaGL built with STORE_DEPTH_STENCIL=1 (tools/build_vitagl.sh):
+# the SDK's build drops a framebuffer's depth whenever drawing moves to another target.
+if(VITA)
+    set(PS2_VITAGL_LIB "${CMAKE_SOURCE_DIR}/../upstream/vitaGL/libvitaGL.a" CACHE FILEPATH "vitaGL from tools/build_vitagl.sh")
+    if(EXISTS "${PS2_VITAGL_LIB}")
+        target_sources(ps2runtime PRIVATE runtime/src/gs/hw/hw.cpp)
+        target_compile_definitions(ps2runtime PRIVATE PS2_HW)
+        target_link_libraries(ps2runtime PUBLIC "${PS2_VITAGL_LIB}" vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub
+            SceKernelDmacMgr_stub SceGxm_stub SceDisplay_stub SceAppMgr_stub SceCommonDialog_stub SceIme_stub SceSysmodule_stub)
+        set(PS2_HW_VITA ON)
+    else()
+        message(WARNING "no ${PS2_VITAGL_LIB}: building without PS2_GS=hw (run tools/build_vitagl.sh)")
+    endif()
+elseif(NOT EMSCRIPTEN)
+    find_path(PS2_GLES2_INCLUDE GLES2/gl2.h)
+    find_library(PS2_GLES2_LIB GLESv2)
+    find_library(PS2_EGL_LIB EGL)
+    if(PS2_GLES2_INCLUDE AND PS2_GLES2_LIB AND PS2_EGL_LIB)
+        target_sources(ps2runtime PRIVATE runtime/src/gs/hw/hw.cpp)
+        target_compile_definitions(ps2runtime PRIVATE PS2_HW)
+        target_link_libraries(ps2runtime PUBLIC ${PS2_GLES2_LIB} ${PS2_EGL_LIB})
+    endif()
+endif()
+
 set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
 if(PS2_WGPU AND (EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a"))
     set(PS2_GS_WGSL "${CMAKE_BINARY_DIR}/gs_wgsl.cpp")
@@ -136,10 +161,13 @@ if(PS2_GENERATED)
         # The Vita app: the SDL2 frontend plus host/vita.cpp (log, options file, paths under
         # ux0:data/gt4vita), packed as a VPK. ATTRIBUTE2=12 asks for the extended memory budget.
         target_sources(ps2run PRIVATE host/vita.cpp)
+        if(PS2_HW_VITA)
+            target_compile_definitions(ps2run PRIVATE PS2_HW)
+        endif()
         include("${VITASDK}/share/vita.cmake" REQUIRED)
         set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
         vita_create_self(eboot.bin ps2run)
-        vita_create_vpk(GT4Vita.vpk GT4V00001 eboot.bin VERSION 00.03 NAME "GT4Vita"
+        vita_create_vpk(GT4Vita.vpk GT4V00001 eboot.bin VERSION 00.04 NAME "GT4Vita"
             FILE host/vita/sce_sys/icon0.png sce_sys/icon0.png
                  host/vita/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
                  host/vita/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
