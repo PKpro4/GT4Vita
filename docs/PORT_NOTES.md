@@ -162,6 +162,17 @@ vitaGL findings (all handled in `hw.cpp` or the vitaGL build):
   the same hashes as before Phase 4.
 - **Not verified:** anything on the Vita (shader translation on the device, speed, memory).
 
+### Hardware test 3 (pending): VPK 00.04 with `PS2_GS=hw`
+
+1. With the owner's OK, copy `engine/build/vita-gt4/eboot.bin` to `ux0:app/GT4V00001/`.
+   An untouched `options.txt` switches itself to `PS2_GS=hw`.
+2. The owner plays as in test 2 (title, menus, car viewer, a race) for a few minutes.
+3. Read `ux0:data/gt4vita/log.txt`:
+   - the `[window]` line: vitaGL started, or why not (`libshacccg.suprx` missing);
+   - `[hw] shader compile failed` lines (the translator on the device);
+   - the `[speed]` lines (fps, free memory);
+   - the `[hw]` counter line once a minute (shader count and build time).
+
 ## Phase 3: Vita bring-up (done 2026-11-07)
 
 Goal: boots on the Vita, reads the owner's ISO from ux0:, reaches the menus with a minimal
