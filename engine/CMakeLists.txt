@@ -161,6 +161,15 @@ if(PS2_GENERATED)
         # The Vita app: the SDL2 frontend plus host/vita.cpp (log, options file, paths under
         # ux0:data/gt4vita), packed as a VPK. ATTRIBUTE2=12 asks for the extended memory budget.
         target_sources(ps2run PRIVATE host/vita.cpp)
+        # libgcc and libstdc++ reach pthread through weak references, which a static link leaves
+        # at 0 unless something else pulls those functions in. They decide whether threads
+        # exist by pthread_cancel: without it thread_local is one copy shared by all threads
+        # and std::mutex locks nothing, which corrupted the heap in threaded mode (00.05,
+        # test 5). std::condition_variable and call_once would call the others at address 0.
+        foreach(symbol pthread_cancel pthread_once pthread_cond_wait pthread_cond_timedwait pthread_cond_signal
+                       pthread_cond_broadcast pthread_cond_destroy)
+            target_link_options(ps2run PRIVATE "LINKER:--undefined=${symbol}")
+        endforeach()
         if(PS2_HW_VITA)
             target_compile_definitions(ps2run PRIVATE PS2_HW)
         endif()

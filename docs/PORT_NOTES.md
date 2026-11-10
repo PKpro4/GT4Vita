@@ -283,6 +283,30 @@ Verified on Linux (headless Mesa GLES2, the test-3 race route, 5,300 frames, one
 - The condition-variable wait path, forced on for one Linux build: same speed and the same
   state hashes at frames 500–2000 as the futex path.
 
+### Hardware test 5 (2026-11-10): VPK 00.05, eboot md5 5e8003b2…
+
+**Crashed at the start** (frame 55, in the boot logos). The one `[speed]` line before it read
+10.9 fps (00.04: about 3 there), with the GS thread "idle 176%".
+- The dump: the main thread (GS, vitaGL) died in newlib `_free_r`, freeing a `std::function`
+  in `render_pending`. So the heap was already corrupted.
+- Cause: `__gthread_active_p` in the eboot is `movw/movt r0, #0`. libgcc and libstdc++ decide
+  whether threads exist through a weak reference to `pthread_cancel`, and the static link
+  left it at 0. As a result:
+  - emulated TLS (`__emutls_get_address`) keeps one copy for all threads;
+  - `std::mutex` locks nothing.
+- So `thread_local Role g_role` (`gs/queue.cpp`) was shared. When the main thread set Render,
+  the emulation thread also posted straight into the render ring, while the VU thread was
+  forwarding into it. Two producers on a one-producer ring corrupted it, then the heap.
+  - The "idle 176%" is the same bug: the other threads' waits were counted as the GS
+    thread's.
+- `pthread_once` and the `pthread_cond_*` functions behind `std::condition_variable` were weak
+  and undefined too (address 0).
+- Fix (`engine/CMakeLists.txt`, Vita only): `--undefined=` for `pthread_cancel`,
+  `pthread_once` and the five `pthread_cond_*` functions. In the new eboot
+  `__gthread_active_p` loads `pthread_cancel`'s address, and no weak pthread reference is left
+  but `_pthread_stack_default_user` (an optional setting).
+- Not testable on Linux: glibc has no such weak-reference split.
+
 ## Phase 3: Vita bring-up (done 2026-11-07)
 
 Goal: boots on the Vita, reads the owner's ISO from ux0:, reaches the menus with a minimal
