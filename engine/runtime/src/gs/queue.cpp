@@ -15,9 +15,10 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #else
-#include <chrono>
-#include <thread>
+#include <condition_variable>
+#include <mutex>
 #endif
+#include <cstdio>
 
 namespace ps2::gs::queue {
 
@@ -29,13 +30,33 @@ Ring g_render, g_vu;
 thread_local Role g_role = Role::Emulation;
 std::atomic<std::uint64_t> g_waited_us[3] = {};
 
+// What each role waits on right now (for describe_waits), set for the length of a wait.
+std::atomic<const char *> g_waiting_on[3] = {};
+std::atomic<std::uint32_t> g_waiting_seen[3] = {};
+std::atomic<const std::atomic<std::uint32_t> *> g_waiting_value[3] = {};
+
 struct WaitTimer {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    explicit WaitTimer(const char *what, const std::atomic<std::uint32_t> *value = nullptr, std::uint32_t seen = 0) {
+        const int r = static_cast<int>(g_role);
+        g_waiting_seen[r].store(seen);
+        g_waiting_value[r].store(value);
+        g_waiting_on[r].store(what);
+    }
     ~WaitTimer() {
+        const int r = static_cast<int>(g_role);
+        g_waiting_on[r].store(nullptr);
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
-        g_waited_us[static_cast<int>(g_role)].fetch_add(static_cast<std::uint64_t>(us), std::memory_order_relaxed);
+        g_waited_us[r].fetch_add(static_cast<std::uint64_t>(us), std::memory_order_relaxed);
     }
 };
+
+#if !defined(__EMSCRIPTEN__) && !defined(__linux__)
+// Without futexes every wait() sleeps on this one condition variable. (libstdc++'s
+// atomic::wait does much the same through a pool; this keeps it visible and simple.)
+std::mutex g_wait_mutex;
+std::condition_variable g_wait_cv;
+#endif
 
 #if defined(__linux__) && !defined(__EMSCRIPTEN__)
 void futex_wait(std::atomic<std::uint32_t> &word, std::uint32_t seen, int timeout_ms) {
@@ -57,15 +78,33 @@ EM_ASYNC_JS(void, ps2_wait_async, (std::atomic<std::uint32_t> *word, std::uint32
 
 double waited_ms(Role role) { return static_cast<double>(g_waited_us[static_cast<int>(role)].load(std::memory_order_relaxed)) / 1000.0; }
 
-void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen) {
-    const WaitTimer timer;
+void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, const char *what) {
+    const WaitTimer timer(what, &value, seen);
 #ifdef __EMSCRIPTEN__
     emscripten_futex_wait(&value, seen, INFINITY);
 #elif defined(__linux__)
     futex_wait(value, seen, -1);
 #else
-    value.wait(seen);
+    std::unique_lock<std::mutex> lock(g_wait_mutex);
+    g_wait_cv.wait(lock, [&] { return value.load() != seen; });
 #endif
+}
+
+std::string describe_waits() {
+    static const char *const kRole[3] = {"emulation", "vu", "render"};
+    std::string out;
+    for (int r = 0; r < 3; ++r) {
+        const char *what = g_waiting_on[r].load();
+        const std::atomic<std::uint32_t> *value = g_waiting_value[r].load();
+        char line[160];
+        if (!what) std::snprintf(line, sizeof line, "%s: running", kRole[r]);
+        else if (value) std::snprintf(line, sizeof line, "%s: waits on %s (seen %u, now %u)", kRole[r], what, g_waiting_seen[r].load(), value->load());
+        else std::snprintf(line, sizeof line, "%s: waits on %s", kRole[r], what);
+        out += (r ? "; " : "") + std::string(line);
+    }
+    char rings[160];
+    std::snprintf(rings, sizeof rings, "; rings: vu %s, render %s", g_vu.idle() ? "empty" : "has work", g_render.idle() ? "empty" : "has work");
+    return out + rings;
 }
 
 void notify(std::atomic<std::uint32_t> &value) {
@@ -74,7 +113,11 @@ void notify(std::atomic<std::uint32_t> &value) {
 #elif defined(__linux__)
     futex_wake(value);
 #else
-    value.notify_all();
+    // The value changed before this call; taking the lock orders that before any waiter's
+    // check, so a waiter is either past its check (and sees it) or asleep (and is woken).
+    (void)value;
+    { const std::lock_guard<std::mutex> lock(g_wait_mutex); }
+    g_wait_cv.notify_all();
 #endif
 }
 
@@ -113,7 +156,7 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
             break;
         }
         producer_waiting_.store(1);
-        if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen);
+        if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen, this == &g_vu ? "space in the vu ring" : "space in the render ring");
     }
     std::uint8_t *at = buffer_.get() + head % capacity_;
     const Header h{type, bytes, arg0, arg1};
@@ -170,7 +213,7 @@ void Ring::wait_for_work(int timeout_ms) {
         consumer_waiting_.store(0);
         return;
     }
-    const WaitTimer timer;
+    const WaitTimer timer(this == &g_vu ? "work in the vu ring" : "work in the render ring");
 #ifdef __EMSCRIPTEN__
     if (emscripten_is_main_browser_thread()) ps2_wait_async(&posted_, seen, timeout_ms);
     else emscripten_futex_wait(&posted_, seen, timeout_ms);

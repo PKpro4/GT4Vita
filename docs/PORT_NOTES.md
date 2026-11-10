@@ -307,6 +307,27 @@ Verified on Linux (headless Mesa GLES2, the test-3 race route, 5,300 frames, one
   but `_pthread_stack_default_user` (an optional setting).
 - Not testable on Linux: glibc has no such weak-reference split.
 
+### Hardware test 6 (2026-11-10): eboot md5 21a47406… (threads linked properly)
+
+**It runs on three cores**: no crash, but the owner reported 2 fps in the menu and then a
+freeze.
+- Boot logos: **16–28 fps** (00.04: about 3).
+- From frame 731: 2.0 fps, with the render thread never idle (`gs 0%`) while emulation and
+  VU1 wait about half the time. So the render thread is the bottleneck there. On the Linux
+  replay those frames are the opening movie (IPU), which the GS gets as a full-screen image
+  transfer every frame.
+- The log stops at frame 819, with no dump: a hang, not a crash. It gives no clue where.
+
+Changes for test 7 (diagnosis first):
+- Without futexes, `queue::wait` and `queue::notify` now use one mutex and condition
+  variable, not libstdc++'s `atomic::wait` pool (one suspect less for the hang). Linux with
+  that path forced on: same hashes and speed.
+- Each wait names itself. A watchdog thread (Vita) logs `[stall]` with what each thread waits
+  on, and whether each ring has work, once frames have stopped for 8 s.
+- Every 30 s the log gets the render thread's time per message type (`[gs]`: GIF packets,
+  present, downloads) and per renderer stage (`[hw]`: draw, texture decode, upload, download,
+  GPU wait, present).
+
 ## Phase 3: Vita bring-up (done 2026-11-07)
 
 Goal: boots on the Vita, reads the owner's ISO from ux0:, reaches the menus with a minimal

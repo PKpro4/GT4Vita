@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <functional>
@@ -959,7 +960,7 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     const std::uint32_t seen = g_downloads.load();
     const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(data);
     queue::post(queue::kDownload, qwords, 0, &target, sizeof target);
-    while (g_downloads.load() == seen) queue::wait(g_downloads, seen);
+    while (g_downloads.load() == seen) queue::wait(g_downloads, seen, "a GS download");
     remember(key, data, bytes);
 }
 
@@ -1259,7 +1260,17 @@ void post_present() {
     const DisplayRegs regs = display_regs();
     queue::post(queue::kPresent, 0, 0, &regs, sizeof regs);
     ++g_posted_presents;
-    for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done);
+    for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done, "the render thread to present");
+}
+
+// Microseconds the render thread spent on each kind of message (render_times prints them).
+std::uint64_t g_render_us[4], g_render_us_shown[4];  // GIF, present, download, other
+
+void render_times() {
+    std::fprintf(stderr, "[gs] render thread ms since last: GIF packets %.0f, present %.0f, downloads %.0f, other %.0f\n",
+                 (g_render_us[0] - g_render_us_shown[0]) / 1e3, (g_render_us[1] - g_render_us_shown[1]) / 1e3,
+                 (g_render_us[2] - g_render_us_shown[2]) / 1e3, (g_render_us[3] - g_render_us_shown[3]) / 1e3);
+    std::copy(std::begin(g_render_us), std::end(g_render_us), std::begin(g_render_us_shown));
 }
 
 Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms) {
@@ -1270,6 +1281,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
     for (std::uint32_t n = 1; queue::render().peek(h, payload); ++n) {
         if (!(n & 7u) && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budget_ms) return Rendered::busy;
         bool presented = false;
+        const auto began = std::chrono::steady_clock::now();
         switch (h.type) {
         case queue::kGif: gif::render(static_cast<int>(h.arg0), payload, h.arg1); break;
         case queue::kGifReset: gif::render_reset(); break;
@@ -1309,6 +1321,8 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         }
         default: break;
         }
+        const int kind = h.type == queue::kGif ? 0 : h.type == queue::kPresent ? 1 : h.type == queue::kDownload || h.type == queue::kDownloadAsync ? 2 : 3;
+        g_render_us[kind] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
         queue::render().pop(h);
         if (presented) {
             g_presented.fetch_add(1);
@@ -1441,7 +1455,7 @@ void state(ps2::state::Stream &s) {
     const std::uint32_t seen = g_state_done.load();
     const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(&s);
     queue::post(queue::kState, 0, 0, &target, sizeof target);
-    while (g_state_done.load() == seen) queue::wait(g_state_done, seen);
+    while (g_state_done.load() == seen) queue::wait(g_state_done, seen, "GS state");
     if (!g_state_error.empty()) throw std::runtime_error(g_state_error);
 }
 

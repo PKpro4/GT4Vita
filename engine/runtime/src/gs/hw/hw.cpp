@@ -33,9 +33,22 @@ bool g_wanted = false, g_ready = false, g_broken = false;
 // vitaGL runs draws asynchronously and only waits for the GPU when reading back the
 // framebuffer it is drawing into right now, so the CPU waits here before it reads or
 // writes any target's memory (GL drivers order this themselves).
+// Microseconds the render thread spent in each part, for the stats line.
+struct Times {
+    std::uint64_t draw, decode, upload, download, wait, present;
+} g_us{}, g_us_shown{};
+
+struct Timed {
+    std::uint64_t &into;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    explicit Timed(std::uint64_t &counter) : into(counter) {}
+    ~Timed() { into += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()); }
+};
+
 bool g_gpu_busy = false;
 void gpu_wait() {
     if (!g_gpu_busy) return;
+    const Timed timed(g_us.wait);
     g_gpu_busy = false;
 #ifdef __vita__
     glFinish();
@@ -689,6 +702,7 @@ void texture_params(GLenum filter, GLenum wrap_s, GLenum wrap_t) {
 // ---------------------------------------------------------------- targets
 
 void upload(Target &t, std::uint32_t y0, std::uint32_t y1) {
+    const Timed timed(g_us.upload);
     y1 = std::min(y1, t.h);
     if (y0 >= y1) return;
     glBindTexture(GL_TEXTURE_2D, t.tex);
@@ -714,6 +728,7 @@ void upload(Target &t, std::uint32_t y0, std::uint32_t y1) {
 
 void download(Target &t) {
     if (!t.dirty) return;
+    const Timed timed(g_us.download);
     gpu_wait();
 #ifdef __vita__
     // Straight from the texture memory: vitaGL's glReadPixels goes through a temporary
@@ -1047,6 +1062,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     Texture &e = g_textures[key];
     e.used = ++g_use_clock;
     if (!e.tex || !unchanged(e.span, e.stamp)) {
+        const Timed timed(g_us.decode);
         g_pixels.resize(static_cast<std::size_t>(tw) * th);
         std::uint32_t *px = g_pixels.data();
         for (std::uint32_t y = 0; y < th; ++y)
@@ -1194,6 +1210,7 @@ int wrap_mode(std::uint32_t wm, bool direct) {
 }
 
 void run(Batch &b) {
+    const Timed timed(g_us.draw);
     const Setup &s = b.s;
     const std::uint32_t cls = storage(s.fpsm);
     const int bottom = std::min(static_cast<int>(s.scay1), static_cast<int>(std::ceil(b.maxy)));
@@ -1561,6 +1578,7 @@ void before_write(std::uint32_t first, std::uint32_t end) {
 
 bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     if (!ensure()) return false;
+    const Timed timed(g_us.present);
     flush();
     apply_written();
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
@@ -1632,6 +1650,13 @@ void reset() {
 
 void stats() {
     if (!g_wanted) return;
+    // Since the last stats line: draw includes texture decodes, copies and the uploads and
+    // downloads a draw needs; download includes its GPU wait.
+    const Times &a = g_us, &b = g_us_shown;
+    std::fprintf(stderr, "[hw] render thread ms since last: draw %.0f (texture decode %.0f), upload %.0f, download %.0f, GPU wait %.0f, present %.0f\n",
+                 (a.draw - b.draw) / 1e3, (a.decode - b.decode) / 1e3, (a.upload - b.upload) / 1e3, (a.download - b.download) / 1e3,
+                 (a.wait - b.wait) / 1e3, (a.present - b.present) / 1e3);
+    g_us_shown = g_us;
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "
                  "%llu texture decodes (%llu texels), %llu direct target samples, %llu copies, %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "

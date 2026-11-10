@@ -18,6 +18,7 @@
 #include "ps2/state.hpp"
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
+#include "ps2/stall.hpp"
 #include "ps2/video.hpp"
 
 #ifdef __EMSCRIPTEN__
@@ -308,7 +309,7 @@ void sync_vu_thread() {
     if (!gs::queue::vu_active()) return;
     const std::uint32_t seen = g_vu_fence.load();
     gs::queue::vu().post(gs::queue::kVuFence, 0, 0, nullptr, 0);
-    while (g_vu_fence.load() == seen) gs::queue::wait(g_vu_fence, seen);
+    while (g_vu_fence.load() == seen) gs::queue::wait(g_vu_fence, seen, "the VU thread (fence)");
 }
 
 void machine_state(state::Stream &s) {
@@ -527,7 +528,10 @@ bool attach_window(const WindowTarget &t) { return gs::attach_window(static_cast
 void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_window(width, height); }
 bool present_frame() { return gs::present(); }
 void init_graphics() { gs::init(); }
-void renderer_stats() { gs::hw::stats(); }
+void renderer_stats() {
+    gs::hw::stats();
+    if (gs::queue::active()) gs::render_times();
+}
 void start_render_thread() { gs::start_thread(); }
 void start_vu_thread() { gs::queue::vu().start(gs::queue::kRingBytes); }
 
@@ -535,6 +539,7 @@ std::atomic<double> g_vu_idle_ms{0.0};
 
 double vu_thread_idle_ms() { return g_vu_idle_ms.load(); }
 double thread_waited_ms(int role) { return gs::queue::waited_ms(static_cast<gs::queue::Role>(role)); }
+std::string thread_waits() { return gs::queue::describe_waits(); }
 std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
 
 void run_vu_thread() {

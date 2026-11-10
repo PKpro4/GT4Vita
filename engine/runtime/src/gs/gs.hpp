@@ -86,6 +86,8 @@ void start_thread();
 void flush_and_wait();
 void post_present();
 Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms);
+// Prints how the render thread's time split since the last call (threaded mode).
+void render_times();
 double gpu_busy_ms();
 std::uint64_t primitives_drawn();
 void stats();

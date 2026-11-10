@@ -1,5 +1,6 @@
 #include "window.hpp"
 
+#include "ps2/stall.hpp"
 #include "ps2/system.hpp"
 #ifdef __vita__
 #include "vita.hpp"
@@ -387,7 +388,7 @@ void show_speed() {
 #ifdef __vita__
     std::fprintf(stderr, "[speed] frame %llu: %s, free %.0f MB\n", static_cast<unsigned long long>(ps2::frame_count()), title, vita_free_mb());
     static int reports = 0;
-    if (++reports % 12 == 0) ps2::renderer_stats(); // once a minute: the app is closed, never exits
+    if (++reports % 6 == 0) ps2::renderer_stats(); // every 30 s: the app is closed, never exits
     vita_keep_awake();
 #endif
     start = now;
@@ -474,6 +475,23 @@ void *spawned_main(void *arg) {
     return nullptr;
 }
 
+// A hang leaves no crash dump, so this logs what every thread waits on once emulated frames
+// have stopped for 8 s (again every 30 s while it lasts).
+void watch_for_stalls() {
+    std::uint64_t last = ps2::frame_count();
+    for (int still = 0;; ) {
+        sceKernelDelayThread(1000 * 1000);
+        const std::uint64_t now = ps2::frame_count();
+        if (now != last) {
+            last = now;
+            still = 0;
+            continue;
+        }
+        if (++still == 8 || (still > 8 && still % 30 == 8))
+            std::fprintf(stderr, "[stall] frame %llu for %d s: %s\n", static_cast<unsigned long long>(now), still, ps2::thread_waits().c_str());
+    }
+}
+
 pthread_t spawn(std::function<void()> run, int core) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -496,6 +514,9 @@ int run_window(const std::function<int()> &emulate) {
     g_gpu_present = g_vitagl || attach_gpu();
     std::fprintf(stderr, "[window] %s\n", g_vitagl ? "presenting through vitaGL" : g_gpu_present ? "presenting through WebGPU" : "presenting through SDL");
     if (!g_gpu_present && !create_renderer()) return 1;
+#ifdef __vita__
+    pthread_detach(spawn(watch_for_stalls, 0));
+#endif
     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {
         ps2::g_options.on_vblank = on_vblank;

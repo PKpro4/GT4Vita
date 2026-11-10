@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace ps2::gs::queue {
 
@@ -36,6 +37,7 @@ public:
     void pop(const Header &header);
     void wait_for_work(int timeout_ms);
     void wake();
+    bool idle() const { return head_.load() == tail_.load(); }
 
 private:
     void wake_consumer();
@@ -61,8 +63,11 @@ bool active();
 bool vu_active();
 void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes);
 
-void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen);
+// Blocks until value differs from seen; `what` names the wait in stall reports.
+void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, const char *what);
 double waited_ms(Role role);
+// One line per thread role: what it waits on now, if anything (for a stalled game).
+std::string describe_waits();
 void notify(std::atomic<std::uint32_t> &value);
 
 }
