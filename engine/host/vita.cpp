@@ -16,10 +16,12 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/power.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -56,17 +58,30 @@ const char kDefaultOptions[] =
     "# GT4Vita options. KEY=VALUE sets a switch, lines starting with - are runner arguments\n"
     "# (for example --press 5000:cross). Delete this file to get the defaults back.\n"
     "\n"
-    "# One thread (the threaded mode is not tested on the Vita yet).\n"
-    "PS2_ONE_THREAD=1\n"
+    "# Emulation, VU1 and graphics run on the Vita's three cores. PS2_ONE_THREAD=1 puts them\n"
+    "# all on one (slower; the mode before 00.05).\n"
+    "# PS2_ONE_THREAD=1\n"
     "# GPU renderer (vitaGL; needs ur0:data/libshacccg.suprx). PS2_GS=cpu is the software\n"
     "# rasterizer (add PS2_DRAW_EVERY=60 to draw one frame per emulated second);\n"
     "# PS2_GS=none draws nothing (fastest, black screen).\n"
     "PS2_GS=hw\n"
     "# GT4_ISO=ux0:data/gt4vita/gt4.iso\n";
 
-// The defaults up to 00.03 (software renderer). An untouched copy on the card is replaced by
-// the current defaults; an edited one is kept.
-const char kOldDefaultOptions[] =
+// Earlier defaults. An untouched copy on the card is replaced by the current defaults; an
+// edited one is kept.
+const char *const kOldDefaultOptions[] = {
+    // 00.04
+    "# GT4Vita options. KEY=VALUE sets a switch, lines starting with - are runner arguments\n"
+    "# (for example --press 5000:cross). Delete this file to get the defaults back.\n"
+    "\n"
+    "# One thread (the threaded mode is not tested on the Vita yet).\n"
+    "PS2_ONE_THREAD=1\n"
+    "# GPU renderer (vitaGL; needs ur0:data/libshacccg.suprx). PS2_GS=cpu is the software\n"
+    "# rasterizer (add PS2_DRAW_EVERY=60 to draw one frame per emulated second);\n"
+    "# PS2_GS=none draws nothing (fastest, black screen).\n"
+    "PS2_GS=hw\n"
+    "# GT4_ISO=ux0:data/gt4vita/gt4.iso\n",
+    // up to 00.03 (software renderer)
     "# GT4Vita options. KEY=VALUE sets a switch, lines starting with - are runner arguments\n"
     "# (for example --press 5000:cross). Delete this file to get the defaults back.\n"
     "\n"
@@ -76,7 +91,8 @@ const char kOldDefaultOptions[] =
     "# emulated second. PS2_GS=none draws nothing (fastest, black screen).\n"
     "PS2_GS=cpu\n"
     "PS2_DRAW_EVERY=60\n"
-    "# GT4_ISO=ux0:data/gt4vita/gt4.iso\n";
+    "# GT4_ISO=ux0:data/gt4vita/gt4.iso\n",
+};
 
 // Pressed only while card.ps2 does not exist yet: they take a blank card through the
 // first-run dialogs (name "L", card format, introduction), skip the opening movie and stop
@@ -99,7 +115,7 @@ std::string read_options() {
         char buffer[4096];
         for (std::size_t n; (n = std::fread(buffer, 1, sizeof buffer, f)) > 0;) text.append(buffer, n);
         std::fclose(f);
-        if (text != kOldDefaultOptions) return text;
+        if (std::none_of(std::begin(kOldDefaultOptions), std::end(kOldDefaultOptions), [&](const char *old) { return text == old; })) return text;
     }
     if (std::FILE *f = std::fopen(path.c_str(), "wb")) {
         std::fputs(kDefaultOptions, f);

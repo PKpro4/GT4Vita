@@ -8,6 +8,11 @@
 #include <psp2/io/stat.h>
 #include <vitaGL.h>
 #endif
+#ifdef __vita__
+#include <psp2/kernel/cpu.h>
+#include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
+#endif
 
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -24,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -450,6 +456,38 @@ bool open_window(bool fullscreen) {
     return true;
 }
 
+namespace {
+
+#ifdef __vita__
+// The Vita lets a game use three cores. Threads made here get a stack as large as the main
+// thread's (pthread's default is far smaller than the translated code needs) and one core
+// each: the main thread (GS, vitaGL, input) stays on core 0, emulation runs on 1, VU1 on 2.
+struct Spawned {
+    std::function<void()> run;
+    int core;
+};
+
+void *spawned_main(void *arg) {
+    const std::unique_ptr<Spawned> spawned(static_cast<Spawned *>(arg));
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0 << spawned->core);
+    spawned->run();
+    return nullptr;
+}
+
+pthread_t spawn(std::function<void()> run, int core) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 2u << 20);
+    pthread_t thread{};
+    if (pthread_create(&thread, &attr, spawned_main, new Spawned{std::move(run), core}) != 0)
+        std::fprintf(stderr, "[window] could not start a thread\n");
+    pthread_attr_destroy(&attr);
+    return thread;
+}
+#endif
+
+}  // namespace
+
 int run_window(const std::function<int()> &emulate) {
 #if defined(__vita__) && defined(PS2_HW)
     g_vitagl = start_vitagl();
@@ -468,23 +506,44 @@ int run_window(const std::function<int()> &emulate) {
         pace();
     };
     ps2::start_render_thread();
+#ifdef __vita__
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0);
+    if (!std::getenv("PS2_NO_VU_THREAD")) {
+        ps2::start_vu_thread();
+        pthread_detach(spawn(ps2::run_vu_thread, 2));
+    }
+#else
     if (!std::getenv("PS2_NO_VU_THREAD")) {
         ps2::start_vu_thread();
         std::thread(ps2::run_vu_thread).detach();
     }
+#endif
     std::atomic<bool> done{false};
     int result = 0;
-    std::thread emulation([&] {
+    const auto run_emulation = [&] {
         result = emulate();
         done.store(true);
         ps2::wake_render_thread();
-    });
+    };
+#ifdef __vita__
+    const pthread_t emulation = spawn(run_emulation, 1);
+#else
+    std::thread emulation(run_emulation);
+#endif
     const std::function<void(const std::uint32_t *, std::uint32_t, std::uint32_t)> copy = show_pixels, none;
     while (!done.load()) {
         poll();
-        if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
+        const ps2::Rendered rendered = ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0);
+#if defined(__vita__) && defined(PS2_HW)
+        if (rendered == ps2::Rendered::presented && g_vitagl) vglSwapBuffers(GL_FALSE);
+#endif
+        if (rendered == ps2::Rendered::idle) ps2::wait_render_work(4);
     }
+#ifdef __vita__
+    pthread_join(emulation, nullptr);
+#else
     emulation.join();
+#endif
     SDL_Quit();
     std::fflush(nullptr);
     std::_Exit(result);

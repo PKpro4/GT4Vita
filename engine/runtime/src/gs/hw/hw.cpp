@@ -132,7 +132,9 @@ std::uint32_t from_gl(std::uint32_t psm, std::uint32_t c) {
 
 struct Target {
     std::uint32_t bp, bw, psm, w, h;
-    GLuint tex = 0, fbo = 0, depth = 0;
+    std::uint32_t ah = 0;    // rows of its texture (h or more: see Slot)
+    GLuint tex = 0;
+    int slot = -1;           // g_slots entry it draws through, while that slot is still its own
     Span span;
     bool dirty = false;      // GL has pixels RAM lacks
     bool stale = false;      // another target drew over these pages since: reload from RAM before use
@@ -167,6 +169,34 @@ std::uint64_t g_use_clock = 0, g_texture_texels = 0;
 // vitaGL frees GPU memory a few frames after a delete, so the renderer keeps targets and
 // textures for reuse up to these sizes rather than making and dropping them as needed.
 constexpr std::uint64_t kTargetPixels = 8u << 20, kTextureTexels = 8u << 20;
+
+// vitaGL gives each framebuffer its own GXM render target the first time it is drawn into,
+// and the Vita has only a few dozen (SCE_GXM_ERROR_OUT_OF_RENDER_TARGETS, then a crash in
+// sceGxmBeginScene); a deleted or resized one comes back only when vitaGL's garbage collector
+// runs, 4 presented frames later. GT4 uses more targets than that. So a target is only a
+// texture (rows rounded up to a power of two, so that targets of one width share sizes), and
+// framebuffers are slots lent to the targets being drawn into: up to kSlots of them, a target
+// keeping its slot until a target of the same size needs one and none is free. Each slot has
+// its own depth buffer (vitaGL keeps depth with the framebuffer, not the renderbuffer), so a
+// target that lost its slot starts with cleared depth when it gets one again; its pixels stay.
+// Every GXM render target that may exist, deleted ones included, is counted against
+// kRenderTargets (vitaGL itself plans on 47 for framebuffers); past that a draw is skipped.
+struct Slot {
+    GLuint fbo = 0, depth = 0;
+    std::uint32_t w = 0, h = 0;
+    const Target *owner = nullptr;
+    std::uint64_t used = 0;
+};
+std::vector<Slot> g_slots;
+constexpr std::size_t kRenderTargets = 40, kSlots = 32;
+// Framebuffers deleted or resized during each of the last presented frames.
+constexpr int kDeletedFrames = 6;
+std::uint32_t g_deleted[kDeletedFrames] = {};
+int g_deleted_at = 0;
+std::uint64_t g_lent = 0, g_starved = 0, g_resized = 0;
+#ifndef __vita__
+GLuint g_read_fbo = 0;  // for glReadPixels of a target (Linux only: the Vita reads the texture)
+#endif
 
 // Copies of a target, drawn on the GPU: 0 for destination reads, 1 for sampling the target
 // drawn into. They only grow, and keep the target's layout (pixel x, y at x, y).
@@ -692,7 +722,9 @@ void download(Target &t) {
     const std::uint32_t *in = static_cast<const std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D));
 #else
     g_pixels.resize(static_cast<std::size_t>(t.w) * t.h);
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    if (!g_read_fbo) glGenFramebuffers(1, &g_read_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_read_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
     glReadPixels(0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.h), GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
     const std::uint32_t *in = g_pixels.data();
 #endif
@@ -704,15 +736,96 @@ void download(Target &t) {
     g_count.download_px += static_cast<std::uint64_t>(t.w) * t.h;
 }
 
-void destroy(Target &t) {
-    glDeleteFramebuffers(1, &t.fbo);
-    glDeleteRenderbuffers(1, &t.depth);
-    glDeleteTextures(1, &t.tex);
+// Every GXM render target that may exist: slots, the two scratch copies, the display, and
+// framebuffers deleted or resized in the last frames that vitaGL has not freed yet.
+std::size_t render_targets() {
+    std::size_t n = g_slots.size() + 3;
+    for (std::uint32_t d : g_deleted) n += d;
+    return n;
 }
 
+// Forgets target i (its pixels must be in RAM already); its slot becomes free.
 void drop_target(std::size_t i) {
-    destroy(*g_targets[i]);
+    Target &t = *g_targets[i];
+    if (t.slot >= 0 && g_slots[t.slot].owner == &t) g_slots[t.slot].owner = nullptr;
+    glDeleteTextures(1, &t.tex);
     g_targets.erase(g_targets.begin() + static_cast<std::ptrdiff_t>(i));
+}
+
+std::uint32_t texture_rows(std::uint32_t height) {
+    std::uint32_t rows = 64;
+    while (rows < height) rows *= 2;
+    return rows;
+}
+
+// The framebuffer target t draws through, 0 if no render target can be had right now.
+GLuint target_fbo(Target &t) {
+    if (t.slot >= 0 && g_slots[t.slot].owner == &t) {
+        g_slots[t.slot].used = ++g_use_clock;
+        return g_slots[t.slot].fbo;
+    }
+    // A free slot of this size, else a new one, else the least recently used of this size, else
+    // (resizing it costs a render target too) the least recently used of any size.
+    int pick = -1, same = -1, any = -1;
+    for (int i = 0; i < static_cast<int>(g_slots.size()); ++i) {
+        const Slot &l = g_slots[i];
+        const bool fits = l.w == t.w && l.h == t.ah;
+        if (fits && !l.owner) pick = i;
+        if (fits && (same < 0 || l.used < g_slots[same].used)) same = i;
+        if (any < 0 || l.used < g_slots[any].used) any = i;
+    }
+    const bool room = render_targets() + 1 <= kRenderTargets;
+    if (pick < 0 && g_slots.size() < kSlots && room) {
+        Slot l;
+        l.w = t.w;
+        l.h = t.ah;
+        glGenRenderbuffers(1, &l.depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, l.depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(l.w), static_cast<GLsizei>(l.h));
+        glGenFramebuffers(1, &l.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, l.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, l.depth);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, l.depth);
+        const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            std::fprintf(stderr, "[hw] framebuffer %ux%u incomplete (%04X)\n", l.w, l.h, status);
+            glDeleteFramebuffers(1, &l.fbo);
+            glDeleteRenderbuffers(1, &l.depth);
+            ++g_deleted[g_deleted_at];
+            return 0;
+        }
+        g_slots.push_back(l);
+        pick = static_cast<int>(g_slots.size()) - 1;
+    } else if (pick < 0 && same >= 0) {
+        pick = same;
+    } else if (pick < 0 && any >= 0 && room) {
+        pick = any;
+        g_slots[pick].w = t.w;  // vitaGL replaces the render target of a resized framebuffer
+        g_slots[pick].h = t.ah;
+        glBindRenderbuffer(GL_RENDERBUFFER, g_slots[pick].depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
+        ++g_deleted[g_deleted_at];
+        ++g_resized;
+    }
+    if (pick < 0) {
+        if (!g_starved++) std::fprintf(stderr, "[hw] out of GXM render targets: skipping draws until vitaGL frees some (wanted %ux%u)\n", t.w, t.ah);
+        return 0;
+    }
+    Slot &l = g_slots[pick];
+    l.owner = &t;
+    l.used = ++g_use_clock;
+    t.slot = pick;
+    ++g_lent;
+    glBindFramebuffer(GL_FRAMEBUFFER, l.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
+    // Depth starts cleared, as for a new target.
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+    glClearDepthf(0.0f);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    g_gpu_busy = true;
+    return l.fbo;
 }
 
 Target *make_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t height) {
@@ -723,31 +836,13 @@ Target *make_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     t.psm = psm;
     t.w = bw * 64;
     t.h = height;
+    t.ah = texture_rows(height);
     t.span = span_of(bp, bw, psm, 0, 0, t.w, t.h);
     t.stale = true;  // filled from RAM by find_target
     glGenTextures(1, &t.tex);
     glBindTexture(GL_TEXTURE_2D, t.tex);
     texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glGenRenderbuffers(1, &t.depth);
-    glBindRenderbuffer(GL_RENDERBUFFER, t.depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.h));
-    glGenFramebuffers(1, &t.fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t.depth);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t.depth);
-    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
-        std::fprintf(stderr, "[hw] target %04X w%u %ux%u incomplete (%04X)\n", bp, bw, t.w, t.h, status);
-        destroy(t);
-        return nullptr;
-    }
-    glDisable(GL_SCISSOR_TEST);
-    glDepthMask(GL_TRUE);
-    glClearDepthf(0.0f);
-    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-    g_gpu_busy = true;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     ++g_count.targets;
     g_targets.push_back(std::move(made));
     return g_targets.back().get();
@@ -760,7 +855,7 @@ void evict_targets(const Target *keep) {
         std::size_t oldest = g_targets.size();
         for (std::size_t i = 0; i < g_targets.size(); ++i) {
             const Target &t = *g_targets[i];
-            total += static_cast<std::uint64_t>(t.w) * t.h;
+            total += static_cast<std::uint64_t>(t.w) * t.ah;
             if (&t != keep && (oldest == g_targets.size() || t.used < g_targets[oldest]->used)) oldest = i;
         }
         if (total <= kTargetPixels || oldest == g_targets.size()) return;
@@ -777,10 +872,17 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     page_dims(psm, pw, ph);
     height = std::min<std::uint32_t>((std::max<std::uint32_t>(height, 1) + ph - 1) / ph * ph, 2048);
     Target *found = nullptr;
+    std::uint32_t grown_from = 0;  // rows the target had before growing in place
     for (std::size_t i = 0; i < g_targets.size(); ++i) {
         Target &t = *g_targets[i];
         if (t.bp != bp || t.bw != bw || t.psm != psm) continue;
         if (t.h >= height) {
+            found = &t;
+        } else if (t.ah >= height) {
+            // Grows on its own surface: the new rows come from RAM below.
+            grown_from = t.h;
+            t.h = height;
+            t.span = span_of(bp, bw, psm, 0, 0, t.w, t.h);
             found = &t;
         } else {
             download(t);  // grows: made again below and filled from RAM
@@ -797,6 +899,8 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     if (found->stale) {
         upload(*found, 0, found->h);
         found->stale = false;
+    } else if (grown_from) {
+        upload(*found, grown_from, found->h);
     }
     found->used = ++g_use_clock;
     evict_targets(found);
@@ -870,6 +974,7 @@ void evict_textures() {
 // Leaves the scratch framebuffer bound and blending, depth test and scissor off.
 GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
     if (t.w > g_scratch_w[i] || t.h > g_scratch_h[i]) {
+        if (g_scratch_w[i]) ++g_deleted[g_deleted_at];  // vitaGL replaces the render target of a resized framebuffer
         g_scratch_w[i] = std::max(g_scratch_w[i], t.w);
         g_scratch_h[i] = std::max(g_scratch_h[i], t.h);
         glBindTexture(GL_TEXTURE_2D, g_scratch[i]);
@@ -880,7 +985,7 @@ GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_scratch[i], 0);
     }
     const float sw = static_cast<float>(g_scratch_w[i]), sh = static_cast<float>(g_scratch_h[i]);
-    const float tw = static_cast<float>(t.w), th = static_cast<float>(t.h);
+    const float tw = static_cast<float>(t.w), th = static_cast<float>(t.ah);
     const float ax = static_cast<float>(x0) / sw * 2 - 1, bx = static_cast<float>(x1) / sw * 2 - 1;
     const float ay = static_cast<float>(y0) / sh * 2 - 1, by = static_cast<float>(y1) / sh * 2 - 1;
     const float u0 = static_cast<float>(x0) / tw, u1 = static_cast<float>(x1) / tw, v0 = static_cast<float>(y0) / th, v1 = static_cast<float>(y1) / th;
@@ -926,7 +1031,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         out.direct = true;
         out.rgb24 = s.tpsm == PSMCT24 || s.tpsm == PSMZ24;
         out.norm_w = 1.0f / static_cast<float>(t.w);
-        out.norm_h = 1.0f / static_cast<float>(t.h);
+        out.norm_h = 1.0f / static_cast<float>(t.ah);
         out.off_y = static_cast<float>((s.tbp - t.bp) / 32 / t.bw * 32);
         out.tex = t.tex;
         if (&t == &into) {
@@ -1219,8 +1324,13 @@ void run(Batch &b) {
     if (fetch || date)
         copy_for_reads(*t, std::max(sx0, static_cast<int>(std::floor(b.minx))), std::max(sy0, static_cast<int>(std::floor(b.miny))),
                        std::min(sx1, static_cast<int>(std::ceil(b.maxx))) + 1, std::min(sy1, static_cast<int>(std::ceil(b.maxy))) + 1);
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-    glViewport(0, 0, static_cast<GLsizei>(t->w), static_cast<GLsizei>(t->h));
+    const GLuint fbo = target_fbo(*t);
+    if (!fbo) {
+        g_count.dropped += passes.size();
+        return;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, static_cast<GLsizei>(t->w), static_cast<GLsizei>(t->ah));
     glEnable(GL_SCISSOR_TEST);
     glScissor(sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1);
 
@@ -1271,7 +1381,7 @@ void run(Batch &b) {
             continue;
         }
         glUseProgram(prog->id);
-        glUniform4f(prog->xform, 2.0f / static_cast<float>(t->w), 2.0f / static_cast<float>(t->h), 0, 0);
+        glUniform4f(prog->xform, 2.0f / static_cast<float>(t->w), 2.0f / static_cast<float>(t->ah), 0, 0);
         if (s.tme) {
             glUniform4f(prog->st, st_x, st_y, tex.norm_w, tex.norm_h);
             glUniform4f(prog->off, tex.off_x, tex.off_y, tw, th);
@@ -1480,7 +1590,7 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     if (aspect > 4.0f / 3.0f) sx = (4.0f / 3.0f) / aspect;
     else sy = aspect / (4.0f / 3.0f);
     const float u0 = static_cast<float>(dbx) / static_cast<float>(t->w), u1 = static_cast<float>(dbx + w) / static_cast<float>(t->w);
-    const float v0 = static_cast<float>(dby) / static_cast<float>(t->h), v1 = static_cast<float>(dby + h) / static_cast<float>(t->h);
+    const float v0 = static_cast<float>(dby) / static_cast<float>(t->ah), v1 = static_cast<float>(dby + h) / static_cast<float>(t->ah);
     // GS row 0 is the top of the picture and GL's y points up.
     const float quad[16] = {-sx, sy, u0, v0, sx, sy, u1, v0, -sx, -sy, u0, v1, sx, -sy, u1, v1};
     glUseProgram(g_blit);
@@ -1497,14 +1607,23 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     return true;
 }
 
+// Called at each vblank, on the thread that renders. The Vita presents (and vitaGL collects
+// garbage) once per vblank, and frees each frame's deletions FRAME_PURGE_FREQ (4) presents
+// later; kDeletedFrames leaves a margin.
+void frame_shown() {
+    g_deleted_at = (g_deleted_at + 1) % kDeletedFrames;
+    g_deleted[g_deleted_at] = 0;
+}
+
 void reset() {
     g_batch.open = false;
     g_batch.v.clear();
     g_written.clear();
     g_depth.clear();
     if (!g_ready) return;
-    for (auto &t : g_targets) destroy(*t);
+    for (auto &t : g_targets) glDeleteTextures(1, &t->tex);
     g_targets.clear();
+    for (auto &l : g_slots) l.owner = nullptr;  // kept: deleting them would cost render targets
     for (auto &e : g_textures) glDeleteTextures(1, &e.second.tex);
     g_textures.clear();
     g_texture_texels = 0;
@@ -1516,7 +1635,7 @@ void stats() {
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "
                  "%llu texture decodes (%llu texels), %llu direct target samples, %llu copies, %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "
-                 "%llu targets kept; %llu shaders (%.0f ms to build)\n",
+                 "%llu targets kept, %llu framebuffers (lent %llu times, resized %llu), %llu render targets counted, %llu draws skipped for want of one; %llu shaders (%.0f ms to build)\n",
                  static_cast<unsigned long long>(g_count.batches), static_cast<unsigned long long>(g_count.passes), static_cast<unsigned long long>(g_count.prims),
                  static_cast<unsigned long long>(g_count.targets), static_cast<unsigned long long>(g_count.downloads),
                  static_cast<unsigned long long>(g_count.download_px), static_cast<unsigned long long>(g_count.uploads),
@@ -1525,6 +1644,8 @@ void stats() {
                  static_cast<unsigned long long>(g_count.copies), static_cast<unsigned long long>(g_count.fetch),
                  static_cast<unsigned long long>(g_count.dropped), static_cast<unsigned long long>(g_textures.size()),
                  static_cast<unsigned long long>(g_texture_texels), static_cast<unsigned long long>(g_targets.size()),
+                 static_cast<unsigned long long>(g_slots.size()), static_cast<unsigned long long>(g_lent), static_cast<unsigned long long>(g_resized),
+                 static_cast<unsigned long long>(render_targets()), static_cast<unsigned long long>(g_starved),
                  static_cast<unsigned long long>(g_programs.size()), g_compile_ms);
 }
 

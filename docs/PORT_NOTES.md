@@ -162,7 +162,7 @@ vitaGL findings (all handled in `hw.cpp` or the vitaGL build):
   the same hashes as before Phase 4.
 - **Not verified:** anything on the Vita (shader translation on the device, speed, memory).
 
-### Hardware test 3 (pending): VPK 00.04 with `PS2_GS=hw`
+### Hardware test 3 (2026-11-08 to 11-10): VPK 00.04 with `PS2_GS=hw`
 
 First try (2026-11-08, 12:42): the vitaGL loading logo spun with no sound.
 - The log said "vitaGL did not start", then SDL's GXM init failed.
@@ -216,6 +216,72 @@ Changes for the third try:
    - `[hw] shader compile failed` lines (the translator on the device);
    - the `[speed]` lines (fps, free memory);
    - the `[hw]` counter line once a minute (shader count and build time).
+
+Third try and a retest (2026-11-10, same eboot md5 f54b6c37…): **crashed both times while
+loading a race**.
+- Menus ran at up to 5.2 fps, the car viewer at 0.4–0.6 fps.
+- The log ends with vitaGL's own messages: `Failed to create a rendertarget of size 256x128 ...
+  (SCE_GXM_ERROR_OUT_OF_RENDER_TARGETS)`, then `sceGxmBeginScene` failed with
+  `SCE_GXM_ERROR_INVALID_POINTER`, and the app crashed.
+- Cause:
+  - vitaGL gives every framebuffer its own GXM render target the first time it is drawn into.
+  - The Vita has only a few dozen of them; vitaGL itself plans on 47 for framebuffers when
+    built with `SHARED_RENDERTARGETS`.
+  - A deleted or resized framebuffer's render target is freed only when vitaGL's garbage
+    collector runs, 4 presented frames later.
+  - The renderer kept one framebuffer per target, and GT4 has 70 targets alive by the time a
+    race starts (Linux replay of the same route).
+
+### Changes for test 4 (VPK 00.05)
+
+- **Targets are textures, framebuffers are lent** (`hw.cpp`, `Slot`, `target_fbo`):
+  - Each target is a texture whose rows are rounded up to a power of two, so targets of one
+    width share sizes. The GL coordinates use the texture's rows, RAM the target's own.
+  - A target being drawn into borrows a framebuffer from a pool of at most 32 and keeps it
+    until a target of the same size needs one and none is free.
+  - Each framebuffer has its own depth buffer: vitaGL keeps depth with the framebuffer, not
+    the renderbuffer. A target that lost its framebuffer keeps its pixels and starts with
+    cleared depth, as a new target does.
+  - The renderer counts every render target that may exist against 40: framebuffers, the 2
+    scratch copies, the display, and those deleted or resized in the last 6 vblanks (the Vita
+    presents once per vblank in both thread modes; the count advances on the render side, at
+    `kVblank` or `gs::vblank`). Past that it skips a draw (logged once) instead of crashing.
+  - A target that grows within its texture keeps it and loads only the new rows from RAM.
+- **Three cores** (`host/window.cpp`, `host/vita.cpp`): the runtime's threaded mode, used on
+  Linux since Phase 1, is now the Vita default.
+  - The main thread runs the GS, vitaGL and input on core 0, emulation runs on core 1 and VU1
+    on core 2.
+  - Threads get 2 MB stacks; pthread's default is far smaller than the translated code needs.
+  - The main loop calls `vglSwapBuffers` after each frame it presents.
+  - The thread rings are 4 MB each on the Vita (32 MB on Linux).
+  - An untouched 00.04 `options.txt` is replaced by the new default. `PS2_ONE_THREAD=1`
+    brings back the single thread.
+- **Wake-up fix in `gs/queue.cpp`**: without futexes (the Vita, macOS) a consumer waits on a
+  condition variable, but `Ring::post` woke it with `atomic::notify_all`. So the VU1 and GS
+  threads slept until their timeouts (50 ms and 4 ms) whenever work arrived while they were
+  idle. Posts now wake the condition variable.
+
+Verified on Linux (headless Mesa GLES2, the test-3 race route, 5,300 frames, one thread):
+- All 88 snapshots are byte-identical to the 00.04 renderer except one. In that one, 2
+  colour values differ by 1, in one spot: rounding from the new texture heights.
+- The renderer counters are unchanged: 71 targets made, 6,311 downloads, 143,473 uploads.
+- At most 32 framebuffers (lent 75 times) and 36 render targets counted; no draw skipped.
+- That route draws only 2 frames in 60 (`PS2_DRAW_EVERY=60`), which hides how fast targets
+  come and go. The same route drawing every frame, as the Vita does:
+  - First try: 197,120 draws skipped. The deleted-framebuffer count advanced only when a frame
+    was shown, and headless runs show one only per snapshot. It now advances per vblank.
+  - Then: 32 framebuffers lent 2,352 times and resized 4 times, at most 35 render targets
+    counted, **no draw skipped**.
+  - Snapshots every 300 frames against the software GS (`PS2_DRAW_EVERY=60`, so complete at
+    those frames): menus 52–59 dB, garage and race 39.5–42.8 dB, as before. Frames 300, 1200
+    and 4200 differ more: they catch fades at another step.
+  - Per frame, that route costs the renderer about 35 downloads (3 Mpx), 29 uploads (0.9 Mpx)
+    and 1.8 M decoded texels. That GPU-to-RAM traffic is what costs the most on the Vita (the
+    0.5 fps car viewer); it is the next thing to cut.
+- Threaded mode on Linux (`SDL_VIDEODRIVER=dummy`, SDL's CPU copy of each frame): runs into
+  the race (4,500 frames) without a hang.
+- The condition-variable wait path, forced on for one Linux build: same speed and the same
+  state hashes at frames 500–2000 as the futex path.
 
 ## Phase 3: Vita bring-up (done 2026-11-07)
 

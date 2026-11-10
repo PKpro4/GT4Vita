@@ -15,6 +15,14 @@ enum Type : std::uint32_t { kWrap, kGif, kGifReset, kReset, kSoftReset, kVblank,
 
 enum class Role { Emulation, Vu, Render };
 
+// Bytes per thread ring. The Vita's heap is 128 MB in all, so its rings are smaller; a single
+// message (at most a 1 MB DMA chain) still fits many times over.
+#ifdef __vita__
+constexpr std::size_t kRingBytes = 4u << 20;
+#else
+constexpr std::size_t kRingBytes = 32u << 20;
+#endif
+
 struct Header {
     std::uint32_t type, bytes, arg0, arg1;
 };
@@ -30,6 +38,7 @@ public:
     void wake();
 
 private:
+    void wake_consumer();
     std::unique_ptr<std::uint8_t[]> buffer_;
     std::uint64_t capacity_ = 0;
     alignas(64) std::atomic<std::uint64_t> head_{0};

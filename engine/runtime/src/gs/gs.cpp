@@ -1084,8 +1084,9 @@ void vblank(bool start) {
         g_odd_field = !g_odd_field;
         raise(8);
         if (queue::active()) queue::post(queue::kVblank, 0, 0, nullptr, 0);
+        else hw::frame_shown();
 #ifdef PS2_GPU
-        else if (gpu_on()) gpu::flush();
+        if (!queue::active() && gpu_on()) gpu::flush();
 #endif
     }
 }
@@ -1252,7 +1253,7 @@ void flush_and_wait() {
 #endif
 }
 
-void start_thread() { queue::render().start(32u << 20); }
+void start_thread() { queue::render().start(queue::kRingBytes); }
 
 void post_present() {
     const DisplayRegs regs = display_regs();
@@ -1275,6 +1276,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         case queue::kReset: render_reset(); break;
         case queue::kSoftReset: soft_reset(); break;
         case queue::kVblank:
+            hw::frame_shown();
 #ifdef PS2_GPU
             if (gpu_on()) gpu::flush();
 #endif

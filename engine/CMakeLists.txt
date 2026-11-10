@@ -167,7 +167,7 @@ if(PS2_GENERATED)
         include("${VITASDK}/share/vita.cmake" REQUIRED)
         set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
         vita_create_self(eboot.bin ps2run)
-        vita_create_vpk(GT4Vita.vpk GT4V00001 eboot.bin VERSION 00.04 NAME "GT4Vita"
+        vita_create_vpk(GT4Vita.vpk GT4V00001 eboot.bin VERSION 00.05 NAME "GT4Vita"
             FILE host/vita/sce_sys/icon0.png sce_sys/icon0.png
                  host/vita/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
                  host/vita/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png

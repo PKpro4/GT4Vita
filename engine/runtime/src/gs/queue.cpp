@@ -121,7 +121,7 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
     if (bytes) std::memcpy(at + sizeof h, data, bytes);
     head_.store(head + need, std::memory_order_release);
     posted_.fetch_add(1);
-    if (consumer_waiting_.exchange(0)) notify(posted_);
+    wake_consumer();
 }
 
 bool Ring::peek(Header &header, const std::uint8_t *&payload) {
@@ -148,13 +148,18 @@ void Ring::pop(const Header &header) {
 
 void Ring::wake() {
     posted_.fetch_add(1);
+    wake_consumer();
+}
+
+// Wakes a consumer in wait_for_work, the same way it waits (without futexes that is the
+// condition variable: posted_.notify_all() would leave it asleep until its timeout).
+void Ring::wake_consumer() {
+    if (!consumer_waiting_.exchange(0)) return;
 #if !defined(__EMSCRIPTEN__) && !defined(__linux__)
-    if (consumer_waiting_.exchange(0)) {
-        std::lock_guard<std::mutex> lock(wake_mutex_);
-        wake_cv_.notify_all();
-    }
+    std::lock_guard<std::mutex> lock(wake_mutex_);
+    wake_cv_.notify_all();
 #else
-    if (consumer_waiting_.exchange(0)) notify(posted_);
+    notify(posted_);
 #endif
 }
 

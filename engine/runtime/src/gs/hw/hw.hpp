@@ -32,6 +32,8 @@ void range(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t 
 
 // Draws the displayed buffer into the default framebuffer, sized width x height.
 bool present(const DisplayRegs &regs, std::uint32_t width, std::uint32_t height);
+// A vblank passed (the Vita presents once per vblank).
+void frame_shown();
 void flush();
 // Forgets every target and texture (GS memory was cleared or replaced).
 void reset();
@@ -47,6 +49,7 @@ inline void before_write(std::uint32_t, std::uint32_t) {}
 inline void range(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t &first,
                   std::uint32_t &end) { first = end = 0; }
 inline bool present(const DisplayRegs &, std::uint32_t, std::uint32_t) { return false; }
+inline void frame_shown() {}
 inline void flush() {}
 inline void reset() {}
 inline void stats() {}
