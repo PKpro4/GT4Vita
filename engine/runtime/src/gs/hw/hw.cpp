@@ -64,7 +64,7 @@ struct WhyCount {
 } g_why[kWhyCount]{}, g_why_shown[kWhyCount]{};
 
 struct Counters {
-    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, copies, copies_shared, targets, fetch, direct, dropped;
+    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped;
 } g_count{};
 
 void warn(const char *what) {
@@ -163,7 +163,7 @@ struct Target {
     std::uint64_t cols[64] = {};  // per row of pages: those pages (bit j: page column j)
     std::uint64_t need = 0;  // rows of pages holding a page RAM changed since GL had it (sent before GL uses the target)
     std::uint64_t need_cols[64] = {};
-    bool stale = false;      // another target drew over these pages since: reload from RAM before use
+    bool stale = false;      // new: filled from RAM by find_target
     std::uint32_t zbp = ~0u; // Z buffer last drawn with (depth lives with the target, as in vitaGL)
     std::uint64_t used = 0;
 };
@@ -223,7 +223,13 @@ void mark_dirty(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1,
     }
 }
 std::vector<std::uint32_t> g_pixels;
-std::uint64_t g_texture_why[7][64];  // texture downloads: why not sampled in place, by texture format
+std::uint64_t g_texture_why[13][64];  // texture downloads: why not sampled in place, by texture format
+// Targets that took over pages of another (which went to RAM and stale), for the stats line.
+struct Overlap {
+    std::uint32_t bp, bw, psm, h, obp, obw, opsm, oh;
+    std::uint64_t n;
+};
+std::vector<Overlap> g_overlaps;
 
 struct TexKey {
     std::uint32_t tbp, tbw, psm, tw, th, cpsm, csa, clut, ta0, ta1, aem;
@@ -467,6 +473,7 @@ enum : std::uint32_t {
     kFetch = 1u << 21,              // blend and FBMSK in the shader against a copy of the target
     kNearest = 1u << 22,
     kPalette = 1u << 23,            // the texture holds CLUT indices; colours come from u_pal
+    kRemap = 1u << 24,              // with kPalette: PSMT8 indices read from the 32-bit target GL drew them in
 };
 
 const char *kVertexShader = R"(
@@ -528,8 +535,28 @@ float wrap(float x, float lo, float hi, float size, int mode) {
     return x;
 }
 
-#if PALETTE
+#if PALETTE && REMAP
+// u_tex is the 32-bit target holding the texture's pages. u_remap gives, per texel of a
+// PSMT8 page, the pixel of the 32-bit page holding it (r, g) and which of its bytes (b).
+uniform sampler2D u_remap;
+uniform vec4 u_rp;  // the texture's first page in the target, texture pages per row, target pages per row
+// Names avoid the Vita compiler's reserved words (`row` is one).
+float pal_index(vec2 texel) {
+    vec2 rm_pg = floor(texel / vec2(128.0, 64.0));
+    vec4 rm_at = floor(texture2D(u_remap, (texel - rm_pg * vec2(128.0, 64.0)) / vec2(128.0, 64.0)) * 255.0 + 0.5);
+    float rm_k = u_rp.x + rm_pg.y * u_rp.y + rm_pg.x;
+    float rm_y = floor((rm_k + 0.5) / u_rp.z);
+    vec2 rm_px = vec2((rm_k - rm_y * u_rp.z) * 64.0 + rm_at.r + 0.5, rm_y * 32.0 + rm_at.g + 0.5);
+    vec4 rm_w = floor(texture2D(u_tex, rm_px * u_st.zw) * 255.0 + 0.5);
+    return rm_at.b < 0.5 ? rm_w.r : rm_at.b < 1.5 ? rm_w.g : rm_at.b < 2.5 ? rm_w.b : rm_w.a;
+}
+// A filter tap: GL's wrap does not apply to texels found this way.
+vec2 pal_tap(vec2 p) { return vec2(wrap(p.x, u_wrap.x, u_wrap.z, u_off.z, WRAPS), wrap(p.y, u_wrap.y, u_wrap.w, u_off.w, WRAPT)); }
+#elif PALETTE
 float pal_index(vec2 texel) { return floor(texture2D(u_tex, texel * u_st.zw).r * 255.0 + 0.5); }
+vec2 pal_tap(vec2 p) { return p; }
+#endif
+#if PALETTE
 vec4 pal_colour(float i) { return texture2D(u_pal, vec2((i + 0.5) / 256.0, u_palrow)); }
 #endif
 
@@ -549,8 +576,8 @@ void main() {
     vec2 pq = uv + u_off.xy - 0.5;
     vec2 pf = fract(pq);
     vec2 pb = floor(pq) + 0.5;
-    vec4 pc0 = mix(pal_colour(pal_index(pb)), pal_colour(pal_index(pb + vec2(1.0, 0.0))), pf.x);
-    vec4 pc1 = mix(pal_colour(pal_index(pb + vec2(0.0, 1.0))), pal_colour(pal_index(pb + vec2(1.0, 1.0))), pf.x);
+    vec4 pc0 = mix(pal_colour(pal_index(pal_tap(pb))), pal_colour(pal_index(pal_tap(pb + vec2(1.0, 0.0)))), pf.x);
+    vec4 pc1 = mix(pal_colour(pal_index(pal_tap(pb + vec2(0.0, 1.0)))), pal_colour(pal_index(pal_tap(pb + vec2(1.0, 1.0)))), pf.x);
     vec4 tx = floor(mix(pc0, pc1, pf.y) * 255.0 + 0.5);
 #else
     vec4 tx = floor(texture2D(u_tex, (uv + u_off.xy) * u_st.zw) * 255.0 + 0.5);
@@ -669,7 +696,7 @@ void main() {
 
 struct Program {
     GLuint id = 0;
-    GLint xform, st, off, wrap, fog, ref, dstn, sa, sb, sd, sc, mask, palrow;
+    GLint xform, st, off, wrap, fog, ref, dstn, sa, sb, sd, sc, mask, palrow, rp;
 };
 std::unordered_map<std::uint32_t, Program> g_programs;
 GLuint g_blit = 0, g_copy = 0;
@@ -734,6 +761,7 @@ const Program *program(std::uint32_t bits) {
     def("FETCH", bits & kFetch ? 1 : 0);
     def("NEAREST", bits & kNearest ? 1 : 0);
     def("PALETTE", bits & kPalette ? 1 : 0);
+    def("REMAP", bits & kRemap ? 1 : 0);
     Program p;
     const auto started = std::chrono::steady_clock::now();
     p.id = link(kPrecision + kVertexShader, defs + kFragmentShader, {"a_pos", "a_color", "a_tex"});
@@ -743,6 +771,7 @@ const Program *program(std::uint32_t bits) {
         glUniform1i(glGetUniformLocation(p.id, "u_tex"), 0);
         glUniform1i(glGetUniformLocation(p.id, "u_dst"), 1);
         glUniform1i(glGetUniformLocation(p.id, "u_pal"), 2);
+        glUniform1i(glGetUniformLocation(p.id, "u_remap"), 3);
         p.xform = glGetUniformLocation(p.id, "u_xform");
         p.st = glGetUniformLocation(p.id, "u_st");
         p.off = glGetUniformLocation(p.id, "u_off");
@@ -756,6 +785,7 @@ const Program *program(std::uint32_t bits) {
         p.sc = glGetUniformLocation(p.id, "u_sc");
         p.mask = glGetUniformLocation(p.id, "u_mask");
         p.palrow = glGetUniformLocation(p.id, "u_palrow");
+        p.rp = glGetUniformLocation(p.id, "u_rp");
     }
     const Program &stored = g_programs[bits] = p;
     return stored.id ? &stored : nullptr;
@@ -968,6 +998,10 @@ void download(Target &t, int why, Pages want = kAllPages) {
                 write_row(t.psm, t.bp, t.bw, x0, y, w, g_row);
             }
             bump({base + first_page * kPage, base + end_page * kPage});
+            // RAM now holds t's drawing there: other targets over these pages are behind.
+            for (auto &o : g_targets)
+                if (o.get() != &t && !o->stale && o->span.hits(base + first_page * kPage, base + end_page * kPage))
+                    mark_needed(*o, base + first_page * kPage, base + end_page * kPage);
             const std::uint64_t px = static_cast<std::uint64_t>(w) * (y1 - y0);
             g_why[why].px += px;
             g_count.download_px += px;
@@ -1136,10 +1170,19 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
         break;
     }
     if (!found && !(found = make_target(bp, bw, psm, height))) return nullptr;
+    // Pages found shares with other targets: their drawing goes to RAM, and from there to
+    // found (download marks them needed by every other target over them).
     for (auto &o : g_targets) {
         if (o.get() == found || o->stale || !o->span.hits(found->span.first, found->span.end)) continue;
-        download(*o, kWhyOverlap);
-        o->stale = true;
+        const Pages shared = pages_in(*o, found->span.first, found->span.end);
+        if (!dirty_in(*o, shared)) continue;
+        download(*o, kWhyOverlap, shared);
+        const Overlap key{found->bp, found->bw, found->psm, found->h, o->bp, o->bw, o->psm, o->h, 0};
+        auto it = std::find_if(g_overlaps.begin(), g_overlaps.end(), [&](const Overlap &v) {
+            return v.bp == key.bp && v.bw == key.bw && v.psm == key.psm && v.h == key.h && v.obp == key.obp && v.obw == key.obw && v.opsm == key.opsm && v.oh == key.oh;
+        });
+        if (it == g_overlaps.end()) it = g_overlaps.insert(g_overlaps.end(), key);
+        ++it->n;
     }
     if (found->stale) {
         upload(*found, 0, 0, found->w, found->h);
@@ -1171,8 +1214,9 @@ void apply_written() {
 struct Bound {
     GLuint tex = 0;
     float norm_w = 1, norm_h = 1, off_x = 0, off_y = 0;
-    bool direct = false, rgb24 = false, palette = false;
+    bool direct = false, rgb24 = false, palette = false, remap = false;
     float palette_row = 0;  // u_palrow
+    float rp[3] = {};       // u_rp, for remap
 };
 
 std::uint32_t texel(const Setup &s, std::uint32_t raw) {
@@ -1250,6 +1294,30 @@ GLuint g_palettes = 0;
 std::uint32_t g_palette_next = 0;
 std::vector<std::uint32_t> g_palette_data;                       // kPaletteRows * 256: what each row holds
 std::unordered_map<std::uint64_t, std::uint32_t> g_palette_rows;  // fingerprint -> row
+
+// Per texel of a PSMT8 page: the pixel (red, green) of a PSMCT32 page over the same bytes
+// that holds it, and which byte (blue). For kRemap.
+GLuint g_remap = 0;
+void make_remap_table() {
+    if (g_remap) return;
+    std::uint8_t at[2048][2];
+    for (std::uint32_t y = 0; y < 32; ++y)
+        for (std::uint32_t x = 0; x < 64; ++x) {
+            const std::uint32_t word = (address32(0, 1, x, y) & 8191u) / 4;
+            at[word][0] = static_cast<std::uint8_t>(x);
+            at[word][1] = static_cast<std::uint8_t>(y);
+        }
+    std::vector<std::uint32_t> table(128 * 64);
+    for (std::uint32_t y = 0; y < 64; ++y)
+        for (std::uint32_t x = 0; x < 128; ++x) {
+            const std::uint32_t off = address8(0, 2, x, y) & 8191u, word = off / 4;
+            table[y * 128 + x] = at[word][0] | static_cast<std::uint32_t>(at[word][1]) << 8 | (off & 3u) << 16 | 0xFF000000u;
+        }
+    glGenTextures(1, &g_remap);
+    glBindTexture(GL_TEXTURE_2D, g_remap);
+    texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 128, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, table.data());
+}
 
 bool indexed(std::uint32_t psm) { return psm == PSMT8 || psm == PSMT8H || psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH; }
 
@@ -1366,7 +1434,9 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     const std::uint32_t kw = x1 - x0, kh = y1 - y0;
     const Span span = span_of(s.tbp, s.tbw, s.tpsm, x0, y0, kw, kh);
     check_depth(span, "a texture reads a Z buffer (depth is kept on the GPU only)");
-    Target *direct = nullptr;
+    // Filtered, the shader blends four looked-up texels; region repeat stays on the CPU.
+    const bool palette = indexed(s.tpsm) && (!s.bilinear || (s.wms != 3 && s.wmt != 3));
+    Target *direct = nullptr, *remap = nullptr;
     for (auto &tp : g_targets) {
         Target &t = *tp;
         const Pages pages = pages_in(t, span.first, span.end);
@@ -1378,8 +1448,17 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             direct = &t;
             continue;
         }
+        // GT4 draws PSMT8 textures into 32-bit targets (about 140 a race frame): the shader
+        // reads their indices where GL drew them instead of waiting for a download.
+        if (palette && !remap && s.tpsm == PSMT8 && t.psm == PSMCT32 && s.tbw >= 2 && !(s.tbw & 1) && s.tbp >= t.bp && (s.tbp - t.bp) % 32 == 0 &&
+            span.first >= t.span.first && span.end <= t.span.end) {
+            remap = &t;
+            continue;
+        }
         // Why GL's pixels could not be sampled where they are, for the stats line.
-        const int why = storage(s.tpsm) != t.psm ? 0 : is16(t.psm) ? 1 : s.tbw != t.bw ? 2 : s.tbp < t.bp ? 3 : (s.tbp - t.bp) % (32 * t.bw) ? 4 : !same ? 5 : 6;
+        int why = storage(s.tpsm) != t.psm ? 0 : is16(t.psm) ? 1 : s.tbw != t.bw ? 2 : s.tbp < t.bp ? 3 : (s.tbp - t.bp) % (32 * t.bw) ? 4 : !same ? 5 : 6;
+        if (s.tpsm == PSMT8 && t.psm == PSMCT32)
+            why = !palette ? 7 : (s.tbw < 2 || (s.tbw & 1)) ? 8 : s.tbp < t.bp ? 9 : (s.tbp - t.bp) % 32 ? 10 : (span.first < t.span.first || span.end > t.span.end) ? 11 : 12;
         ++g_texture_why[why][s.tpsm & 63];
         download(t, kWhyTexture, pages);
     }
@@ -1401,8 +1480,28 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         ++g_count.direct;
         return true;
     }
-    // Filtered, the shader blends four looked-up texels; region repeat stays on the CPU.
-    const bool palette = indexed(s.tpsm) && (!s.bilinear || (s.wms != 3 && s.wmt != 3));
+    if (remap) {
+        Target &t = *remap;
+        make_remap_table();
+        upload_needed(t);
+        out.remap = true;
+        out.tex = t.tex;
+        out.norm_w = 1.0f / static_cast<float>(t.w);
+        out.norm_h = 1.0f / static_cast<float>(t.ah);
+        if (&t == &into) {
+            out.tex = copy_target(1, t, 0, 0, static_cast<int>(t.w), static_cast<int>(t.h));
+            out.norm_w = 1.0f / static_cast<float>(g_scratch_w[1]);
+            out.norm_h = 1.0f / static_cast<float>(g_scratch_h[1]);
+        }
+        out.rp[0] = static_cast<float>((s.tbp - t.bp) / 32);
+        out.rp[1] = static_cast<float>(s.tbw / 2);
+        out.rp[2] = static_cast<float>(t.bw);
+        out.palette = true;
+        out.palette_row = palette_row(s);
+        ++g_count.palette_draws;
+        ++g_count.remapped;
+        return true;
+    }
     const TexKey key = palette ? TexKey{s.tbp, s.tbw, s.tpsm, s.tw, s.th, 0, 0, 0, 0, 0, 0, x0, y0, x1, y1, 1}
                                : TexKey{s.tbp, s.tbw, s.tpsm, s.tw, s.th, s.cpsm,
                                         (s.tpsm == PSMT4 || s.tpsm == PSMT4HL || s.tpsm == PSMT4HH) ? s.csa : 0u, s.clut, s.ta0, s.ta1, s.aem,
@@ -1645,9 +1744,10 @@ void run(Batch &b) {
 
     std::uint32_t common = 0;
     if (s.tme) {
-        common |= kTex | (s.tfx << kTfxShift) | (s.tcc ? kTcc : 0u) | (tex.rgb24 ? kRgb24 : 0u) | (s.bilinear ? 0u : kNearest) | (tex.palette ? kPalette : 0u);
-        common |= static_cast<std::uint32_t>(wrap_mode(s.wms, tex.direct)) << kWrapSShift;
-        common |= static_cast<std::uint32_t>(wrap_mode(s.wmt, tex.direct)) << kWrapTShift;
+        common |= kTex | (s.tfx << kTfxShift) | (s.tcc ? kTcc : 0u) | (tex.rgb24 ? kRgb24 : 0u) | (s.bilinear ? 0u : kNearest) | (tex.palette ? kPalette : 0u) |
+                  (tex.remap ? kRemap : 0u);
+        common |= static_cast<std::uint32_t>(wrap_mode(s.wms, tex.direct || tex.remap)) << kWrapSShift;
+        common |= static_cast<std::uint32_t>(wrap_mode(s.wmt, tex.direct || tex.remap)) << kWrapTShift;
     }
     if (s.fge) common |= kFog;
     if (s.fba) common |= kFba;
@@ -1755,11 +1855,15 @@ void run(Batch &b) {
         if (tex.palette) {
             glActiveTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_2D, g_palettes);
+            if (tex.remap) {
+                glActiveTexture(GL_TEXTURE3);
+                glBindTexture(GL_TEXTURE_2D, g_remap);
+            }
             glActiveTexture(GL_TEXTURE0);
         }
         glBindTexture(GL_TEXTURE_2D, tex.tex);
         const GLenum filter = s.bilinear && !tex.palette ? GL_LINEAR : GL_NEAREST;
-        const auto gl_wrap = [&](std::uint32_t wm) { return !tex.direct && wm == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE; };
+        const auto gl_wrap = [&](std::uint32_t wm) { return !tex.direct && !tex.remap && wm == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE; };
         texture_params(filter, gl_wrap(s.wms), gl_wrap(s.wmt));
     }
 
@@ -1801,6 +1905,7 @@ void run(Batch &b) {
         glUniform4f(prog->xform, 2.0f / static_cast<float>(t->w), 2.0f / static_cast<float>(t->ah), 0, 0);
         if (s.tme) {
             if (tex.palette) glUniform1f(prog->palrow, tex.palette_row);
+            if (tex.remap) glUniform4f(prog->rp, tex.rp[0], tex.rp[1], tex.rp[2], 0);
             glUniform4f(prog->st, st_x, st_y, tex.norm_w, tex.norm_h);
             glUniform4f(prog->off, tex.off_x, tex.off_y, tw, th);
             glUniform4f(prog->wrap, lo_s, lo_t, hi_s, hi_t);
@@ -2058,6 +2163,8 @@ void reset() {
     g_texture_texels = 0;
     glDeleteTextures(1, &g_palettes);
     g_palettes = 0;
+    glDeleteTextures(1, &g_remap);
+    g_remap = 0;
     g_palette_rows.clear();
     g_palette_next = 0;
     g_generation = ~0u;
@@ -2086,9 +2193,11 @@ void stats() {
     }
     if (!why.empty()) std::fprintf(stderr, "[hw] downloads since last: %s\n", why.c_str());
     {
-        static const char *const kWhyNot[7] = {"other format", "16-bit", "other width", "below", "mid-row", "past the end", "?"};
+        static const char *const kWhyNot[13] = {"other format", "16-bit", "other width", "below", "mid-row", "past the end", "?",
+                                                "PSMT8 filtered region repeat", "PSMT8 odd TBW", "PSMT8 below", "PSMT8 mid-page", "PSMT8 past the target",
+                                                "PSMT8 second target"};
         std::string tex;
-        for (int i = 0; i < 7; ++i)
+        for (int i = 0; i < 13; ++i)
             for (int f = 0; f < 64; ++f)
                 if (g_texture_why[i][f]) {
                     char part[64];
@@ -2098,9 +2207,22 @@ void stats() {
                 }
         if (!tex.empty()) std::fprintf(stderr, "[hw] texture downloads since last, why not sampled in place: %s\n", tex.c_str());
     }
+    if (!g_overlaps.empty()) {
+        std::sort(g_overlaps.begin(), g_overlaps.end(), [](const Overlap &a, const Overlap &b) { return a.n > b.n; });
+        std::string line;
+        for (std::size_t i = 0; i < g_overlaps.size() && i < 6; ++i) {
+            const Overlap &v = g_overlaps[i];
+            char part[160];
+            std::snprintf(part, sizeof part, "%s%llu x bp %u bw %u psm %02X h %u over bp %u bw %u psm %02X h %u", line.empty() ? "" : "; ",
+                          static_cast<unsigned long long>(v.n), v.bp, v.bw, v.psm, v.h, v.obp, v.obw, v.opsm, v.oh);
+            line += part;
+        }
+        std::fprintf(stderr, "[hw] targets taking pages of others since last: %s\n", line.c_str());
+        g_overlaps.clear();
+    }
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "
-                 "%llu texture decodes (%llu new, %llu of 1024 texels or less; %llu texels), %llu re-sent unchanged, %llu palette draws (%llu palettes), %llu direct target samples, %llu copies (%llu more shared one), %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "
+                 "%llu texture decodes (%llu new, %llu of 1024 texels or less; %llu texels), %llu re-sent unchanged, %llu palette draws (%llu palettes, %llu read from a 32-bit target), %llu direct target samples, %llu copies (%llu more shared one), %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "
                  "%llu targets kept, %llu framebuffers (lent %llu times, resized %llu), %llu render targets counted, %llu draws skipped for want of one; %llu shaders (%.0f ms to build)\n",
                  static_cast<unsigned long long>(g_count.batches), static_cast<unsigned long long>(g_count.passes), static_cast<unsigned long long>(g_count.prims),
                  static_cast<unsigned long long>(g_count.targets), static_cast<unsigned long long>(g_count.downloads),
@@ -2109,7 +2231,7 @@ void stats() {
                  static_cast<unsigned long long>(g_count.decode_new), static_cast<unsigned long long>(g_count.decode_small),
                  static_cast<unsigned long long>(g_count.decode_px),
                  static_cast<unsigned long long>(g_count.decode_same), static_cast<unsigned long long>(g_count.palette_draws),
-                 static_cast<unsigned long long>(g_count.palettes), static_cast<unsigned long long>(g_count.direct),
+                 static_cast<unsigned long long>(g_count.palettes), static_cast<unsigned long long>(g_count.remapped), static_cast<unsigned long long>(g_count.direct),
                  static_cast<unsigned long long>(g_count.copies), static_cast<unsigned long long>(g_count.copies_shared), static_cast<unsigned long long>(g_count.fetch),
                  static_cast<unsigned long long>(g_count.dropped), static_cast<unsigned long long>(g_textures.size()),
                  static_cast<unsigned long long>(g_texture_texels), static_cast<unsigned long long>(g_targets.size()),

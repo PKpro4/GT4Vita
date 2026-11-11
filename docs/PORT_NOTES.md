@@ -849,6 +849,59 @@ Changes for test 15:
     with another buffer width 10,466; PSMT4HH 969. Next: read GPU-drawn PSMT8 from its
     32-bit target in the shader, without a download.
 
+### Hardware test 15 (2026-11-11): eboot 51d576fa… (palettes, deferred uploads, shared copies)
+
+The owner stopped at the car screen (frame 1124); no race data.
+
+| Part | fps | Notes |
+|---|---|---|
+| Movie | 4–5 | as before |
+| Menus | 3.5–5 | as before (emulation thread) |
+| Car screen | 0.8–1.9 (mostly 1.0) | interval: copies 590 made + 516 shared, 8.1 s (test 14: 13.0 s); upload 4.5 s; download 3.3 s |
+
+- No crash, no shader errors, no dropped passes.
+- **Shader builds cost about 0.8 s each on the Vita**: 28 shaders, 22 s. The 8 s stall at
+  frame 1060 is the car screen's new shaders, and they are counted in "GL draw calls"
+  (18.3 s that interval). vitaGL's cache (`HAVE_SHADER_CACHE`,
+  `ux0:data/shader_cache/GT4V00001/v3`, 84 .gxp) is keyed on the source text, so every
+  build that changes the shader template rebuilds them all once. Later launches of the
+  same build load them. Keep the template stable between test builds where possible.
+- Linux replay of menus and car screens: the car screen ping-pongs three targets over the
+  same pages: 640×224 at bp 9984, 320×128 at 11936 and 320×224 at 12224, about 83 times
+  each per 1,400 frames. Before, each take-over downloaded the other target whole, made it
+  stale, and uploaded it whole later.
+
+Changes for test 16:
+- **PSMT8 read from 32-bit targets in the shader (`kRemap`)**: a 128×64 table (`g_remap`,
+  from `address8`/`address32`) gives, per PSMT8 texel of a page, the 32-bit pixel and
+  byte holding it. The shader finds the page in the target from u_rp (first page, texture
+  pages per row, target pages per row) and looks the index up in the palette. Used when
+  the texture's pages lie inside one PSMCT32 target, TBW is even and TBP is page-aligned.
+  It replaces the race's texture downloads (131k of 143k on the Linux replay).
+- **Targets share pages instead of going stale**: a target that takes over pages downloads
+  only the other targets' dirty pages it covers. Any download marks the pages as needed
+  by every other target over them (`mark_needed`), so they are uploaded before that
+  target is used again. Menus and car screens (Linux, 1,400 frames, frames identical):
+  download pixels 60.5 → 51.1 Mpx, upload pixels 53.5 → 43.6 Mpx.
+- The stats show which targets took pages of which (`targets taking pages of others`).
+
+### Hardware test 16 (2026-11-11): eboot 13b6902f… crashed starting the race (C2-12828-1)
+
+- The log ends with SceShaccCg errors: "expected an identifier but found keyword 'row'".
+  `row` is reserved in the Vita's Cg, and the kRemap shader used it as a variable. The
+  dump shows the crash in SceGxm, called from glLinkProgram. vitaGL (VGL_MODE_POSTPONED)
+  compiles GLSL at link time, reports GL_COMPILE_STATUS true before that, and links even
+  when the compile failed.
+- Fixes (eboot 4b60d360…, test 17):
+  - The kRemap locals are renamed (rm_*). Both shader variants pass glslangValidator.
+  - `tools/vitagl-link-guard.patch` (applied by `tools/build_vitagl.sh`): glLinkProgram
+    returns with the program unlinked when a shader did not compile, and logs it. Our
+    GL_LINK_STATUS check then drops that program's draws instead of crashing.
+- Linux, full race replay with kRemap plus page sharing: all 17 frames identical to the
+  palette build. 197,079 palette draws read from a 32-bit target. Texture downloads of
+  PSMT8: 131,393 → 65,683. Downloads 3.28 → 2.59 Gpx, uploads 2.21 → 1.63 Gpx (overlap
+  1,063 → 511 Mpx).
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

@@ -439,6 +439,10 @@ std::uint32_t address32(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std
     return wrap(page_address(bp, bw, x, y, 64, 32) + g_off32[y & 31][x & 63]);
 }
 
+std::uint32_t address8(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
+    return wrap(page_address(bp, bw, x, y, 128, 64) + g_off8[y & 63][x & 127]);
+}
+
 std::uint32_t read_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
     switch (psm) {
     case PSMCT32: return get<std::uint32_t>(page_address(bp, bw, x, y, 64, 32) + g_off32[y & 31][x & 63]);

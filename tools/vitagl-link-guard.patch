@@ -1,0 +1,17 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 08326ae..25595b5 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -2455,6 +2455,12 @@ void glLinkProgram(GLuint progr) {
+ 				vgl_compile_shader(p->fshader, GL_TRUE);
+ 			}
+ 		}
++		if (!p->vshader->prog || !p->fshader->prog) {
++			// GT4Vita: a shader that did not compile is left unlinked (linking it crashes in SceGxm).
++			glsl_sema_mode = VGL_MODE_POSTPONED;
++			vgl_log("%s:%d: %s: a shader did not compile; the program is left unlinked.\n", __FILE__, __LINE__, __func__);
++			return;
++		}
+ 
+ 		// Setting progressive default attribute bindings
+ 		set_default_attrib_binding();
