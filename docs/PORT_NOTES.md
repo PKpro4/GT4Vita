@@ -792,6 +792,63 @@ Race input schedule (absolute frames from boot, blank card): `300:start 600:cros
 | [Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL) | `2bdbe895ddc6` (the commit the hardfp SDK ships) | LGPL-3.0 | OpenGL on GXM for the Vita | Linked into the VPK (static, unmodified source). Rebuilt with `STORE_DEPTH_STENCIL=1` by `tools/build_vitagl.sh`. The LGPL's relinking terms apply when a binary is shared; the VPK is personal use only (D3). |
 | [matt-pulsipher/GT3-revisited](https://github.com/matt-pulsipher/GT3-revisited) | `9214e88450fd` (11-06) | MIT | Clean reimplementation of the GT3 engine (about 150k lines), reads the disc at runtime | Full game playable on Windows, macOS, Linux, Android (arm64), iOS and Quest. Reference for structure only (GT3 formats ≠ GT4). |
 
+### Hardware test 14 (2026-11-11): eboot f044c914… (per-page downloads, vitaGL e1473ff)
+
+Test 13's eboot (d73fb031…) never ran; 14 adds the vitaGL update to it.
+
+| Part | fps | Limit |
+|---|---|---|
+| Movie | 4–5 | emulation thread |
+| Car screens | 0.8–1.7 (mostly 1.1) | render: target copies 13.0 s of 21.4 s draw; download 5.4 s; upload 2.0 s |
+| Race | 0.6 (test 12: 0.5) | render: texture decode 12.2 s (21.9k new entries, 129 Mtexels), downloads 10.4 s (CLUT 3.7, texture 4.4; GPU wait 6.7 s), upload 3.3 s |
+
+- vitaGL e1473ff runs: no crash, no shader errors (only "unreferenced local" warnings).
+  Pinned in `tools/build_vitagl.sh` (914f458).
+- Per-page downloads: race CLUT downloads went from 26.3 Mpx to 3.6 Mpx. But the count of
+  downloads per stats line rose from about 2,900 to 5,600, and each one after a draw waits
+  for the GPU.
+- Reading texture memory runs at about 20 MB/s (the overlap downloads: 7.7 Mpx in 1.5 s),
+  so it is uncached. A sync costs about 1.7 ms (CLUT downloads: 2.1 ms each for one
+  2 kpx page).
+- Once, before the race, vitaGL ran short of mapped memory: a 4 MB allocation needed 4
+  garbage-collection cycles. Nothing failed.
+
+Changes for test 15:
+- **Palettes on the GPU**: an indexed texture (PSMT8/8H/4/4HL/4HH) is decoded once, as
+  CLUT indices in red, with the CLUT left out of the cache key. Each distinct palette, in
+  the colours `texel()` gives (16-bit CLUTs expanded with TA0/TA1/AEM), gets a row of a
+  256×1024 RGBA texture (`g_palettes`). Rows are looked up by fingerprint plus memcmp and
+  handed out in order; before reuse they wait for the GPU. The shader looks the index up
+  in the row. When filtered, it looks up four texels and blends them, since GL would blend
+  indices; region repeat (wrap mode 3) stays on the CPU. On the Vita, rows are written
+  straight into the texture memory.
+- **Deferred per-page uploads**: CPU writes mark the target pages they touch
+  (`Target::need`, `need_cols`). Those pages go to GL when the target is next drawn into,
+  displayed or sampled directly (`upload_needed`). Many writes then cost one GPU wait, and
+  only written pages are sent. This also fixes a latent bug from per-page downloads: an
+  upload of whole rows could overwrite GPU drawing in the row's other pages before it
+  reached RAM.
+- **Shared read copies**: a draw that reads its own frame (fetch, DATE) reuses
+  `g_scratch[0]` when nothing was drawn or uploaded over the pixels it reads since the
+  copy. A new copy takes the whole scissor area so later draws can share it. Each copy
+  makes vitaGL switch render targets, which waits for the GPU.
+- Vita downloads copy each row out of texture memory in one block before converting it,
+  and uploads build each row in cached memory and store it in one block.
+- The stats show why textures were downloaded instead of sampled in place, by format.
+- Full-draw race replay (Linux, 17 frames against the test 13 run):
+  - Palettes, unfiltered only: all frames identical. Decodes 807,506 → 264,416, new
+    entries 741,011 → 7,774, decode time 136 → 53 s.
+  - Plus deferred uploads and shared copies: all frames identical. Uploads 151,216 →
+    29,559 (4.76 → 2.21 Gpx); copies 372,027 → 183,994, with 188,033 draws sharing one.
+  - Plus filtered palettes (eboot 51d576fa…, copied for test 15): 1,826,773 palette draws
+    (627,131 palettes), 247,400 decodes. Frames are within 1–2 levels except isolated
+    pixels on fine high-contrast textures (the chain-link fence: up to 68 in a few
+    pixels). The shader blends with float weights; GL's filter rounds its weights
+    coarser. PSNR is 55.6–84.9 dB.
+  - Texture downloads, why not sampled in place: PSMT8 from 32-bit targets 131,393; PSMCT32
+    with another buffer width 10,466; PSMT4HH 969. Next: read GPU-drawn PSMT8 from its
+    32-bit target in the shader, without a download.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the
