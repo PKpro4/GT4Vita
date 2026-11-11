@@ -15,6 +15,7 @@
 #include "kernel.hpp"
 #include "ps2/generated.hpp"
 #include "ps2/memory.hpp"
+#include "ps2/platform.hpp"
 #include "ps2/state.hpp"
 #include "ps2/state_request.hpp"
 #include "ps2/system.hpp"
@@ -198,9 +199,9 @@ void vblank() {
     if (!g_options.frames_dir.empty() && g_options.frame_every && g_frames % g_options.frame_every == 0) dump_frame();
     hash_state();
     {
-        static auto reported = std::chrono::steady_clock::now();
-        const auto t = std::chrono::steady_clock::now();
-        if (t - reported >= std::chrono::seconds(30)) {
+        static std::uint64_t reported = platform::clock_us();
+        const std::uint64_t t = platform::clock_us();
+        if (t - reported >= 30000000u) {
             reported = t;
             ipu::report();
         }
@@ -581,9 +582,9 @@ void run_vu_thread() {
             }
             in.pop(h);
         }
-        const auto start = std::chrono::steady_clock::now();
+        const std::uint64_t start = platform::clock_us();
         in.wait_for_work(50);
-        g_vu_idle_ms.store(g_vu_idle_ms.load() + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        g_vu_idle_ms.store(g_vu_idle_ms.load() + static_cast<double>(platform::clock_us() - start) / 1000.0);
     }
 }
 void post_present() { gs::post_present(); }

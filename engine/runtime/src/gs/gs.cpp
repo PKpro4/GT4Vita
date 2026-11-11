@@ -9,6 +9,7 @@
 #include "gpu/gpu.hpp"
 #endif
 
+#include "ps2/platform.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
@@ -268,11 +269,11 @@ void transfer_pixel(std::uint32_t value) {
 
 // Microseconds of GIF packet time in image transfers, local copies and CLUT loads.
 std::uint64_t g_part_us[3], g_part_us_shown[3];
-struct PartTimer {
+struct PartTimer {  // platform::clock_us: steady_clock is a slow system call on the Vita
     std::uint64_t &into;
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    std::uint64_t start = platform::clock_us();
     explicit PartTimer(std::uint64_t &counter) : into(counter) {}
-    ~PartTimer() { into += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()); }
+    ~PartTimer() { into += platform::clock_us() - start; }
 };
 
 std::uint8_t g_carry[4];
@@ -1415,11 +1416,11 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
     queue::role() = queue::Role::Render;
     queue::Header h;
     const std::uint8_t *payload = nullptr;
-    const auto start = std::chrono::steady_clock::now();
+    const std::uint64_t start = platform::clock_us();
     for (std::uint32_t n = 1; queue::render().peek(h, payload); ++n) {
-        if (!(n & 7u) && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budget_ms) return Rendered::busy;
+        if (!(n & 7u) && static_cast<double>(platform::clock_us() - start) / 1000.0 > budget_ms) return Rendered::busy;
         bool presented = false;
-        const auto began = std::chrono::steady_clock::now();
+        const std::uint64_t began = platform::clock_us();
         switch (h.type) {
         case queue::kGif: gif::render(static_cast<int>(h.arg0), payload, h.arg1); break;
         case queue::kGifReset: gif::render_reset(); break;
@@ -1460,7 +1461,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         default: break;
         }
         const int kind = h.type == queue::kGif ? 0 : h.type == queue::kPresent ? 1 : h.type == queue::kDownload || h.type == queue::kDownloadAsync ? 2 : 3;
-        g_render_us[kind] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+        g_render_us[kind] += platform::clock_us() - began;
         queue::render().pop(h);
         if (presented) {
             g_presented.fetch_add(1);

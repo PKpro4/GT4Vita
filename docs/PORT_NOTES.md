@@ -1032,6 +1032,28 @@ Changes for test 16:
   processor (IOP, run on the emulation thread) and "no thread ready" (the idle marker)
   from game code.
 
+### Hardware test 21 (2026-11-11, owner: "it got even worse")
+
+- Menus only. IPU 40-53% of the emulation thread (was 22-33%). The new `[ipu]` line
+  showed why: about 1.2 million FDEC commands per 30 s (GT4's movie library reads its
+  bits through the IPU: a "show bits" FDEC and a "skip bits" FDEC per read, around a
+  wait on IPU_CTRL; 58 per macroblock), and every command was timed with
+  `std::chrono::steady_clock`. On the Vita that is newlib's `gettimeofday`, a system
+  call of about 5-6 us (FDEC and VDEC both came out at 6.5-7 us each, which is the clock,
+  not the work). The timing cost about 12 s of every 30 s.
+- The faster IPU itself worked: BDEC 30 us per macroblock and CSC 24 us per macroblock,
+  each including a clock read. Image transfers ran at 50-80 MB/s (were 13-30).
+- The IOP took 6-14% of the emulation thread (now shown on its own).
+
+### Changes for test 22 (2026-11-11; eboot 20f0664b…; no PC game runs)
+
+- `platform::clock_us()`: at start the Vita build times 20,000 calls each of
+  `sceKernelGetProcessTimeWide`, `sceKernelGetSystemTimeWide` and `gettimeofday`, logs the
+  cost of each (`[vita] clock cost per call: …`) and uses the cheapest. The render
+  thread's per-packet, per-draw, per-image-piece and per-CLUT-load timers, the queue
+  waits, the VU idle time and the IPU use it.
+- The IPU times only BDEC, IDEC and CSC; the other commands are only counted.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

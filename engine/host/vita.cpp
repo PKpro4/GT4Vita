@@ -10,6 +10,8 @@
 
 #include "vita.hpp"
 
+#include "ps2/platform.hpp"
+
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
@@ -148,6 +150,7 @@ void vita_setup(int &argc, char **&argv) {
     sceKernelGetFreeMemorySize(&info);
     std::fprintf(stderr, "[vita] GT4Vita start: ARM %d MHz, free memory: user %.1f MB, cdram %.1f MB, phycont %.1f MB\n", scePowerGetArmClockFrequency(),
                  info.size_user / 1048576.0, info.size_cdram / 1048576.0, info.size_phycont / 1048576.0);
+    std::fprintf(stderr, "[vita] %s\n", ps2::platform::choose_clock());
 
     std::vector<std::string> extra;
     std::istringstream lines(read_options());

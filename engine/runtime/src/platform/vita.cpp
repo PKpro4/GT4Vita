@@ -3,8 +3,12 @@
 
 #include "ps2/platform.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <psp2/io/fcntl.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <sys/time.h>
 
 namespace ps2::platform {
 
@@ -39,6 +43,50 @@ std::size_t read_at(File *file, std::uint64_t offset, void *out, std::size_t byt
 std::time_t wall_clock() {
     if (const char *fixed = std::getenv("PS2_RTC")) return static_cast<std::time_t>(std::strtoll(fixed, nullptr, 10));
     return std::time(nullptr);
+}
+
+namespace {
+
+std::uint64_t process_time() { return sceKernelGetProcessTimeWide(); }
+std::uint64_t system_time() { return static_cast<std::uint64_t>(sceKernelGetSystemTimeWide()); }
+std::uint64_t time_of_day() {  // what std::chrono::steady_clock uses here
+    timeval tv{};
+    gettimeofday(&tv, nullptr);
+    return static_cast<std::uint64_t>(tv.tv_sec) * 1000000u + static_cast<std::uint64_t>(tv.tv_usec);
+}
+
+struct Clock {
+    const char *name;
+    std::uint64_t (*read)();
+};
+constexpr Clock kClocks[] = {{"sceKernelGetProcessTimeWide", process_time}, {"sceKernelGetSystemTimeWide", system_time}, {"gettimeofday", time_of_day}};
+
+std::uint64_t (*g_clock)() = process_time;
+char g_report[256];
+
+}
+
+std::uint64_t clock_us() { return g_clock(); }
+
+const char *choose_clock() {
+    constexpr int kCalls = 20000;
+    double best = 1e30;
+    int at = std::snprintf(g_report, sizeof g_report, "clock cost per call:");
+    const char *chosen = kClocks[0].name;
+    for (const Clock &c : kClocks) {
+        volatile std::uint64_t sink = 0;
+        const std::uint64_t start = process_time();
+        for (int i = 0; i < kCalls; ++i) sink = sink + c.read();
+        const double ns = static_cast<double>(process_time() - start) * 1000.0 / kCalls;
+        at += std::snprintf(g_report + at, sizeof g_report - static_cast<std::size_t>(at), " %s %.0f ns,", c.name, ns);
+        if (ns < best) {
+            best = ns;
+            g_clock = c.read;
+            chosen = c.name;
+        }
+    }
+    std::snprintf(g_report + at, sizeof g_report - static_cast<std::size_t>(at), " using %s", chosen);
+    return g_report;
 }
 
 }

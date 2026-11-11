@@ -1,5 +1,7 @@
 #include "queue.hpp"
 
+#include "ps2/platform.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -36,8 +38,8 @@ std::atomic<const char *> g_waiting_on[3] = {};
 std::atomic<std::uint32_t> g_waiting_seen[3] = {};
 std::atomic<const std::atomic<std::uint32_t> *> g_waiting_value[3] = {};
 
-struct WaitTimer {
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+struct WaitTimer {  // platform::clock_us: steady_clock is a slow system call on the Vita
+    std::uint64_t start = platform::clock_us();
     explicit WaitTimer(const char *what, const std::atomic<std::uint32_t> *value = nullptr, std::uint32_t seen = 0) {
         const int r = static_cast<int>(g_role);
         g_waiting_seen[r].store(seen);
@@ -47,8 +49,7 @@ struct WaitTimer {
     ~WaitTimer() {
         const int r = static_cast<int>(g_role);
         g_waiting_on[r].store(nullptr);
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
-        g_waited_us[r].fetch_add(static_cast<std::uint64_t>(us), std::memory_order_relaxed);
+        g_waited_us[r].fetch_add(platform::clock_us() - start, std::memory_order_relaxed);
     }
 };
 

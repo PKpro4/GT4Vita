@@ -23,4 +23,13 @@ std::size_t read_at(File *file, std::uint64_t offset, void *out, std::size_t byt
 // that headless runs repeat exactly.
 std::time_t wall_clock();
 
+// Microseconds from a steady clock, cheap enough to time single draws. On the Vita,
+// std::chrono::steady_clock goes through gettimeofday, a slow system call: timing each
+// IPU command with it made test 21 slower than test 20.
+std::uint64_t clock_us();
+
+// Times the clocks this OS offers, keeps the cheapest for clock_us() and says what it
+// found, for the log. Call once at start, before other threads time anything.
+const char *choose_clock();
+
 }

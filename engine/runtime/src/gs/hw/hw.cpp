@@ -6,6 +6,8 @@
 #include "hw.hpp"
 #include "gl.hpp"
 
+#include "ps2/platform.hpp"
+
 #ifndef __vita__
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -38,11 +40,11 @@ struct Times {
     std::uint64_t draw, decode, upload, download, wait, present, copy, gl, fbo, teximage;
 } g_us{}, g_us_shown{};
 
-struct Timed {
+struct Timed {  // platform::clock_us: steady_clock is a slow system call on the Vita
     std::uint64_t &into;
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    std::uint64_t start = platform::clock_us();
     explicit Timed(std::uint64_t &counter) : into(counter) {}
-    ~Timed() { into += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()); }
+    ~Timed() { into += platform::clock_us() - start; }
 };
 
 bool g_gpu_busy = false;
@@ -1605,7 +1607,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             e.stamp = g_clock;
             ++g_count.decode_same;
         } else {
-            const auto decode_start = std::chrono::steady_clock::now();
+            const std::uint64_t decode_start = platform::clock_us();
             const std::uint64_t decode_key = static_cast<std::uint64_t>(s.tbp) | static_cast<std::uint64_t>(s.tpsm) << 14 | static_cast<std::uint64_t>(kw) << 20 |
                                              static_cast<std::uint64_t>(kh) << 32 | static_cast<std::uint64_t>(e.tex ? 0 : 1) << 44 |
                                              static_cast<std::uint64_t>(palette ? 1 : 0) << 45;
@@ -1640,7 +1642,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             g_count.decode_px += static_cast<std::uint64_t>(kw) * kh;
             DecodeCount &dc = g_decoded[decode_key];
             ++dc.n;
-            dc.us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - decode_start).count());
+            dc.us += platform::clock_us() - decode_start;
         }
     }
     out.tex = e.tex;
@@ -1999,7 +2001,7 @@ void run(Batch &b) {
     }
     const float st_x = s.fst ? 1.0f : tw, st_y = s.fst ? 1.0f : th;
 
-    const auto gl_start = std::chrono::steady_clock::now();
+    const std::uint64_t gl_start = platform::clock_us();
     for (const Pass &p : passes) {
         const Program *prog = program(p.bits);
         if (!prog) {
@@ -2049,7 +2051,7 @@ void run(Batch &b) {
     }
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    g_us.gl += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - gl_start).count());
+    g_us.gl += platform::clock_us() - gl_start;
     {
         const int x0 = std::max(sx0, static_cast<int>(std::floor(b.minx))), x1 = std::min(sx1, static_cast<int>(std::ceil(b.maxx)));
         const int y0 = std::max(sy0, static_cast<int>(std::floor(b.miny))), y1 = std::min(sy1, static_cast<int>(std::ceil(b.maxy)));

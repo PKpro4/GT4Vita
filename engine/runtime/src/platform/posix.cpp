@@ -3,6 +3,7 @@
 
 #include "ps2/platform.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -44,5 +45,11 @@ std::time_t wall_clock() {
     if (const char *fixed = std::getenv("PS2_RTC")) return static_cast<std::time_t>(std::strtoll(fixed, nullptr, 10));
     return std::time(nullptr);
 }
+
+std::uint64_t clock_us() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+const char *choose_clock() { return "std::chrono::steady_clock"; }
 
 }

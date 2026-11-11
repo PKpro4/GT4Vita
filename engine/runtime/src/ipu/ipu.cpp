@@ -4,12 +4,12 @@
 #include "../dmac.hpp"
 #include "../hw.hpp"
 
+#include "ps2/platform.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -698,8 +698,11 @@ void drain() {
 void step() {
     const ps2::PhaseScope phase(ps2::kPhaseIpu);
     if (g_busy && g_decoding) {
-        const auto start = std::chrono::steady_clock::now();
+        // Only the commands that decode or convert macroblocks are timed: GT4's movie
+        // library reads its bits with about a million FDEC commands per 30 s (test 21).
         const int type = static_cast<int>(g_command >> 28);
+        const bool timed = type == kBdec || type == kIdec || type == kCsc;
+        const std::uint64_t start = timed ? platform::clock_us() : 0;
         try {
             g_starved = !run_command();
             if (!g_starved) g_decoding = false;
@@ -709,7 +712,7 @@ void step() {
             g_decoding = false;
             g_busy = false;
         }
-        g_win.us[type] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+        if (timed) g_win.us[type] += platform::clock_us() - start;
     }
     drain();
     if (g_busy && !g_decoding && g_out.empty()) {
@@ -834,9 +837,12 @@ void report() {
     char part[128];
     for (int i = 0; i < 16; ++i) {
         if (!g_win.commands[i] && !g_win.us[i]) continue;
-        std::snprintf(part, sizeof part, "%s%s %llu x %.1f ms", line.empty() ? "" : ", ", kName[i], static_cast<unsigned long long>(g_win.commands[i]),
-                      static_cast<double>(g_win.us[i]) / 1000.0);
+        std::snprintf(part, sizeof part, "%s%s %llu", line.empty() ? "" : ", ", kName[i], static_cast<unsigned long long>(g_win.commands[i]));
         line += part;
+        if (g_win.us[i]) {  // only BDEC, IDEC and CSC are timed
+            std::snprintf(part, sizeof part, " x %.1f ms", static_cast<double>(g_win.us[i]) / 1000.0);
+            line += part;
+        }
         if (g_win.macroblocks[i]) {
             std::snprintf(part, sizeof part, " (%llu macroblocks, %.0f us each)", static_cast<unsigned long long>(g_win.macroblocks[i]),
                           static_cast<double>(g_win.us[i]) / static_cast<double>(g_win.macroblocks[i]));
