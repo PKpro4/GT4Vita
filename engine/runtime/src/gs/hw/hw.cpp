@@ -35,7 +35,7 @@ bool g_wanted = false, g_ready = false, g_broken = false;
 // writes any target's memory (GL drivers order this themselves).
 // Microseconds the render thread spent in each part, for the stats line.
 struct Times {
-    std::uint64_t draw, decode, upload, download, wait, present, copy, gl, fbo;
+    std::uint64_t draw, decode, upload, download, wait, present, copy, gl, fbo, teximage;
 } g_us{}, g_us_shown{};
 
 struct Timed {
@@ -64,7 +64,7 @@ struct WhyCount {
 } g_why[kWhyCount]{}, g_why_shown[kWhyCount]{};
 
 struct Counters {
-    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, copies, targets, fetch, direct, dropped;
+    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, copies, targets, fetch, direct, dropped;
 } g_count{};
 
 void warn(const char *what) {
@@ -1219,7 +1219,11 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
                 g_texture_texels += e.texels;
             }
             glBindTexture(GL_TEXTURE_2D, e.tex);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+            {
+                const Timed timed_gl(g_us.teximage);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+            }
+            if (kw * kh <= 1024) ++g_count.decode_small;
             e.span = span;
             e.stamp = g_clock;
             ++g_count.decodes;
@@ -1810,9 +1814,9 @@ void stats() {
     // downloads a draw needs; download includes its GPU wait.
     const Times &a = g_us, &b = g_us_shown;
     std::fprintf(stderr,
-                 "[hw] render thread ms since last: draw %.0f (texture decode %.0f, target copies %.0f, GL draw calls %.0f, framebuffers %.0f), upload %.0f, "
+                 "[hw] render thread ms since last: draw %.0f (texture decode %.0f of which glTexImage2D %.0f, target copies %.0f, GL draw calls %.0f, framebuffers %.0f), upload %.0f, "
                  "download %.0f, GPU wait %.0f, present %.0f\n",
-                 (a.draw - b.draw) / 1e3, (a.decode - b.decode) / 1e3, (a.copy - b.copy) / 1e3, (a.gl - b.gl) / 1e3, (a.fbo - b.fbo) / 1e3,
+                 (a.draw - b.draw) / 1e3, (a.decode - b.decode) / 1e3, (a.teximage - b.teximage) / 1e3, (a.copy - b.copy) / 1e3, (a.gl - b.gl) / 1e3, (a.fbo - b.fbo) / 1e3,
                  (a.upload - b.upload) / 1e3, (a.download - b.download) / 1e3, (a.wait - b.wait) / 1e3, (a.present - b.present) / 1e3);
     g_us_shown = g_us;
     std::string why;
@@ -1828,13 +1832,14 @@ void stats() {
     if (!why.empty()) std::fprintf(stderr, "[hw] downloads since last: %s\n", why.c_str());
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "
-                 "%llu texture decodes (%llu new; %llu texels), %llu re-sent unchanged, %llu direct target samples, %llu copies, %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "
+                 "%llu texture decodes (%llu new, %llu of 1024 texels or less; %llu texels), %llu re-sent unchanged, %llu direct target samples, %llu copies, %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "
                  "%llu targets kept, %llu framebuffers (lent %llu times, resized %llu), %llu render targets counted, %llu draws skipped for want of one; %llu shaders (%.0f ms to build)\n",
                  static_cast<unsigned long long>(g_count.batches), static_cast<unsigned long long>(g_count.passes), static_cast<unsigned long long>(g_count.prims),
                  static_cast<unsigned long long>(g_count.targets), static_cast<unsigned long long>(g_count.downloads),
                  static_cast<unsigned long long>(g_count.download_px), static_cast<unsigned long long>(g_count.uploads),
                  static_cast<unsigned long long>(g_count.upload_px), static_cast<unsigned long long>(g_count.decodes),
-                 static_cast<unsigned long long>(g_count.decode_new), static_cast<unsigned long long>(g_count.decode_px),
+                 static_cast<unsigned long long>(g_count.decode_new), static_cast<unsigned long long>(g_count.decode_small),
+                 static_cast<unsigned long long>(g_count.decode_px),
                  static_cast<unsigned long long>(g_count.decode_same), static_cast<unsigned long long>(g_count.direct),
                  static_cast<unsigned long long>(g_count.copies), static_cast<unsigned long long>(g_count.fetch),
                  static_cast<unsigned long long>(g_count.dropped), static_cast<unsigned long long>(g_textures.size()),

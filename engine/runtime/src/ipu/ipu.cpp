@@ -259,7 +259,11 @@ void idct(const int *in, std::int16_t *out) {
         for (int x = 0; x < 8; ++x) {
             double s = 0;
             for (int i = 0; i < nrows; ++i) s += c[y][used[i]] * rows[used[i]][x];
-            out[y * 8 + x] = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::floor(s + 0.5)), -256, 255));
+            // floor(s + 0.5) without a libm call (|s| stays far inside int range)
+            const double r = s + 0.5;
+            int v = static_cast<int>(r);
+            if (r < v) --v;
+            out[y * 8 + x] = static_cast<std::int16_t>(std::clamp(v, -256, 255));
         }
 }
 
@@ -334,13 +338,20 @@ void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset,
 void convert(const std::uint8_t *raw, bool rgb16) {
     std::uint8_t pixels[1024];
     std::size_t size = 0;
+    int rc[64], gc[64], bc[64];  // the chroma terms, once per 2x2 pixels
+    for (int i = 0; i < 64; ++i) {
+        const int cb = raw[256 + i] - 128, cr = raw[320 + i] - 128;
+        rc[i] = 204 * cr + 64;
+        gc[i] = -50 * cb - 104 * cr + 64;
+        bc[i] = 258 * cb + 64;
+    }
     for (int y = 0; y < 16; ++y)
         for (int x = 0; x < 16; ++x) {
             const int lum = 149 * std::max(0, raw[y * 16 + x] - 16);
-            const int cb = raw[256 + (y / 2) * 8 + x / 2] - 128, cr = raw[320 + (y / 2) * 8 + x / 2] - 128;
-            const int r = std::clamp((lum + 204 * cr + 64) >> 7, 0, 255);
-            const int g = std::clamp((lum - 50 * cb - 104 * cr + 64) >> 7, 0, 255);
-            const int b = std::clamp((lum + 258 * cb + 64) >> 7, 0, 255);
+            const int c = (y / 2) * 8 + x / 2;
+            const int r = std::clamp((lum + rc[c]) >> 7, 0, 255);
+            const int g = std::clamp((lum + gc[c]) >> 7, 0, 255);
+            const int b = std::clamp((lum + bc[c]) >> 7, 0, 255);
             int a = 0x80;
             if (r < g_th0 && g < g_th0 && b < g_th0) a = 0;
             else if (r < g_th1 && g < g_th1 && b < g_th1) a = 0x40;
