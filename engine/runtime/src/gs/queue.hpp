@@ -58,6 +58,8 @@ void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, s
 // Blocks until value differs from seen; `what` names the wait in stall reports.
 void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, const char *what);
 double waited_ms(Role role);
+// What `role` waits on right now (nullptr while it runs).
+const char *waiting_on(Role role);
 // One line per thread role: what it waits on now, if anything (for a stalled game).
 std::string describe_waits();
 void notify(std::atomic<std::uint32_t> &value);

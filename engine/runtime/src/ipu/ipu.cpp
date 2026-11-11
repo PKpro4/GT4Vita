@@ -5,6 +5,7 @@
 #include "../hw.hpp"
 
 #include "ps2/state.hpp"
+#include "ps2/system.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -235,11 +236,26 @@ bool read_coefficient(const DctLookup &l, int &run, int &level) {
     return true;
 }
 
-// Most coefficients are zero. Leaving their terms out of the sums gives the same doubles
-// (adding a zero product changes nothing), in the same order, for a fraction of the work.
+// The cosines in 2.14 fixed point. The Vita's ARM has slow doubles; integers make the IDCT
+// several times faster (the menus play movies). Results stay within one level of the
+// double version (floor(s + 0.5) of the same sums, the cosines rounded to 1/16384).
+struct FixedCosines {
+    std::int32_t c[8][8];
+    FixedCosines() {
+        for (int x = 0; x < 8; ++x)
+            for (int u = 0; u < 8; ++u) c[x][u] = static_cast<std::int32_t>(std::lround(tables().cosines[x][u] * 16384.0));
+    }
+};
+
+const FixedCosines &fixed_cosines() {
+    static const FixedCosines f;
+    return f;
+}
+
+// Most coefficients are zero: their terms are left out of the sums.
 void idct(const int *in, std::int16_t *out) {
-    const auto &c = tables().cosines;
-    double rows[8][8];
+    const auto &c = fixed_cosines().c;
+    std::int32_t rows[8][8];  // coefficients are within +-2048: a row sum stays under 2^27
     int used[8];
     int nrows = 0;
     for (int v = 0; v < 8; ++v) {
@@ -250,19 +266,16 @@ void idct(const int *in, std::int16_t *out) {
         if (!n) continue;
         used[nrows++] = v;
         for (int x = 0; x < 8; ++x) {
-            double s = 0;
+            std::int32_t s = 0;
             for (int i = 0; i < n; ++i) s += c[x][us[i]] * in[v * 8 + us[i]];
             rows[v][x] = s;
         }
     }
     for (int y = 0; y < 8; ++y)
         for (int x = 0; x < 8; ++x) {
-            double s = 0;
-            for (int i = 0; i < nrows; ++i) s += c[y][used[i]] * rows[used[i]][x];
-            // floor(s + 0.5) without a libm call (|s| stays far inside int range)
-            const double r = s + 0.5;
-            int v = static_cast<int>(r);
-            if (r < v) --v;
+            std::int64_t s = 0;
+            for (int i = 0; i < nrows; ++i) s += static_cast<std::int64_t>(c[y][used[i]]) * rows[used[i]][x];
+            const int v = static_cast<int>((s + (std::int64_t{1} << 27)) >> 28);  // floor(s / 2^28 + 0.5)
             out[y * 8 + x] = static_cast<std::int16_t>(std::clamp(v, -256, 255));
         }
 }
@@ -574,6 +587,7 @@ void drain() {
 }
 
 void step() {
+    const ps2::PhaseScope phase(ps2::kPhaseIpu);
     if (g_busy && g_decoding) {
         try {
             g_starved = !run_command();

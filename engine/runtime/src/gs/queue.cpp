@@ -97,6 +97,8 @@ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, const char *wha
 #endif
 }
 
+const char *waiting_on(Role role) { return g_waiting_on[static_cast<int>(role)].load(std::memory_order_relaxed); }
+
 std::string describe_waits() {
     static const char *const kRole[3] = {"emulation", "vu", "render"};
     std::string out;

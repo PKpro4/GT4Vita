@@ -94,11 +94,12 @@ std::uint32_t g_clock = 1;
 std::vector<Span> g_written;  // CPU writes not yet applied to targets and textures
 std::vector<Span> g_depth;    // Z buffers the GPU wrote: depth stays on the GPU, RAM never sees it
 
-// GS memory pages whose small draws run on the CPU (raster.cpp) instead of GL. GT4 draws
+// GS memory pages whose small sprites run on the CPU (raster.cpp) instead of GL. GT4 draws
 // CLUTs with the GS and loads them right away (about 70 a race frame, test 18); from GL
 // each load waits for the GPU. Drawn on the CPU, the bytes are in RAM at once. A page is
-// marked when a CLUT load had to wait for GL there, and cleared when a draw the CPU does
-// not take lands on it. Targets get these pages from RAM only when GL draws or reads there.
+// marked only when a CLUT load had to wait for GL there, and cleared when a draw the CPU
+// does not take lands on it. Targets get these pages from RAM only when GL draws or reads
+// there.
 std::uint8_t g_cpu_page[kPages];
 std::uint32_t g_cpu_pages = 0;  // pages marked
 struct CpuCount {
@@ -2235,7 +2236,9 @@ bool draw_on_cpu(const State &st, const Vertex *v, int count) {
           static_cast<std::uint32_t>(y1 - y0 + 1), first, end);
     if (!cpu_hit(first, end)) return false;
     const std::uint64_t px = static_cast<std::uint64_t>(x1 - x0 + 1) * static_cast<std::uint64_t>(y1 - y0 + 1);
-    bool ok = px <= 16384 && (!s.zte || (s.ztst == 1 && s.zmsk)) &&
+    // Only the CLUT-making sprites (64x32 in test 18): test 19 also took the triangles GT4
+    // draws into the same pages (80,000 a race interval) and the race got slower.
+    bool ok = prim == 6 && px <= 4096 && (!s.zte || (s.ztst == 1 && s.zmsk)) &&
               (s.fpsm == PSMCT32 || s.fpsm == PSMCT24 || s.fpsm == PSMCT16 || s.fpsm == PSMCT16S);
     std::uint32_t tfirst = 0, tend = 0;
     if (ok && s.tme) {
@@ -2255,7 +2258,6 @@ bool draw_on_cpu(const State &st, const Vertex *v, int count) {
     before_read(first, end, kWhyCpuDraw);
     if (s.tme) before_read(tfirst, tend, kWhyCpuDraw);
     g_written.push_back({first, end});
-    cpu_mark(first, end, true);
     ++g_cpu.draws;
     g_cpu.px += px;
     return true;

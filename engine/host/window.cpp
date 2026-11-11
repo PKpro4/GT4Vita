@@ -31,7 +31,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -299,10 +301,13 @@ void present() {
 constexpr Uint32 kAudioBytesPerMs = 48 * 4;
 
 std::atomic<double> g_paced_ms{0.0};
+std::atomic<bool> g_pacing{false};  // the emulation thread waits for real time (for the sampler)
 
 struct PaceTimer {
     std::uint64_t start = SDL_GetPerformanceCounter();
+    PaceTimer() { g_pacing.store(true, std::memory_order_relaxed); }
     ~PaceTimer() {
+        g_pacing.store(false, std::memory_order_relaxed);
         const double ms = static_cast<double>(SDL_GetPerformanceCounter() - start) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency());
         g_paced_ms.store(g_paced_ms.load() + ms);
     }
@@ -492,6 +497,62 @@ void watch_for_stalls() {
     }
 }
 
+// Where the emulation thread spends its time, sampled every 2 ms and logged every 30 s
+// (test 19: the menus are limited by emulation). Game code is placed by the guest PC the
+// runtime saw last (a call target or a return address), so a hot function shows as itself
+// or as the spots it calls from.
+void sample_emulation() {
+    std::unordered_map<std::uint32_t, std::uint32_t> pcs;
+    std::unordered_map<const char *, std::uint32_t> waits;
+    std::uint64_t samples = 0, paced = 0, ipu = 0, game = 0;
+    std::uint64_t last = ps2::frame_count();
+    for (int tick = 1;; ++tick) {
+        sceKernelDelayThread(2000);
+        ++samples;
+        if (const char *what = ps2::emulation_waits_on()) ++waits[what];
+        else if (g_pacing.load(std::memory_order_relaxed)) ++paced;
+        else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIpu) ++ipu;
+        else {
+            ++game;
+            ++pcs[__atomic_load_n(&ps2::g_cpu.pc, __ATOMIC_RELAXED)];
+        }
+        if (tick % 15000) continue;  // about 30 s
+        const std::uint64_t frames = ps2::frame_count() - last;
+        last = ps2::frame_count();
+        const double k = 100.0 / static_cast<double>(samples);
+        std::string line;
+        char part[96];
+        std::snprintf(part, sizeof part, "game code %.0f%%, movie decoding (IPU) %.0f%%, pacing %.0f%%", game * k, ipu * k, paced * k);
+        line += part;
+        for (const auto &w : waits) {
+            std::snprintf(part, sizeof part, ", waits on %s %.0f%%", w.first, w.second * k);
+            line += part;
+        }
+        std::fprintf(stderr, "[ee] emulation thread over %llu frames: %s\n", static_cast<unsigned long long>(frames), line.c_str());
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> v(pcs.begin(), pcs.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        line.clear();
+        for (std::size_t i = 0; i < v.size() && i < 16; ++i) {
+            std::snprintf(part, sizeof part, "%s%08X %.1f%%", i ? ", " : "", v[i].first, v[i].second * k);
+            line += part;
+        }
+        std::fprintf(stderr, "[ee] game code by last guest PC (%% of all samples): %s\n", line.c_str());
+        std::unordered_map<std::uint32_t, std::uint32_t> areas;  // 4 KB of guest code
+        for (const auto &p : pcs) areas[p.first & ~0xFFFu] += p.second;
+        v.assign(areas.begin(), areas.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        line.clear();
+        for (std::size_t i = 0; i < v.size() && i < 10; ++i) {
+            std::snprintf(part, sizeof part, "%s%08X %.1f%%", i ? ", " : "", v[i].first, v[i].second * k);
+            line += part;
+        }
+        std::fprintf(stderr, "[ee] game code by 4 KB area: %s\n", line.c_str());
+        pcs.clear();
+        waits.clear();
+        samples = paced = ipu = game = 0;
+    }
+}
+
 pthread_t spawn(std::function<void()> run, int core) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -516,6 +577,7 @@ int run_window(const std::function<int()> &emulate) {
     if (!g_gpu_present && !create_renderer()) return 1;
 #ifdef __vita__
     pthread_detach(spawn(watch_for_stalls, 0));
+    pthread_detach(spawn(sample_emulation, 2));
 #endif
     const bool threads = !std::getenv("PS2_ONE_THREAD") && !std::getenv("PS2_TIME") && ps2::g_options.frames_dir.empty();
     if (!threads) {

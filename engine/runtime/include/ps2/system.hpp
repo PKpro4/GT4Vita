@@ -2,6 +2,7 @@
 
 #include "cpu.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -120,6 +121,16 @@ void start_vu_thread();
 void run_vu_thread();
 double vu_thread_idle_ms();
 double thread_waited_ms(int role);
+// What the emulation thread waits on right now (nullptr while it runs), for the sampler.
+const char *emulation_waits_on();
+// What the emulation thread does besides game code, for the Vita's sampling profile.
+enum EePhase : int { kPhaseGame, kPhaseIpu };
+extern std::atomic<int> g_ee_phase;
+struct PhaseScope {
+    int was;
+    explicit PhaseScope(int phase) : was(g_ee_phase.load(std::memory_order_relaxed)) { g_ee_phase.store(phase, std::memory_order_relaxed); }
+    ~PhaseScope() { g_ee_phase.store(was, std::memory_order_relaxed); }
+};
 std::uint64_t vu1_interpreted_calls();
 void post_present();
 enum class Rendered { idle, presented, busy };

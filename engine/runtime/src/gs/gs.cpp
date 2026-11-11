@@ -277,9 +277,14 @@ struct PartTimer {
 
 std::uint8_t g_carry[4];
 std::size_t g_carried = 0;
+// Image transfer bytes and calls by format, for the stats line (no clock reads: they cost).
+std::uint64_t g_image_bytes[64], g_image_calls[64];
 
 void feed_image(const std::uint8_t *data, std::size_t bytes) {
     const PartTimer timed(g_part_us[0]);
+    const std::uint32_t image_psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
+    g_image_bytes[image_psm] += bytes;
+    ++g_image_calls[image_psm];
 #ifdef PS2_GPU
     if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
 #endif
@@ -1384,6 +1389,16 @@ void render_times() {
                  (g_render_us[2] - g_render_us_shown[2]) / 1e3, (g_render_us[3] - g_render_us_shown[3]) / 1e3);
     std::copy(std::begin(g_render_us), std::end(g_render_us), std::begin(g_render_us_shown));
     std::copy(std::begin(g_part_us), std::end(g_part_us), std::begin(g_part_us_shown));
+    std::string line;
+    for (int f = 0; f < 64; ++f) {
+        if (!g_image_bytes[f]) continue;
+        char part[80];
+        std::snprintf(part, sizeof part, "%spsm %02X %.2f MB in %llu pieces", line.empty() ? "" : ", ", f, g_image_bytes[f] / 1e6,
+                      static_cast<unsigned long long>(g_image_calls[f]));
+        line += part;
+        g_image_bytes[f] = g_image_calls[f] = 0;
+    }
+    if (!line.empty()) std::fprintf(stderr, "[gs] image transfers since last by format: %s\n", line.c_str());
 }
 
 Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms) {

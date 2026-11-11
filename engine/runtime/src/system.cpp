@@ -540,6 +540,8 @@ std::atomic<double> g_vu_idle_ms{0.0};
 double vu_thread_idle_ms() { return g_vu_idle_ms.load(); }
 double thread_waited_ms(int role) { return gs::queue::waited_ms(static_cast<gs::queue::Role>(role)); }
 std::string thread_waits() { return gs::queue::describe_waits(); }
+const char *emulation_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Emulation); }
+std::atomic<int> g_ee_phase{kPhaseGame};
 std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
 
 void run_vu_thread() {

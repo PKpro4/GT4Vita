@@ -965,6 +965,32 @@ Changes for test 16:
 - New log lines: `draws on the CPU since last`, `uploads by target since last`,
   `partial-mask batches since last` (what the car screen's copies draw).
 
+### Hardware test 19 (2026-11-11): eboot 14845365… (no crash; race slower, 0.7 fps)
+
+- No crash. CLUT downloads in the race are gone, but the CPU took 80,662 primitives
+  (13 Mpx) per race interval (12 frames): marks spread from page to page with each CPU
+  draw, so GT4's many small triangles in the same bw 1 targets (14688, 16064: probably
+  shadows) ran on the CPU rasterizer too. The race fell from 0.9–1.0 to 0.7 fps.
+- Menus: about 4 fps, emulation-bound (emu idle 0 %, gs idle 10–30 %). Per 30 s the
+  render thread spends 14.6 s converting image transfers and 5.2 s in texture decodes; a
+  640x448 32-bit image at tbp 6720 changes about every 1.6 frames (a movie, probably).
+- Car screen: its partial-mask batches are small (about 30x5) alpha-bit draws from a
+  PSMT4 texture (tbp 14176) into 320-wide targets (bp 12224, 14496), where GT4 then
+  loads CLUTs.
+
+### Changes for test 20 (2026-11-11; eboot a01d29eb…; no PC checks)
+
+- **CPU draws only for sprites of at most 4,096 pixels**, and only pages where a CLUT
+  load waited are marked (a CPU draw no longer marks its pages).
+- **IPU IDCT in integers** (2.14 fixed-point cosines, 64-bit sums in the second pass)
+  instead of doubles, which the Vita's ARM does slowly. Output can differ from the
+  double version by one level in rare pixels.
+- **Emulation sampler (Vita)**: every 2 ms a thread on core 2 notes whether the
+  emulation thread runs game code (and the last guest PC), decodes movies (IPU), paces,
+  or waits (and on what). Every 30 s: `[ee] emulation thread over N frames`, `[ee] game
+  code by last guest PC`, `[ee] game code by 4 KB area`.
+- `[gs] image transfers since last by format`: MB and pieces per format.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the
