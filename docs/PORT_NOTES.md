@@ -411,6 +411,33 @@ Changes for test 10 and 11:
 - Test 11 log (movie only, frame 812): 4–5 fps, render thread idle 30–40%; image
   transfers are 9.8 s of 17.4 s of GIF packets per 30 s. Emulation thread is the limit.
 
+### Hardware test 12 (2026-11-11): eboot 76d225b0… (one launch: movie, menus, car screens, race)
+
+| Part | fps | Limit |
+|---|---|---|
+| Movie | 4–5 | emulation thread |
+| Menus | 3.5–4 | emulation thread |
+| Car screens | 1.3–1.8 | render: target copies 7.8 s, GL draw calls 9.5 s per 30 s |
+| Race | 0.5–0.6 | render: downloads 12.7 s (CLUT 5.1, texture 6.0; GPU wait 5 s), texture decode 8.3 s, upload 2.7 s |
+
+- Race: about 1,300 CLUT downloads per 30 s of about 20 kpx each: a full 640-wide page row
+  for a 16×16 CLUT. About 15.7k texture decodes per 30 s, nearly all new cache entries:
+  the 8×32 PSMT8 texture drawn 560 times per frame with 560 different CLUTs (Linux texlog
+  at frame 4800; no CLUT repeats between frames).
+- `CLUT loads` in the `[gs]` line includes the batch flush that `before_read` does, so it
+  overlaps draw time.
+
+Changes for test 13 (eboot d73fb031…):
+- **Dirty pages, not rows**: `Target::cols[row]` holds the dirty page columns of each row of
+  pages; draws mark the pages their bounding box covers, and downloads take only the
+  dirty pages the read touches (`pages_in`, `dirty_in`, `mark_dirty`).
+- Race replay: all 17 frames identical. CLUT download pixels fell 1418.7 → 155.7 Mpx, but
+  downloads rose from about 189k to 282k (CPU write 25.7k → 47.4k, texture 77k → 143k):
+  pages left dirty next to a read get their own download later. On Linux every
+  glReadPixels syncs, so download time rose (261 → 319 s). On the Vita a download waits
+  for the GPU only after a draw, so the hardware test decides.
+- glTexImage2D is 95 s of 136 s of texture decode on Linux.
+
 ## Phase 3: Vita bring-up (done 2026-11-07)
 
 Goal: boots on the Vita, reads the owner's ISO from ux0:, reaches the menus with a minimal
@@ -764,6 +791,27 @@ Race input schedule (absolute frames from boot, blank card): `300:start 600:cros
 | [snuri00/ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) | `e026b9713240` (10-29) | MIT (`runtime/src/ipu/tables.hpp` BSD-2 from Play!) | Generic PS2 static recomp: C++ to WASM, plus a **native Linux/macOS runner** (SDL2 + wgpu-native/Vulkan) | GT4 (PAL) plays boot to races. God of War II also runs. `scripts/port.sh` goes from ISO to binary. About 25k lines for recompiler, runtime and host. |
 | [Rinnegatamante/vitaGL](https://github.com/Rinnegatamante/vitaGL) | `2bdbe895ddc6` (the commit the hardfp SDK ships) | LGPL-3.0 | OpenGL on GXM for the Vita | Linked into the VPK (static, unmodified source). Rebuilt with `STORE_DEPTH_STENCIL=1` by `tools/build_vitagl.sh`. The LGPL's relinking terms apply when a binary is shared; the VPK is personal use only (D3). |
 | [matt-pulsipher/GT3-revisited](https://github.com/matt-pulsipher/GT3-revisited) | `9214e88450fd` (11-06) | MIT | Clean reimplementation of the GT3 engine (about 150k lines), reads the disc at runtime | Full game playable on Windows, macOS, Linux, Android (arm64), iOS and Quest. Reference for structure only (GT3 formats ≠ GT4). |
+
+### Upstream check (2026-11-11, owner asked)
+
+- ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the
+  scratchpad, ExitDeleteThread). Nothing GT4 needs; it touches `ps2/state.hpp` (a 2 h
+  rebuild of the translated code). Not taken.
+- gt4-staticrecomp `b0008e8`: main changed only AGENTS.md and a decision record.
+  `linux/main` is a plan document (10-19). The active branches are its Windows/Vulkan
+  renderer, HUD, mods and an Android launcher: nothing portable to the Vita.
+  `docs/gsdx-pipeline-study` (`docs/gsdx/GS-THREAD-CPU-COST.md`, 11-11, MIT, ideas only)
+  measures a GT4 race at about 1,553 CLUT loads and about 50 texture decodes per vblank.
+  Its renderer looks palettes up on the GPU (a palette texture per CLUT) instead of
+  decoding a texture per CLUT. It also skips a draw's state when unchanged, and notes that
+  readbacks split the GPU's passes, which costs most on tilers.
+- gt4-decomp `b681fa3` (6 commits of matching), WaimateWihongi fork unchanged,
+  gt4-native unchanged (`65e10e4`).
+- vitaGL master: 38 commits since `2bdbe89`. Relevant: glUseProgram skips dirty flags
+  when the program is unchanged; uniform fast paths; repeated glFinish/glFlush are skipped
+  after the first; GLSL translator fixes (compare ops, negative mod); `vglSetupTexture`
+  (a texture over caller-owned memory); paletted-texture fixes. Candidate for the next
+  build, on its own so its effect can be measured.
 
 ### GT4Recomp revisited for speed (2026-11-08, owner asked)
 

@@ -159,7 +159,8 @@ struct Target {
     GLuint tex = 0;
     int slot = -1;           // g_slots entry it draws through, while that slot is still its own
     Span span;
-    std::uint64_t dirty = 0; // rows of pages (bit i: page row i) where GL has pixels RAM lacks
+    std::uint64_t dirty = 0; // rows of pages (bit i: page row i) holding a page where GL has pixels RAM lacks
+    std::uint64_t cols[64] = {};  // per row of pages: those pages (bit j: page column j)
     bool stale = false;      // another target drew over these pages since: reload from RAM before use
     std::uint32_t zbp = ~0u; // Z buffer last drawn with (depth lives with the target, as in vitaGL)
     std::uint64_t used = 0;
@@ -167,28 +168,57 @@ struct Target {
 
 std::vector<std::unique_ptr<Target>> g_targets;
 
-constexpr std::uint64_t kAllRows = ~0ull;
+// Pages of a target by index (row of pages * pages per row + column), lo..hi inclusive.
+struct Pages {
+    std::uint32_t lo = 0, hi = ~0u;
+};
+constexpr Pages kAllPages{};
 
-std::uint32_t page_rows_of(const Target &t) {
+std::uint32_t pages_per_row(const Target &t) {
     std::uint32_t pw, ph;
     page_dims(t.psm, pw, ph);
-    return ph;
+    return std::max<std::uint32_t>(1, t.bw * 64 / pw);
 }
 
-// The rows of pages of target t that hold any of GS memory bytes [first, end). A target that
-// does not start on a page boundary straddles pages, so its rows reach one further.
-std::uint64_t rows_in(const Target &t, std::uint32_t first, std::uint32_t end) {
+// The pages of target t that hold any of GS memory bytes [first, end): page k of a target
+// is bytes [bp * 256 + k * 8192, + 8192), whether or not bp starts a page of memory.
+Pages pages_in(const Target &t, std::uint32_t first, std::uint32_t end) {
     const std::uint32_t base = t.bp * 256;
-    first = std::max(first, t.span.first);
+    first = std::max({first, t.span.first, base});
     end = std::min(end, t.span.end);
-    if (first >= end || end <= base) return 0;
+    if (first >= end) return {1, 0};
+    return {(first - base) / kPage, (end - 1 - base) / kPage};
+}
+
+// The columns of row `row` that pages p cover.
+std::uint64_t columns(Pages p, std::uint32_t row, std::uint32_t per_row) {
+    if (p.lo > p.hi || row < p.lo / per_row || row > p.hi / per_row) return 0;
+    const std::uint32_t c0 = row == p.lo / per_row ? p.lo % per_row : 0;
+    const std::uint32_t c1 = std::min<std::uint32_t>(row == p.hi / per_row ? p.hi % per_row : per_row - 1, 63);
+    if (c0 > c1) return 0;
+    return (c1 == 63 ? ~0ull : (1ull << (c1 + 1)) - 1) & ~((1ull << c0) - 1);
+}
+
+bool dirty_in(const Target &t, Pages p) {
+    if (!t.dirty || p.lo > p.hi) return false;
+    const std::uint32_t per_row = pages_per_row(t);
+    for (std::uint32_t r = p.lo / per_row; r <= std::min<std::uint32_t>(p.hi / per_row, 63); ++r)
+        if ((t.dirty >> r & 1) && (t.cols[r] & columns(p, r, per_row))) return true;
+    return false;
+}
+
+// A draw changed pixels x0..x1, y0..y1 (inclusive) of t in GL.
+void mark_dirty(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) {
     std::uint32_t pw, ph;
     page_dims(t.psm, pw, ph);
-    const std::uint32_t per_row = std::max<std::uint32_t>(1, t.bw * 64 / pw);
-    const std::uint32_t lo = (first > base ? first - base : 0) / kPage / per_row;
-    const std::uint32_t hi = std::min<std::uint32_t>(63, (end - 1 - base) / kPage / per_row + (base % kPage ? 1 : 0));
-    if (lo > hi) return 0;
-    return (hi - lo == 63 ? kAllRows : ((1ull << (hi - lo + 1)) - 1)) << lo;
+    const std::uint32_t per_row = pages_per_row(t);
+    const std::uint32_t c0 = std::min<std::uint32_t>(x0 / pw, 63), c1 = std::min<std::uint32_t>({x1 / pw, per_row - 1, 63});
+    if (c0 > c1) return;
+    const std::uint64_t mask = (c1 == 63 ? ~0ull : (1ull << (c1 + 1)) - 1) & ~((1ull << c0) - 1);
+    for (std::uint32_t r = y0 / ph; r <= y1 / ph && r < 64; ++r) {
+        t.cols[r] |= mask;
+        t.dirty |= 1ull << r;
+    }
 }
 std::vector<std::uint32_t> g_pixels;
 
@@ -773,14 +803,15 @@ void upload(Target &t, std::uint32_t y0, std::uint32_t y1) {
     g_count.upload_px += static_cast<std::uint64_t>(t.w) * (y1 - y0);
 }
 
-// Hands the dirty rows of pages among `rows` to RAM (all of them by default).
-void download(Target &t, int why, std::uint64_t rows = kAllRows) {
-    rows &= t.dirty;
-    if (!rows) return;
+// Hands the dirty pages among `want` to RAM (all of them by default).
+void download(Target &t, int why, Pages want = kAllPages) {
+    if (!dirty_in(t, want)) return;
     const Timed timed(g_us.download);
     const Timed timed_why(g_why[why].us);
     gpu_wait();
-    const std::uint32_t ph = page_rows_of(t);
+    std::uint32_t pw, ph;
+    page_dims(t.psm, pw, ph);
+    const std::uint32_t per_row = pages_per_row(t), base = t.bp * 256;
 #ifdef __vita__
     // Straight from the texture memory: vitaGL's glReadPixels goes through a temporary
     // buffer as large as the target.
@@ -791,38 +822,49 @@ void download(Target &t, int why, std::uint64_t rows = kAllRows) {
     glBindFramebuffer(GL_FRAMEBUFFER, g_read_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
 #endif
-    // Each run of consecutive rows of pages in one go.
-    for (std::uint32_t r = 0; r < 64;) {
-        if (!(rows >> r & 1)) {
-            ++r;
-            continue;
-        }
-        std::uint32_t end = r;
-        while (end < 64 && (rows >> end & 1)) ++end;
-        const std::uint32_t y0 = r * ph, y1 = std::min(end * ph, t.h);
-        r = end;
-        if (y0 >= y1) continue;
-#ifdef __vita__
-        const std::uint32_t *in = texels + static_cast<std::size_t>(y0) * t.w;
-#else
-        g_pixels.resize(static_cast<std::size_t>(t.w) * (y1 - y0));
-        glReadPixels(0, static_cast<GLint>(y0), static_cast<GLsizei>(t.w), static_cast<GLsizei>(y1 - y0), GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
-        const std::uint32_t *in = g_pixels.data();
-#endif
-        for (std::uint32_t y = y0; y < y1; ++y, in += t.w) {
-            if (!is16(t.psm)) {
-                write_row(t.psm, t.bp, t.bw, 0, y, t.w, in);
+    for (std::uint32_t r = want.lo / per_row; r <= std::min<std::uint32_t>(want.hi / per_row, 63); ++r) {
+        if (!(t.dirty >> r & 1)) continue;
+        const std::uint64_t cols = t.cols[r] & columns(want, r, per_row);
+        if (!cols) continue;
+        // Each run of consecutive dirty pages of the row in one go.
+        for (std::uint32_t c = 0; c < 64;) {
+            if (!(cols >> c & 1)) {
+                ++c;
                 continue;
             }
-            for (std::uint32_t x = 0; x < t.w; ++x) g_row[x] = from_gl(t.psm, in[x]);
-            write_row(t.psm, t.bp, t.bw, 0, y, t.w, g_row);
+            std::uint32_t e = c;
+            while (e < 64 && (cols >> e & 1)) ++e;
+            const std::uint32_t x0 = c * pw, x1 = std::min(e * pw, t.w), y0 = r * ph, y1 = std::min((r + 1) * ph, t.h);
+            const std::uint32_t first_page = r * per_row + c, end_page = r * per_row + e;
+            c = e;
+            if (x0 >= x1 || y0 >= y1) continue;
+            const std::uint32_t w = x1 - x0;
+#ifdef __vita__
+            const std::uint32_t *in = texels + static_cast<std::size_t>(y0) * t.w + x0;
+            const std::uint32_t stride = t.w;
+#else
+            g_pixels.resize(static_cast<std::size_t>(w) * (y1 - y0));
+            glReadPixels(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), GL_RGBA, GL_UNSIGNED_BYTE,
+                         g_pixels.data());
+            const std::uint32_t *in = g_pixels.data();
+            const std::uint32_t stride = w;
+#endif
+            for (std::uint32_t y = y0; y < y1; ++y, in += stride) {
+                if (!is16(t.psm)) {
+                    write_row(t.psm, t.bp, t.bw, x0, y, w, in);
+                    continue;
+                }
+                for (std::uint32_t x = 0; x < w; ++x) g_row[x] = from_gl(t.psm, in[x]);
+                write_row(t.psm, t.bp, t.bw, x0, y, w, g_row);
+            }
+            bump({base + first_page * kPage, base + end_page * kPage});
+            const std::uint64_t px = static_cast<std::uint64_t>(w) * (y1 - y0);
+            g_why[why].px += px;
+            g_count.download_px += px;
         }
-        bump(span_of(t.bp, t.bw, t.psm, 0, y0, t.w, y1 - y0));
-        const std::uint64_t px = static_cast<std::uint64_t>(t.w) * (y1 - y0);
-        g_why[why].px += px;
-        g_count.download_px += px;
+        t.cols[r] &= ~cols;
+        if (!t.cols[r]) t.dirty &= ~(1ull << r);
     }
-    t.dirty &= ~rows;
     ++g_why[why].n;
     ++g_count.downloads;
 }
@@ -1165,13 +1207,13 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     Target *direct = nullptr;
     for (auto &tp : g_targets) {
         Target &t = *tp;
-        const std::uint64_t rows = rows_in(t, span.first, span.end);
-        if (!(t.dirty & rows)) continue;
+        const Pages pages = pages_in(t, span.first, span.end);
+        if (!dirty_in(t, pages)) continue;
         const std::uint32_t skip = t.bw ? (s.tbp >= t.bp ? (s.tbp - t.bp) / 32 / t.bw : 0) : 0;
         const bool same = storage(s.tpsm) == t.psm && !is16(t.psm) && s.tbw == t.bw && s.tbp >= t.bp && (s.tbp - t.bp) % (32 * t.bw) == 0 &&
                           skip * 32 < t.h;
         if (same && !direct) direct = &t;
-        else download(t, kWhyTexture, rows);
+        else download(t, kWhyTexture, pages);
     }
     if (direct) {
         Target &t = *direct;
@@ -1595,9 +1637,11 @@ void run(Batch &b) {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     g_us.gl += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - gl_start).count());
     {
-        const std::uint32_t ph = page_rows_of(*t);
+        const int x0 = std::max(sx0, static_cast<int>(std::floor(b.minx))), x1 = std::min(sx1, static_cast<int>(std::ceil(b.maxx)));
         const int y0 = std::max(sy0, static_cast<int>(std::floor(b.miny))), y1 = std::min(sy1, static_cast<int>(std::ceil(b.maxy)));
-        for (int r = std::max(y0, 0) / static_cast<int>(ph); r <= y1 / static_cast<int>(ph) && r < 64; ++r) t->dirty |= 1ull << r;
+        if (x0 <= x1 && y0 <= y1)
+            mark_dirty(*t, static_cast<std::uint32_t>(std::max(x0, 0)), static_cast<std::uint32_t>(std::max(y0, 0)), static_cast<std::uint32_t>(x1),
+                       static_cast<std::uint32_t>(y1));
     }
     ++g_count.batches;
 }
@@ -1727,7 +1771,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
     flush();
     apply_written();
     for (auto &t : g_targets)
-        if (t->dirty && t->span.hits(first, end)) download(*t, why, rows_in(*t, first, end));
+        if (t->dirty && t->span.hits(first, end)) download(*t, why, pages_in(*t, first, end));
 }
 
 void before_write(std::uint32_t first, std::uint32_t end) {
