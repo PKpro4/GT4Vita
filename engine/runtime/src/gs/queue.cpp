@@ -14,9 +14,10 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#elif defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
 #else
-#include <condition_variable>
-#include <mutex>
+#include <thread>
 #endif
 #include <cstdio>
 
@@ -52,10 +53,17 @@ struct WaitTimer {
 };
 
 #if !defined(__EMSCRIPTEN__) && !defined(__linux__)
-// Without futexes every wait() sleeps on this one condition variable. (libstdc++'s
-// atomic::wait does much the same through a pool; this keeps it visible and simple.)
-std::mutex g_wait_mutex;
-std::condition_variable g_wait_cv;
+// Without futexes a wait checks its condition every 100 us. On the Vita, pthread condition
+// variables lost wake-ups and their timed waits never timed out (test 7: the VU thread slept
+// on ring space the render thread had freed, and the render thread's 4 ms wait for work
+// lasted minutes). Polling cannot lose a wake-up, and 100 us is nothing next to a frame.
+void nap() {
+#ifdef __vita__
+    sceKernelDelayThread(100);
+#else
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+#endif
+}
 #endif
 
 #if defined(__linux__) && !defined(__EMSCRIPTEN__)
@@ -85,8 +93,7 @@ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, const char *wha
 #elif defined(__linux__)
     futex_wait(value, seen, -1);
 #else
-    std::unique_lock<std::mutex> lock(g_wait_mutex);
-    g_wait_cv.wait(lock, [&] { return value.load() != seen; });
+    while (value.load() == seen) nap();
 #endif
 }
 
@@ -113,11 +120,7 @@ void notify(std::atomic<std::uint32_t> &value) {
 #elif defined(__linux__)
     futex_wake(value);
 #else
-    // The value changed before this call; taking the lock orders that before any waiter's
-    // check, so a waiter is either past its check (and sees it) or asleep (and is woken).
-    (void)value;
-    { const std::lock_guard<std::mutex> lock(g_wait_mutex); }
-    g_wait_cv.notify_all();
+    (void)value;  // waiters poll
 #endif
 }
 
@@ -194,16 +197,9 @@ void Ring::wake() {
     wake_consumer();
 }
 
-// Wakes a consumer in wait_for_work, the same way it waits (without futexes that is the
-// condition variable: posted_.notify_all() would leave it asleep until its timeout).
+// Wakes a consumer in wait_for_work (without futexes it polls and needs no wake-up).
 void Ring::wake_consumer() {
-    if (!consumer_waiting_.exchange(0)) return;
-#if !defined(__EMSCRIPTEN__) && !defined(__linux__)
-    std::lock_guard<std::mutex> lock(wake_mutex_);
-    wake_cv_.notify_all();
-#else
-    notify(posted_);
-#endif
+    if (consumer_waiting_.exchange(0)) notify(posted_);
 }
 
 void Ring::wait_for_work(int timeout_ms) {
@@ -220,10 +216,8 @@ void Ring::wait_for_work(int timeout_ms) {
 #elif defined(__linux__)
     futex_wait(posted_, seen, timeout_ms);
 #else
-    std::unique_lock<std::mutex> lock(wake_mutex_);
-    const auto woken = [&] { return posted_.load() != seen || head_.load() != tail_.load(); };
-    if (timeout_ms < 0) wake_cv_.wait(lock, woken);
-    else wake_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), woken);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (posted_.load() == seen && head_.load() == tail_.load() && (timeout_ms < 0 || std::chrono::steady_clock::now() < until)) nap();
     consumer_waiting_.store(0);
 #endif
 }

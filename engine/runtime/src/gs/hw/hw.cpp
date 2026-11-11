@@ -35,7 +35,7 @@ bool g_wanted = false, g_ready = false, g_broken = false;
 // writes any target's memory (GL drivers order this themselves).
 // Microseconds the render thread spent in each part, for the stats line.
 struct Times {
-    std::uint64_t draw, decode, upload, download, wait, present;
+    std::uint64_t draw, decode, upload, download, wait, present, copy, gl, fbo;
 } g_us{}, g_us_shown{};
 
 struct Timed {
@@ -55,8 +55,16 @@ void gpu_wait() {
 #endif
 }
 
+// Why targets went to RAM, for the stats line: count, pixels, microseconds.
+enum DownloadWhy { kWhyTransfer, kWhyClut, kWhyDisplay, kWhyAll, kWhyWrite, kWhyTexture, kWhyOverlap, kWhyGrow, kWhyEvict, kWhyCount };
+static_assert(static_cast<int>(kWhyTransfer) == static_cast<int>(kReadTransfer) && static_cast<int>(kWhyAll) == static_cast<int>(kReadAll), "ReadWhy values index DownloadWhy");
+const char *const kWhyName[kWhyCount] = {"transfer read", "CLUT", "display", "all memory", "CPU write", "texture", "overlap", "grow", "evict"};
+struct WhyCount {
+    std::uint64_t n, px, us;
+} g_why[kWhyCount]{}, g_why_shown[kWhyCount]{};
+
 struct Counters {
-    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, copies, targets, fetch, direct, dropped;
+    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, copies, targets, fetch, direct, dropped;
 } g_count{};
 
 void warn(const char *what) {
@@ -131,6 +139,8 @@ std::uint32_t expand16(std::uint32_t c, std::uint32_t ta0, std::uint32_t ta1, bo
 
 // Target pixels in GL are the GS bytes as RGBA8; 16-bit targets hold the colour widened
 // and the alpha bit as 0x80, as the rasterizer reads a 16-bit frame.
+std::uint32_t g_row[64 * 64];  // one row of a target in GS form (bw is at most 63)
+
 std::uint32_t to_gl(std::uint32_t psm, std::uint32_t raw) {
     if (!is16(psm)) return raw;
     return ((raw & 0x1Fu) << 3) | (((raw >> 5) & 0x1Fu) << 11) | (((raw >> 10) & 0x1Fu) << 19) | ((raw & 0x8000u) ? 0x80000000u : 0u);
@@ -149,17 +159,42 @@ struct Target {
     GLuint tex = 0;
     int slot = -1;           // g_slots entry it draws through, while that slot is still its own
     Span span;
-    bool dirty = false;      // GL has pixels RAM lacks
+    std::uint64_t dirty = 0; // rows of pages (bit i: page row i) where GL has pixels RAM lacks
     bool stale = false;      // another target drew over these pages since: reload from RAM before use
     std::uint32_t zbp = ~0u; // Z buffer last drawn with (depth lives with the target, as in vitaGL)
     std::uint64_t used = 0;
 };
 
 std::vector<std::unique_ptr<Target>> g_targets;
+
+constexpr std::uint64_t kAllRows = ~0ull;
+
+std::uint32_t page_rows_of(const Target &t) {
+    std::uint32_t pw, ph;
+    page_dims(t.psm, pw, ph);
+    return ph;
+}
+
+// The rows of pages of target t that hold any of GS memory bytes [first, end). A target that
+// does not start on a page boundary straddles pages, so its rows reach one further.
+std::uint64_t rows_in(const Target &t, std::uint32_t first, std::uint32_t end) {
+    const std::uint32_t base = t.bp * 256;
+    first = std::max(first, t.span.first);
+    end = std::min(end, t.span.end);
+    if (first >= end || end <= base) return 0;
+    std::uint32_t pw, ph;
+    page_dims(t.psm, pw, ph);
+    const std::uint32_t per_row = std::max<std::uint32_t>(1, t.bw * 64 / pw);
+    const std::uint32_t lo = (first > base ? first - base : 0) / kPage / per_row;
+    const std::uint32_t hi = std::min<std::uint32_t>(63, (end - 1 - base) / kPage / per_row + (base % kPage ? 1 : 0));
+    if (lo > hi) return 0;
+    return (hi - lo == 63 ? kAllRows : ((1ull << (hi - lo + 1)) - 1)) << lo;
+}
 std::vector<std::uint32_t> g_pixels;
 
 struct TexKey {
     std::uint32_t tbp, tbw, psm, tw, th, cpsm, csa, clut, ta0, ta1, aem;
+    std::uint32_t x0, y0, x1, y1;  // the texels kept (all but a region clamp's are never read)
     bool operator==(const TexKey &o) const { return std::memcmp(this, &o, sizeof o) == 0; }
 };
 struct TexHash {
@@ -173,7 +208,9 @@ struct TexHash {
 struct Texture {
     GLuint tex = 0;
     Span span;
-    std::uint32_t stamp = 0;
+    std::uint32_t stamp = 0, texels = 0;
+    bool fingerprinted = false;
+    std::uint64_t fingerprint = 0;  // of the span's bytes when decoded
     std::uint64_t used = 0;
 };
 std::unordered_map<TexKey, Texture, TexHash> g_textures;
@@ -182,6 +219,10 @@ std::uint64_t g_use_clock = 0, g_texture_texels = 0;
 // vitaGL frees GPU memory a few frames after a delete, so the renderer keeps targets and
 // textures for reuse up to these sizes rather than making and dropping them as needed.
 constexpr std::uint64_t kTargetPixels = 8u << 20, kTextureTexels = 8u << 20;
+#ifndef PS2_TEXTURE_ENTRIES
+#define PS2_TEXTURE_ENTRIES 768
+#endif
+constexpr std::size_t kTextureEntries = PS2_TEXTURE_ENTRIES;
 
 // vitaGL gives each framebuffer its own GXM render target the first time it is drawn into,
 // and the Vita has only a few dozen (SCE_GXM_ERROR_OUT_OF_RENDER_TARGETS, then a crash in
@@ -716,8 +757,14 @@ void upload(Target &t, std::uint32_t y0, std::uint32_t y1) {
     g_pixels.resize(static_cast<std::size_t>(t.w) * (y1 - y0));
     std::uint32_t *out = g_pixels.data();
 #endif
-    for (std::uint32_t y = y0; y < y1; ++y)
-        for (std::uint32_t x = 0; x < t.w; ++x) *out++ = to_gl(t.psm, read_pixel(t.psm, t.bp, t.bw, x, y));
+    for (std::uint32_t y = y0; y < y1; ++y, out += t.w) {
+        if (!is16(t.psm)) {
+            read_row(t.psm, t.bp, t.bw, 0, y, t.w, out);
+            continue;
+        }
+        read_row(t.psm, t.bp, t.bw, 0, y, t.w, g_row);
+        for (std::uint32_t x = 0; x < t.w; ++x) out[x] = to_gl(t.psm, g_row[x]);
+    }
 #ifndef __vita__
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, static_cast<GLint>(y0), static_cast<GLsizei>(t.w), static_cast<GLsizei>(y1 - y0), GL_RGBA, GL_UNSIGNED_BYTE,
                     g_pixels.data());
@@ -726,29 +773,58 @@ void upload(Target &t, std::uint32_t y0, std::uint32_t y1) {
     g_count.upload_px += static_cast<std::uint64_t>(t.w) * (y1 - y0);
 }
 
-void download(Target &t) {
-    if (!t.dirty) return;
+// Hands the dirty rows of pages among `rows` to RAM (all of them by default).
+void download(Target &t, int why, std::uint64_t rows = kAllRows) {
+    rows &= t.dirty;
+    if (!rows) return;
     const Timed timed(g_us.download);
+    const Timed timed_why(g_why[why].us);
     gpu_wait();
+    const std::uint32_t ph = page_rows_of(t);
 #ifdef __vita__
     // Straight from the texture memory: vitaGL's glReadPixels goes through a temporary
     // buffer as large as the target.
     glBindTexture(GL_TEXTURE_2D, t.tex);
-    const std::uint32_t *in = static_cast<const std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D));
+    const std::uint32_t *texels = static_cast<const std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D));
 #else
-    g_pixels.resize(static_cast<std::size_t>(t.w) * t.h);
     if (!g_read_fbo) glGenFramebuffers(1, &g_read_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, g_read_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
-    glReadPixels(0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.h), GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
-    const std::uint32_t *in = g_pixels.data();
 #endif
-    for (std::uint32_t y = 0; y < t.h; ++y)
-        for (std::uint32_t x = 0; x < t.w; ++x) write_pixel(t.psm, t.bp, t.bw, x, y, from_gl(t.psm, *in++));
-    bump(t.span);
-    t.dirty = false;
+    // Each run of consecutive rows of pages in one go.
+    for (std::uint32_t r = 0; r < 64;) {
+        if (!(rows >> r & 1)) {
+            ++r;
+            continue;
+        }
+        std::uint32_t end = r;
+        while (end < 64 && (rows >> end & 1)) ++end;
+        const std::uint32_t y0 = r * ph, y1 = std::min(end * ph, t.h);
+        r = end;
+        if (y0 >= y1) continue;
+#ifdef __vita__
+        const std::uint32_t *in = texels + static_cast<std::size_t>(y0) * t.w;
+#else
+        g_pixels.resize(static_cast<std::size_t>(t.w) * (y1 - y0));
+        glReadPixels(0, static_cast<GLint>(y0), static_cast<GLsizei>(t.w), static_cast<GLsizei>(y1 - y0), GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+        const std::uint32_t *in = g_pixels.data();
+#endif
+        for (std::uint32_t y = y0; y < y1; ++y, in += t.w) {
+            if (!is16(t.psm)) {
+                write_row(t.psm, t.bp, t.bw, 0, y, t.w, in);
+                continue;
+            }
+            for (std::uint32_t x = 0; x < t.w; ++x) g_row[x] = from_gl(t.psm, in[x]);
+            write_row(t.psm, t.bp, t.bw, 0, y, t.w, g_row);
+        }
+        bump(span_of(t.bp, t.bw, t.psm, 0, y0, t.w, y1 - y0));
+        const std::uint64_t px = static_cast<std::uint64_t>(t.w) * (y1 - y0);
+        g_why[why].px += px;
+        g_count.download_px += px;
+    }
+    t.dirty &= ~rows;
+    ++g_why[why].n;
     ++g_count.downloads;
-    g_count.download_px += static_cast<std::uint64_t>(t.w) * t.h;
 }
 
 // Every GXM render target that may exist: slots, the two scratch copies, the display, and
@@ -775,6 +851,7 @@ std::uint32_t texture_rows(std::uint32_t height) {
 
 // The framebuffer target t draws through, 0 if no render target can be had right now.
 GLuint target_fbo(Target &t) {
+    const Timed timed(g_us.fbo);
     if (t.slot >= 0 && g_slots[t.slot].owner == &t) {
         g_slots[t.slot].used = ++g_use_clock;
         return g_slots[t.slot].fbo;
@@ -874,7 +951,7 @@ void evict_targets(const Target *keep) {
             if (&t != keep && (oldest == g_targets.size() || t.used < g_targets[oldest]->used)) oldest = i;
         }
         if (total <= kTargetPixels || oldest == g_targets.size()) return;
-        download(*g_targets[oldest]);
+        download(*g_targets[oldest], kWhyEvict);
         drop_target(oldest);
     }
 }
@@ -900,7 +977,7 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
             t.span = span_of(bp, bw, psm, 0, 0, t.w, t.h);
             found = &t;
         } else {
-            download(t);  // grows: made again below and filled from RAM
+            download(t, kWhyGrow);  // grows: made again below and filled from RAM
             drop_target(i);
         }
         break;
@@ -908,7 +985,7 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     if (!found && !(found = make_target(bp, bw, psm, height))) return nullptr;
     for (auto &o : g_targets) {
         if (o.get() == found || o->stale || !o->span.hits(found->span.first, found->span.end)) continue;
-        download(*o);
+        download(*o, kWhyOverlap);
         o->stale = true;
     }
     if (found->stale) {
@@ -964,9 +1041,56 @@ std::uint32_t texel(const Setup &s, std::uint32_t raw) {
     }
 }
 
-// Past 768 entries or kTextureTexels, drops the least recently used third.
+// texel() for a row in place, with the format decided once.
+void texels(const Setup &s, std::uint32_t *px, std::uint32_t n) {
+    switch (s.tpsm) {
+    case PSMCT32: case PSMZ32: return;
+    case PSMT8: case PSMT8H:
+        if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24)
+            for (std::uint32_t i = 0; i < n; ++i) px[i] = g_state.clut[px[i] & 255u];
+        else
+            for (std::uint32_t i = 0; i < n; ++i) px[i] = texel(s, px[i]);
+        return;
+    case PSMT4: case PSMT4HL: case PSMT4HH:
+        if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24) {
+            const std::uint32_t *clut = g_state.clut + (s.csa & 15u) * 16u;
+            for (std::uint32_t i = 0; i < n; ++i) px[i] = clut[px[i] & 15u];
+        } else {
+            for (std::uint32_t i = 0; i < n; ++i) px[i] = texel(s, px[i]);
+        }
+        return;
+    default:
+        for (std::uint32_t i = 0; i < n; ++i) px[i] = texel(s, px[i]);
+        return;
+    }
+}
+
+// A 64-bit fingerprint (xxHash64's round) of GS memory bytes [first, end). Games re-send
+// textures every frame; when the bytes come back the same, the decoded texture stays.
+std::uint64_t fingerprint(Span sp) {
+    constexpr std::uint64_t k1 = 0x9E3779B185EBCA87ull, k2 = 0xC2B2AE3D27D4EB4Full;
+    const auto round = [](std::uint64_t acc, std::uint64_t v) {
+        acc += v * k2;
+        acc = (acc << 31) | (acc >> 33);
+        return acc * k1;
+    };
+    const std::uint8_t *m = memory();
+    std::uint64_t a = k1, b = k2, c = sp.end - sp.first;
+    std::uint32_t i = sp.first;
+    for (; i + 16 <= sp.end; i += 16) {
+        std::uint64_t x, y;
+        std::memcpy(&x, m + i, 8);
+        std::memcpy(&y, m + i + 8, 8);
+        a = round(a, x);
+        b = round(b, y);
+    }
+    for (; i < sp.end; ++i) c = round(c, m[i]);
+    return round(round(a, b), c);
+}
+
+// Past kTextureEntries entries or kTextureTexels, drops the least recently used third.
 void evict_textures() {
-    if (g_textures.size() < 768 && g_texture_texels < kTextureTexels) return;
+    if (g_textures.size() < kTextureEntries && g_texture_texels < kTextureTexels) return;
     std::vector<std::uint64_t> ages;
     ages.reserve(g_textures.size());
     for (const auto &e : g_textures) ages.push_back(e.second.used);
@@ -976,7 +1100,7 @@ void evict_textures() {
     for (auto it = g_textures.begin(); it != g_textures.end();) {
         if (it->second.used <= cut) {
             glDeleteTextures(1, &it->second.tex);
-            g_texture_texels -= (1ull << it->first.tw) << it->first.th;
+            g_texture_texels -= it->second.texels;
             it = g_textures.erase(it);
         } else {
             ++it;
@@ -988,6 +1112,7 @@ void evict_textures() {
 // glCopyTexSubImage2D is a CPU readback through a temporary buffer, then an upload).
 // Leaves the scratch framebuffer bound and blending, depth test and scissor off.
 GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
+    const Timed timed(g_us.copy);
     if (t.w > g_scratch_w[i] || t.h > g_scratch_h[i]) {
         if (g_scratch_w[i]) ++g_deleted[g_deleted_at];  // vitaGL replaces the render target of a resized framebuffer
         g_scratch_w[i] = std::max(g_scratch_w[i], t.w);
@@ -1029,17 +1154,24 @@ GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
 // texture's pages unless a target in the same layout holds them (sampled directly).
 bool bind_texture(const Setup &s, Target &into, Bound &out) {
     const std::uint32_t tw = 1u << s.tw, th = 1u << s.th;
-    const Span span = span_of(s.tbp, s.tbw, s.tpsm, 0, 0, tw, th);
+    // A region clamp reads only MINU..MAXU, MINV..MAXV (the shader clamps to them), so only
+    // those texels are decoded and kept, at an offset in a smaller GL texture.
+    std::uint32_t x0 = 0, y0 = 0, x1 = tw, y1 = th;
+    if (s.wms == 2 && s.minu <= s.maxu && s.maxu < tw) x0 = s.minu, x1 = s.maxu + 1;
+    if (s.wmt == 2 && s.minv <= s.maxv && s.maxv < th) y0 = s.minv, y1 = s.maxv + 1;
+    const std::uint32_t kw = x1 - x0, kh = y1 - y0;
+    const Span span = span_of(s.tbp, s.tbw, s.tpsm, x0, y0, kw, kh);
     check_depth(span, "a texture reads a Z buffer (depth is kept on the GPU only)");
     Target *direct = nullptr;
     for (auto &tp : g_targets) {
         Target &t = *tp;
-        if (!t.dirty || !t.span.hits(span.first, span.end)) continue;
-        const std::uint32_t rows = t.bw ? (s.tbp >= t.bp ? (s.tbp - t.bp) / 32 / t.bw : 0) : 0;
+        const std::uint64_t rows = rows_in(t, span.first, span.end);
+        if (!(t.dirty & rows)) continue;
+        const std::uint32_t skip = t.bw ? (s.tbp >= t.bp ? (s.tbp - t.bp) / 32 / t.bw : 0) : 0;
         const bool same = storage(s.tpsm) == t.psm && !is16(t.psm) && s.tbw == t.bw && s.tbp >= t.bp && (s.tbp - t.bp) % (32 * t.bw) == 0 &&
-                          rows * 32 < t.h;
+                          skip * 32 < t.h;
         if (same && !direct) direct = &t;
-        else download(t);
+        else download(t, kWhyTexture, rows);
     }
     if (direct) {
         Target &t = *direct;
@@ -1058,29 +1190,47 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         ++g_count.direct;
         return true;
     }
-    TexKey key{s.tbp, s.tbw, s.tpsm, s.tw, s.th, s.cpsm, (s.tpsm == PSMT4 || s.tpsm == PSMT4HL || s.tpsm == PSMT4HH) ? s.csa : 0u, s.clut, s.ta0, s.ta1, s.aem};
+    TexKey key{s.tbp, s.tbw, s.tpsm, s.tw, s.th, s.cpsm, (s.tpsm == PSMT4 || s.tpsm == PSMT4HL || s.tpsm == PSMT4HH) ? s.csa : 0u, s.clut, s.ta0, s.ta1, s.aem,
+               x0, y0, x1, y1};
     Texture &e = g_textures[key];
     e.used = ++g_use_clock;
     if (!e.tex || !unchanged(e.span, e.stamp)) {
         const Timed timed(g_us.decode);
-        g_pixels.resize(static_cast<std::size_t>(tw) * th);
-        std::uint32_t *px = g_pixels.data();
-        for (std::uint32_t y = 0; y < th; ++y)
-            for (std::uint32_t x = 0; x < tw; ++x) *px++ = texel(s, read_pixel(s.tpsm, s.tbp, s.tbw, x, y));
-        if (!e.tex) {
-            glGenTextures(1, &e.tex);
-            g_texture_texels += static_cast<std::uint64_t>(tw) * th;
+        // Fingerprinting pays when the span is mostly this texture's bytes.
+        const std::uint32_t bits = s.tpsm == PSMT4 ? 4 : s.tpsm == PSMT8 ? 8 : is16(s.tpsm) ? 16 : 32;
+        const bool cheap = span.end > span.first && span.end - span.first <= static_cast<std::uint64_t>(kw) * kh * bits / 8 * 2 + kPage;
+        const std::uint64_t print = cheap ? fingerprint(span) : 0;
+        if (e.tex && cheap && e.fingerprinted && print == e.fingerprint) {
+            e.stamp = g_clock;
+            ++g_count.decode_same;
+        } else {
+            e.fingerprinted = cheap;
+            e.fingerprint = print;
+            g_pixels.resize(static_cast<std::size_t>(kw) * kh);
+            std::uint32_t *px = g_pixels.data();
+            for (std::uint32_t y = y0; y < y1; ++y, px += kw) {
+                read_row(s.tpsm, s.tbp, s.tbw, x0, y, kw, px);
+                texels(s, px, kw);
+            }
+            if (!e.tex) {
+                glGenTextures(1, &e.tex);
+                ++g_count.decode_new;
+                e.texels = kw * kh;
+                g_texture_texels += e.texels;
+            }
+            glBindTexture(GL_TEXTURE_2D, e.tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+            e.span = span;
+            e.stamp = g_clock;
+            ++g_count.decodes;
+            g_count.decode_px += static_cast<std::uint64_t>(kw) * kh;
         }
-        glBindTexture(GL_TEXTURE_2D, e.tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(tw), static_cast<GLsizei>(th), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
-        e.span = span;
-        e.stamp = g_clock;
-        ++g_count.decodes;
-        g_count.decode_px += static_cast<std::uint64_t>(tw) * th;
     }
     out.tex = e.tex;
-    out.norm_w = 1.0f / static_cast<float>(tw);
-    out.norm_h = 1.0f / static_cast<float>(th);
+    out.norm_w = 1.0f / static_cast<float>(kw);
+    out.norm_h = 1.0f / static_cast<float>(kh);
+    out.off_x = -static_cast<float>(x0);
+    out.off_y = -static_cast<float>(y0);
     evict_textures();  // after the copy of e.tex above: eviction never takes the newest entry
     return true;
 }
@@ -1391,6 +1541,7 @@ void run(Batch &b) {
     }
     const float st_x = s.fst ? 1.0f : tw, st_y = s.fst ? 1.0f : th;
 
+    const auto gl_start = std::chrono::steady_clock::now();
     for (const Pass &p : passes) {
         const Program *prog = program(p.bits);
         if (!prog) {
@@ -1438,7 +1589,12 @@ void run(Batch &b) {
     }
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    t->dirty = true;
+    g_us.gl += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - gl_start).count());
+    {
+        const std::uint32_t ph = page_rows_of(*t);
+        const int y0 = std::max(sy0, static_cast<int>(std::floor(b.miny))), y1 = std::min(sy1, static_cast<int>(std::ceil(b.maxy)));
+        for (int r = std::max(y0, 0) / static_cast<int>(ph); r <= y1 / static_cast<int>(ph) && r < 64; ++r) t->dirty |= 1ull << r;
+    }
     ++g_count.batches;
 }
 
@@ -1561,18 +1717,18 @@ void draw(const State &st, const Vertex *v, int count) {
     }
 }
 
-void before_read(std::uint32_t first, std::uint32_t end) {
+void before_read(std::uint32_t first, std::uint32_t end, int why) {
     if (!g_ready) return;
     if (end - first < kMemorySize) check_depth({first, end}, "the CPU reads or writes a Z buffer (depth is kept on the GPU only)");
     flush();
     apply_written();
     for (auto &t : g_targets)
-        if (t->dirty && t->span.hits(first, end)) download(*t);
+        if (t->dirty && t->span.hits(first, end)) download(*t, why, rows_in(*t, first, end));
 }
 
 void before_write(std::uint32_t first, std::uint32_t end) {
     if (!g_ready) return;
-    before_read(first, end);
+    before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
 }
 
@@ -1653,19 +1809,33 @@ void stats() {
     // Since the last stats line: draw includes texture decodes, copies and the uploads and
     // downloads a draw needs; download includes its GPU wait.
     const Times &a = g_us, &b = g_us_shown;
-    std::fprintf(stderr, "[hw] render thread ms since last: draw %.0f (texture decode %.0f), upload %.0f, download %.0f, GPU wait %.0f, present %.0f\n",
-                 (a.draw - b.draw) / 1e3, (a.decode - b.decode) / 1e3, (a.upload - b.upload) / 1e3, (a.download - b.download) / 1e3,
-                 (a.wait - b.wait) / 1e3, (a.present - b.present) / 1e3);
+    std::fprintf(stderr,
+                 "[hw] render thread ms since last: draw %.0f (texture decode %.0f, target copies %.0f, GL draw calls %.0f, framebuffers %.0f), upload %.0f, "
+                 "download %.0f, GPU wait %.0f, present %.0f\n",
+                 (a.draw - b.draw) / 1e3, (a.decode - b.decode) / 1e3, (a.copy - b.copy) / 1e3, (a.gl - b.gl) / 1e3, (a.fbo - b.fbo) / 1e3,
+                 (a.upload - b.upload) / 1e3, (a.download - b.download) / 1e3, (a.wait - b.wait) / 1e3, (a.present - b.present) / 1e3);
     g_us_shown = g_us;
+    std::string why;
+    for (int i = 0; i < kWhyCount; ++i) {
+        const WhyCount &n = g_why[i], &o = g_why_shown[i];
+        if (n.n == o.n) continue;
+        char part[96];
+        std::snprintf(part, sizeof part, "%s%s %llu (%.1f Mpx, %.0f ms)", why.empty() ? "" : ", ", kWhyName[i], static_cast<unsigned long long>(n.n - o.n),
+                      (n.px - o.px) / 1e6, (n.us - o.us) / 1e3);
+        why += part;
+        g_why_shown[i] = n;
+    }
+    if (!why.empty()) std::fprintf(stderr, "[hw] downloads since last: %s\n", why.c_str());
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "
-                 "%llu texture decodes (%llu texels), %llu direct target samples, %llu copies, %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "
+                 "%llu texture decodes (%llu new; %llu texels), %llu re-sent unchanged, %llu direct target samples, %llu copies, %llu fetch batches, %llu passes dropped; %llu cached textures (%llu texels), "
                  "%llu targets kept, %llu framebuffers (lent %llu times, resized %llu), %llu render targets counted, %llu draws skipped for want of one; %llu shaders (%.0f ms to build)\n",
                  static_cast<unsigned long long>(g_count.batches), static_cast<unsigned long long>(g_count.passes), static_cast<unsigned long long>(g_count.prims),
                  static_cast<unsigned long long>(g_count.targets), static_cast<unsigned long long>(g_count.downloads),
                  static_cast<unsigned long long>(g_count.download_px), static_cast<unsigned long long>(g_count.uploads),
                  static_cast<unsigned long long>(g_count.upload_px), static_cast<unsigned long long>(g_count.decodes),
-                 static_cast<unsigned long long>(g_count.decode_px), static_cast<unsigned long long>(g_count.direct),
+                 static_cast<unsigned long long>(g_count.decode_new), static_cast<unsigned long long>(g_count.decode_px),
+                 static_cast<unsigned long long>(g_count.decode_same), static_cast<unsigned long long>(g_count.direct),
                  static_cast<unsigned long long>(g_count.copies), static_cast<unsigned long long>(g_count.fetch),
                  static_cast<unsigned long long>(g_count.dropped), static_cast<unsigned long long>(g_textures.size()),
                  static_cast<unsigned long long>(g_texture_texels), static_cast<unsigned long long>(g_targets.size()),

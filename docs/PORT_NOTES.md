@@ -328,6 +328,89 @@ Changes for test 7 (diagnosis first):
   present, downloads) and per renderer stage (`[hw]`: draw, texture decode, upload, download,
   GPU wait, present).
 
+### Hardware test 7 (2026-11-10): eboot ff0309ff… (watchdog and timings)
+
+- Menus at 0.1–2 fps, then a **hang** at frame 1586. The watchdog caught it: emulation waits
+  for space in the VU ring, VU waits for space in the render ring although its counter had
+  moved (seen 1276825, now 1278006), and the render thread waits for work in an empty ring.
+  So a wakeup was lost. The render thread's 4 ms timed waits also lasted minutes.
+  Conclusion: the Vita's pthread condition variables are not reliable here.
+- Per 60 s in the menus: GIF packets 42.7 s, draw 30.8 s (texture decode 5.4 s), download
+  about 32 s, upload 2.5 s, GPU wait 1.9 s. The render thread is the bottleneck, and
+  downloads (GL → GS memory) are most of it.
+
+Changes for test 8:
+- `queue.cpp`: without futexes, every wait now polls its counter every 100 µs
+  (`sceKernelDelayThread` on the Vita), and `notify` does nothing. No condition variables
+  are left in the queue. Linux with the portable path forced on gives identical state
+  hashes.
+- `hw.cpp` counts downloads by reason (`[hw] downloads since last:`). On the full-draw
+  race replay (Linux, whole run) textures caused 11.4 Gpx (486 s) and CLUTs 3.1 Gpx (140 s)
+  of 15.8 Gpx; overlap, CPU writes and the rest are small.
+- **Partial downloads**: `Target::dirty` is now a bit per row of pages (64 at most). A
+  draw marks the page rows its bounding box covers inside the scissor. Texture, CLUT and
+  CPU reads and writes download only the dirty page rows that hold the bytes they need
+  (`rows_in`). Overlap, eviction and growth still download everything.
+  - Full-draw race replay: all 18 frames byte-identical to the previous build. Downloads
+    fell from 15.8 to 5.8 Gpx (textures 11.4 → 2.6 Gpx), and their time from 687 s to 343 s.
+
+### Hardware test 8 (2026-11-10): eboot 745dc21f… (polling waits, partial downloads)
+
+- No hang. The owner quit twice in the opening movie (frames 554 and 871); it never reached
+  the menus. No crash dump.
+- Movie (frames 660–870): 1.8–2 fps, render thread never idle. Per 30 s: texture decode
+  13.9 s and about 15 s more in GIF packets (mostly the image transfers of the decoded
+  frames, through `write_pixel`). There are about 900 texture decodes (104 Mtexels) per
+  30 s: about 134 ns per texel.
+- Sound crackles: audio is made at game speed, so at 2 fps there are gaps. It will improve
+  only with speed.
+
+Changes for test 9:
+- `gs.cpp`: `read_row` / `write_row` do a run of pixels in one row with the format switch
+  and the page address once per page instead of per pixel (Cortex-A9 has no hardware
+  divide). Image transfers (`feed_image`, all but 24-bit), texture decode, target uploads
+  and downloads use them. Texture decode also converts the row with the format decided
+  once (`texels`).
+- `ipu.cpp`: the bit reader loads 8 bytes at once when it can, and the IDCT leaves zero
+  coefficients out of its sums. Same doubles in the same order, so the results are
+  identical.
+- Checked: `tools/regress.sh` (GS none, 7200 frames through boot, movie, menus and the
+  start of a race) gives hashes identical to the build before (IPU output and image
+  transfers land in the hashed memory).
+- Full-draw race replay: all 17 frames byte-identical to the build before.
+
+### Hardware test 9 (2026-11-10): eboot 0ff18bbb… (row reads and writes, faster IPU)
+
+- Owner: "1-2 fps better", the race "more like 0.9 fps" (was about 0.2). No crash, no hang.
+- Opening movie: 4–5 fps (was 1.8–2). The emulation thread is now never idle there.
+- Menu with the car model (frames 1366–1678): 0.7–1.3 fps; race (2032+): 0.5 fps. The render
+  thread is busy all the time in both. Per 30 s in the menu: draw 21–25 s (texture decode
+  2.5–5, download 4.5–6.7, upload 1–2.6, GPU wait 1.4–2), and 7–10 s more of GIF packets
+  outside draw. In the race: texture decode 17.5 s, download 13 s.
+- The owner noticed the overall CPU load is low (about 24%) at 1 fps: one thread (render)
+  is maxed while the others wait for it.
+
+Changes for test 10 and 11:
+- **Region-clamped textures** (`wms`/`wmt` 2) decode and keep only MINU..MAXU,
+  MINV..MAXV in a smaller GL texture at an offset (part of the cache key). The opening
+  movie draws a 1024×256 texture with a 640×224 region, twice per frame: 45% fewer texels.
+  Movie frames are identical. On the race replay one menu frame (1200) has 10 near-black
+  pixels one step off (bilinear rounding with the new texture size); the rest are identical.
+- **Texture fingerprints**: when a cached texture's pages changed, a 64-bit hash of its
+  bytes (xxHash64's round) is compared before decoding again. It is skipped when the span
+  is more than twice the texture's own bytes. Menu replay: 24357 decodes → 8326 (16031
+  re-sent unchanged), with identical frames.
+- The texture cache's entry limit is now `PS2_TEXTURE_ENTRIES` (768). 4096 changed
+  nothing on the race (213149 vs 213122 decodes to frame 4400): decodes there come from
+  changed pages, not eviction.
+- More timers: draw now shows target copies, GL draw calls and framebuffer binding; GIF
+  packets show image transfers, local copies and CLUT loads. Decodes are split into new
+  entries and re-sent unchanged.
+- Full-draw race replay with all of this (eboot 76d225b0… is the same source): all 17
+  frames identical to the region build.
+- Test 11 log (movie only, frame 812): 4–5 fps, render thread idle 30–40%; image
+  transfers are 9.8 s of 17.4 s of GIF packets per 30 s. Emulation thread is the limit.
+
 ## Phase 3: Vita bring-up (done 2026-11-07)
 
 Goal: boots on the Vita, reads the owner's ISO from ux0:, reaches the menus with a minimal

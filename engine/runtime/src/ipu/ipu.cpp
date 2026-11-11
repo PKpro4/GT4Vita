@@ -135,7 +135,12 @@ std::uint32_t bits_at(std::size_t bit, unsigned n) {
     if (!n) return 0;
     std::uint64_t v = 0;
     const std::size_t byte = bit >> 3;
-    for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | (byte + i < g_in.size() ? g_in[byte + i] : 0u);
+    if (byte + 8 <= g_in.size()) {
+        std::memcpy(&v, g_in.data() + byte, 8);
+        v = __builtin_bswap64(v);
+    } else {
+        for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | (byte + i < g_in.size() ? g_in[byte + i] : 0u);
+    }
     return static_cast<std::uint32_t>((v << (bit & 7u)) >> (64 - n));
 }
 
@@ -230,19 +235,30 @@ bool read_coefficient(const DctLookup &l, int &run, int &level) {
     return true;
 }
 
+// Most coefficients are zero. Leaving their terms out of the sums gives the same doubles
+// (adding a zero product changes nothing), in the same order, for a fraction of the work.
 void idct(const int *in, std::int16_t *out) {
     const auto &c = tables().cosines;
     double rows[8][8];
-    for (int v = 0; v < 8; ++v)
+    int used[8];
+    int nrows = 0;
+    for (int v = 0; v < 8; ++v) {
+        int us[8];
+        int n = 0;
+        for (int u = 0; u < 8; ++u)
+            if (in[v * 8 + u]) us[n++] = u;
+        if (!n) continue;
+        used[nrows++] = v;
         for (int x = 0; x < 8; ++x) {
             double s = 0;
-            for (int u = 0; u < 8; ++u) s += c[x][u] * in[v * 8 + u];
+            for (int i = 0; i < n; ++i) s += c[x][us[i]] * in[v * 8 + us[i]];
             rows[v][x] = s;
         }
+    }
     for (int y = 0; y < 8; ++y)
         for (int x = 0; x < 8; ++x) {
             double s = 0;
-            for (int v = 0; v < 8; ++v) s += c[y][v] * rows[v][x];
+            for (int i = 0; i < nrows; ++i) s += c[y][used[i]] * rows[used[i]][x];
             out[y * 8 + x] = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::floor(s + 0.5)), -256, 255));
         }
 }

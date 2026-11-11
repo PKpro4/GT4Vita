@@ -67,6 +67,9 @@ bool interlaced_odd_field();
 std::uint32_t address32(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
 std::uint32_t read_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
 void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t value);
+// Pixels x..x+n-1 of row y, as read_pixel / write_pixel would do them one at a time.
+void read_row(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, std::uint32_t *out);
+void write_row(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint32_t *in);
 
 struct DisplayRegs {
     std::uint64_t pmode, smode2, dispfb[2], display[2];

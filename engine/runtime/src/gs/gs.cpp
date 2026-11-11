@@ -266,10 +266,20 @@ void transfer_pixel(std::uint32_t value) {
     }
 }
 
+// Microseconds of GIF packet time in image transfers, local copies and CLUT loads.
+std::uint64_t g_part_us[3], g_part_us_shown[3];
+struct PartTimer {
+    std::uint64_t &into;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    explicit PartTimer(std::uint64_t &counter) : into(counter) {}
+    ~PartTimer() { into += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()); }
+};
+
 std::uint8_t g_carry[4];
 std::size_t g_carried = 0;
 
 void feed_image(const std::uint8_t *data, std::size_t bytes) {
+    const PartTimer timed(g_part_us[0]);
 #ifdef PS2_GPU
     if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
 #endif
@@ -287,11 +297,28 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
         }
         return;
     }
-    for (std::size_t bit = 0; bit + bits <= bytes * 8 && g_transfer.active; bit += bits) {
-        std::uint32_t v = 0;
-        if (bits == 4) v = (data[bit / 8] >> (bit & 4)) & 15u;
-        else std::memcpy(&v, data + bit / 8, bits / 8);
-        transfer_pixel(v);
+    // A row (or what the data holds of it) at a time; transfer_pixel's order and wrapping.
+    const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+    const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu;
+    const std::uint32_t dsax = static_cast<std::uint32_t>(pos >> 32) & 0x7FFu, dsay = static_cast<std::uint32_t>(pos >> 48) & 0x7FFu;
+    const std::uint32_t rrw = static_cast<std::uint32_t>(reg) & 0xFFFu, rrh = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
+    if (!rrw) return;
+    std::uint32_t values[256];
+    for (std::size_t bit = 0; bit + bits <= bytes * 8 && g_transfer.active;) {
+        const std::uint32_t x = (dsax + g_transfer.x) & 0x7FFu;
+        const std::size_t left = (bytes * 8 - bit) / bits;
+        const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>({left, rrw - g_transfer.x, 2048 - x, 256}));
+        for (std::uint32_t i = 0; i < n; ++i, bit += bits) {
+            std::uint32_t v = 0;
+            if (bits == 4) v = (data[bit / 8] >> (bit & 4)) & 15u;
+            else std::memcpy(&v, data + bit / 8, bits / 8);
+            values[i] = v;
+        }
+        write_row(psm, dbp, dbw, x, (dsay + g_transfer.y) & 0x7FFu, n, values);
+        if ((g_transfer.x += n) >= rrw) {
+            g_transfer.x = 0;
+            if (++g_transfer.y >= rrh) g_transfer.active = false;
+        }
     }
 }
 
@@ -304,7 +331,7 @@ void hw_transfer(std::uint64_t dir) {
     if (dir == 1 || dir == 2) {
         hw::range(static_cast<std::uint32_t>(buf) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, static_cast<std::uint32_t>(buf >> 24) & 0x3Fu,
                   static_cast<std::uint32_t>(pos) & 0x7FFu, static_cast<std::uint32_t>(pos >> 16) & 0x7FFu, w, h, first, end);
-        hw::before_read(first, end);
+        hw::before_read(first, end, hw::kReadTransfer);
     }
     if (dir == 0 || dir == 2) {
         hw::range(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
@@ -314,6 +341,7 @@ void hw_transfer(std::uint64_t dir) {
 }
 
 void local_copy() {
+    const PartTimer timed(g_part_us[1]);
     const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
     const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, spsm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
     const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, dpsm = static_cast<std::uint32_t>(buf >> 56) & 0x3Fu;
@@ -335,6 +363,7 @@ void local_copy() {
 }
 
 void load_clut(std::uint64_t tex0) {
+    const PartTimer timed(g_part_us[2]);
     const std::uint32_t cld = static_cast<std::uint32_t>(tex0 >> 61) & 7u;
     static std::uint32_t cbp0 = ~0u, cbp1 = ~0u;
     const std::uint32_t cbp = static_cast<std::uint32_t>(tex0 >> 37) & 0x3FFFu;
@@ -363,7 +392,7 @@ void load_clut(std::uint64_t tex0) {
         const std::uint32_t cformat = cpsm == 0 ? PSMCT32 : cpsm;
         if (csm) hw::range(cbp, texclut & 0x3Fu, cformat, ((texclut >> 6) & 0x3Fu) * 16, (texclut >> 12) & 0x3FFu, entries, 1, first, end);
         else hw::range(cbp, 1, cformat, 0, 0, eight ? 16 : 8, eight ? 16 : 2, first, end);
-        hw::before_read(first, end);
+        hw::before_read(first, end, hw::kReadClut);
     }
     for (std::uint32_t i = 0; i < entries; ++i) {
         std::uint32_t x, y;
@@ -476,6 +505,73 @@ void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uin
         break;
     }
     default: put<std::uint32_t>(page_address(bp, bw, x, y, 64, 32) + g_off32[y & 31][x & 63], value); break;
+    }
+}
+
+namespace {
+
+// Calls f(page, offset) for pixels x..x+n-1 of row y of a buffer whose pages are PW x PH
+// pixels: the page address once per page instead of once per pixel.
+template <std::uint32_t PW, std::uint32_t PH, typename F>
+void for_run(const std::uint32_t (&off)[PH][PW], std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, F f) {
+    const std::uint32_t *line = off[y & (PH - 1)];
+    for (const std::uint32_t end = x + n; x < end;) {
+        const std::uint32_t page = page_address(bp, bw, x, y, PW, PH);
+        for (const std::uint32_t stop = std::min(end, (x | (PW - 1)) + 1); x < stop; ++x) f(page, line[x & (PW - 1)]);
+    }
+}
+
+} // namespace
+
+void read_row(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, std::uint32_t *out) {
+    switch (psm) {
+    case PSMCT32: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o); }); break;
+    case PSMCT24: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o) & 0xFFFFFFu; }); break;
+    case PSMZ32: for_run(g_offz32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o); }); break;
+    case PSMZ24: for_run(g_offz32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o) & 0xFFFFFFu; }); break;
+    case PSMCT16: for_run(g_off16, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint16_t>(p + o); }); break;
+    case PSMCT16S: for_run(g_off16s, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint16_t>(p + o); }); break;
+    case PSMZ16: for_run(g_offz16, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint16_t>(p + o); }); break;
+    case PSMZ16S: for_run(g_offz16s, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint16_t>(p + o); }); break;
+    case PSMT8: for_run(g_off8, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint8_t>(p + o); }); break;
+    case PSMT4:
+        for_run(g_off4, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) {
+            const std::uint8_t b = get<std::uint8_t>(p + o / 2);
+            *out++ = (o & 1u) ? b >> 4 : b & 15u;
+        });
+        break;
+    case PSMT8H: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o) >> 24; }); break;
+    case PSMT4HL: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = (get<std::uint32_t>(p + o) >> 24) & 15u; }); break;
+    case PSMT4HH: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o) >> 28; }); break;
+    default: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o); }); break;
+    }
+}
+
+void write_row(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint32_t *in) {
+    const auto keep = [&](const std::uint32_t (&off)[32][64], std::uint32_t mask, unsigned shift) {
+        for_run(off, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint32_t>(p + o, (get<std::uint32_t>(p + o) & ~mask) | ((*in++ << shift) & mask)); });
+    };
+    switch (psm) {
+    case PSMCT32: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint32_t>(p + o, *in++); }); break;
+    case PSMZ32: for_run(g_offz32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint32_t>(p + o, *in++); }); break;
+    case PSMCT24: keep(g_off32, 0xFFFFFFu, 0); break;
+    case PSMZ24: keep(g_offz32, 0xFFFFFFu, 0); break;
+    case PSMCT16: for_run(g_off16, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint16_t>(p + o, static_cast<std::uint16_t>(*in++)); }); break;
+    case PSMCT16S: for_run(g_off16s, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint16_t>(p + o, static_cast<std::uint16_t>(*in++)); }); break;
+    case PSMZ16: for_run(g_offz16, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint16_t>(p + o, static_cast<std::uint16_t>(*in++)); }); break;
+    case PSMZ16S: for_run(g_offz16s, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint16_t>(p + o, static_cast<std::uint16_t>(*in++)); }); break;
+    case PSMT8: for_run(g_off8, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint8_t>(p + o, static_cast<std::uint8_t>(*in++)); }); break;
+    case PSMT4:
+        for_run(g_off4, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) {
+            const std::uint32_t a = p + o / 2;
+            const std::uint8_t b = get<std::uint8_t>(a), v = static_cast<std::uint8_t>(*in++ & 15u);
+            put<std::uint8_t>(a, (o & 1u) ? static_cast<std::uint8_t>((b & 0x0Fu) | (v << 4)) : static_cast<std::uint8_t>((b & 0xF0u) | v));
+        });
+        break;
+    case PSMT8H: keep(g_off32, 0xFF000000u, 24); break;
+    case PSMT4HL: keep(g_off32, 0x0F000000u, 24); break;
+    case PSMT4HH: keep(g_off32, 0xF0000000u, 28); break;
+    default: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint32_t>(p + o, *in++); }); break;
     }
 }
 
@@ -1183,7 +1279,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
     if (hw::on()) {
         std::uint32_t first, end;
         hw::range(fbp * 32, fbw, psm, dbx, dby, width, halved ? (height + 1) / 2 : height, first, end);
-        hw::before_read(first, end);
+        hw::before_read(first, end, hw::kReadDisplay);
     }
     rgba.resize(static_cast<std::size_t>(width) * height);
     for (std::uint32_t y = 0; y < height; ++y)
@@ -1267,10 +1363,14 @@ void post_present() {
 std::uint64_t g_render_us[4], g_render_us_shown[4];  // GIF, present, download, other
 
 void render_times() {
-    std::fprintf(stderr, "[gs] render thread ms since last: GIF packets %.0f, present %.0f, downloads %.0f, other %.0f\n",
-                 (g_render_us[0] - g_render_us_shown[0]) / 1e3, (g_render_us[1] - g_render_us_shown[1]) / 1e3,
+    std::fprintf(stderr,
+                 "[gs] render thread ms since last: GIF packets %.0f (image transfers %.0f, local copies %.0f, CLUT loads %.0f), present %.0f, downloads %.0f, "
+                 "other %.0f\n",
+                 (g_render_us[0] - g_render_us_shown[0]) / 1e3, (g_part_us[0] - g_part_us_shown[0]) / 1e3, (g_part_us[1] - g_part_us_shown[1]) / 1e3,
+                 (g_part_us[2] - g_part_us_shown[2]) / 1e3, (g_render_us[1] - g_render_us_shown[1]) / 1e3,
                  (g_render_us[2] - g_render_us_shown[2]) / 1e3, (g_render_us[3] - g_render_us_shown[3]) / 1e3);
     std::copy(std::begin(g_render_us), std::end(g_render_us), std::begin(g_render_us_shown));
+    std::copy(std::begin(g_part_us), std::end(g_part_us), std::begin(g_part_us_shown));
 }
 
 Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms) {

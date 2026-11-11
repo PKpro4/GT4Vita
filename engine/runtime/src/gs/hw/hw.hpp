@@ -22,7 +22,9 @@ void draw(const State &s, const Vertex *v, int count);
 
 // The CPU is about to read GS memory bytes [first, end): targets drawn there since their
 // last download are downloaded first.
-void before_read(std::uint32_t first, std::uint32_t end);
+// `why` (a ReadWhy) only sorts the downloads in the stats line.
+enum ReadWhy { kReadTransfer, kReadClut, kReadDisplay, kReadAll };
+void before_read(std::uint32_t first, std::uint32_t end, int why = kReadAll);
 // The CPU is about to write [first, end): as before_read, and the bytes are marked changed,
 // so targets and cached textures there are refreshed before the GPU uses them again.
 void before_write(std::uint32_t first, std::uint32_t end);
@@ -44,7 +46,8 @@ void stats();
 inline bool on() { return false; }
 inline void init() {}
 inline void draw(const State &, const Vertex *, int) {}
-inline void before_read(std::uint32_t, std::uint32_t) {}
+enum ReadWhy { kReadTransfer, kReadClut, kReadDisplay, kReadAll };
+inline void before_read(std::uint32_t, std::uint32_t, int = kReadAll) {}
 inline void before_write(std::uint32_t, std::uint32_t) {}
 inline void range(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t &first,
                   std::uint32_t &end) { first = end = 0; }
