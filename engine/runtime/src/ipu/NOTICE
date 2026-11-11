@@ -24,3 +24,9 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
 LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY 
 OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH 
 DAMAGE. 
+
+The inverse DCT in ipu.cpp follows the Chen-Wang algorithm (IEEE Trans. ASSP-32,
+pp. 803-816, Aug. 1984) as laid out in the MPEG Software Simulation Group's MPEG-2
+reference decoder (mpeg2decode, idct.c, Copyright (C) 1996, MPEG Software Simulation
+Group), which is offered without license fee or royalty on an "as is" basis, with
+any and all warranties disclaimed.

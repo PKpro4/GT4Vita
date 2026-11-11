@@ -991,6 +991,47 @@ Changes for test 16:
   code by last guest PC`, `[ee] game code by 4 KB area`.
 - `[gs] image transfers since last by format`: MB and pieces per format.
 
+### Hardware test 20 (2026-11-11, owner: "nothing really changed", race not captured)
+
+- Menus only in the log. The emulation thread is never idle: game code 56-71%, movie
+  decoding (IPU) 22-33%, waits on the render thread to present 7-12%. Guest frames 7-12
+  per second; the menu movie runs at about 3.2 video frames per second.
+- Game code is led by the game's MPEG library (guest 0x00563000-0x00569FFF, about a
+  third of game code): motion compensation (block copies and half-pel averages with
+  MMI). GCC already turns the MMI lane loops into NEON, so there is no cheap win there.
+  The PCs 0x00001010 and 0x00000000 (10-20% while loading) are the idle marker
+  (`kIdle`): IOP work runs then, so they were not game code.
+- IPU cost: about 80 us per 16x16 macroblock (BDEC plus CSC). The DCT lookups used
+  full 2^16-entry tables (256 KB each), so nearly every coefficient missed the caches.
+  The matrix IDCT was 64 multiplies per row and column.
+- Render thread: image transfers took 3-9 s of every 30 s (the movie's 640x448 32-bit
+  frames, 72-120 MB, in 1 KB pieces; up to 160 MB with loading). `feed_image` unpacked
+  each pixel with `memcpy(&v, p, bits / 8)`, a library call per pixel since the size is
+  not a constant. Decoding the movie texture costs about 18 ms per video frame.
+
+### Changes for test 21 (2026-11-11; eboot 61784fa6…; no PC game runs)
+
+- **IPU tables in two levels**: the first 8 bits pick an entry, and only longer codes read
+  on into a copied block of the full table. A check of every bit pattern against the full
+  tables found no difference; each DCT table is now about 5 KB instead of 256 KB.
+- **IPU IDCT by the Chen-Wang algorithm** (11 multiplies per row or column, a shortcut
+  for DC-only rows and columns), laid out as in the MPEG Software Simulation Group's
+  reference decoder (credited in `runtime/src/ipu/NOTICE`). The 181/256 step runs in 64
+  bits: in 32 bits, large coefficients overflowed. Against the exact double formula on
+  5 million random samples (inputs up to +-2048): never more than one level off, mean
+  square error 0.005-0.023 (IEEE 1180 allows 0.02 overall at +-300; we get 0.015 there).
+- **IPU CSC** copies the 384 input bytes at once when the bit position is on a byte
+  (it was 384 `get(8)` calls), and **colour conversion** uses a luma table, writes straight
+  into the output, and skips the alpha thresholds when both are zero. Same output.
+- Dequantisation stops at the last coefficient read (the rest are zero).
+- **Image transfers unpack by size** (a block copy for 32-bit, loops for 16/8/4-bit), not
+  a `memcpy` call per pixel. Same pixels.
+- Log: `[ipu] last 30 s:` every 30 s with each IPU command's count and host time, the
+  macroblocks and microseconds per macroblock for BDEC, IDEC and CSC, how often a command
+  waited for input, and the MB in and out. The `[ee]` line now separates the sound/disc
+  processor (IOP, run on the emulation thread) and "no thread ready" (the idle marker)
+  from game code.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

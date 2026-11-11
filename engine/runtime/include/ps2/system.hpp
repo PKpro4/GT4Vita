@@ -124,7 +124,7 @@ double thread_waited_ms(int role);
 // What the emulation thread waits on right now (nullptr while it runs), for the sampler.
 const char *emulation_waits_on();
 // What the emulation thread does besides game code, for the Vita's sampling profile.
-enum EePhase : int { kPhaseGame, kPhaseIpu };
+enum EePhase : int { kPhaseGame, kPhaseIpu, kPhaseIop };
 extern std::atomic<int> g_ee_phase;
 struct PhaseScope {
     int was;

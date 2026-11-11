@@ -504,7 +504,7 @@ void watch_for_stalls() {
 void sample_emulation() {
     std::unordered_map<std::uint32_t, std::uint32_t> pcs;
     std::unordered_map<const char *, std::uint32_t> waits;
-    std::uint64_t samples = 0, paced = 0, ipu = 0, game = 0;
+    std::uint64_t samples = 0, paced = 0, ipu = 0, iop = 0, idle = 0, game = 0;
     std::uint64_t last = ps2::frame_count();
     for (int tick = 1;; ++tick) {
         sceKernelDelayThread(2000);
@@ -512,6 +512,8 @@ void sample_emulation() {
         if (const char *what = ps2::emulation_waits_on()) ++waits[what];
         else if (g_pacing.load(std::memory_order_relaxed)) ++paced;
         else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIpu) ++ipu;
+        else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIop) ++iop;
+        else if ((__atomic_load_n(&ps2::g_cpu.pc, __ATOMIC_RELAXED) & ~ps2::kUnwind) == ps2::kIdle) ++idle;
         else {
             ++game;
             ++pcs[__atomic_load_n(&ps2::g_cpu.pc, __ATOMIC_RELAXED)];
@@ -521,8 +523,9 @@ void sample_emulation() {
         last = ps2::frame_count();
         const double k = 100.0 / static_cast<double>(samples);
         std::string line;
-        char part[96];
-        std::snprintf(part, sizeof part, "game code %.0f%%, movie decoding (IPU) %.0f%%, pacing %.0f%%", game * k, ipu * k, paced * k);
+        char part[160];
+        std::snprintf(part, sizeof part, "game code %.0f%%, movie decoding (IPU) %.0f%%, sound/disc processor (IOP) %.0f%%, no thread ready %.0f%%, pacing %.0f%%",
+                      game * k, ipu * k, iop * k, idle * k, paced * k);
         line += part;
         for (const auto &w : waits) {
             std::snprintf(part, sizeof part, ", waits on %s %.0f%%", w.first, w.second * k);
@@ -549,7 +552,7 @@ void sample_emulation() {
         std::fprintf(stderr, "[ee] game code by 4 KB area: %s\n", line.c_str());
         pcs.clear();
         waits.clear();
-        samples = paced = ipu = game = 0;
+        samples = paced = ipu = iop = idle = game = 0;
     }
 }
 

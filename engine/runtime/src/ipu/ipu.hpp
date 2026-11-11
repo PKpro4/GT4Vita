@@ -17,5 +17,6 @@ void write_fifo(const std::uint8_t *qword);
 void read_fifo(std::uint8_t *qword);
 void dma_started(int channel);
 void stats();
+void report();  // the last 30 s, for the log
 
 }

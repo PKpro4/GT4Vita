@@ -313,12 +313,22 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
         const std::uint32_t x = (dsax + g_transfer.x) & 0x7FFu;
         const std::size_t left = (bytes * 8 - bit) / bits;
         const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>({left, rrw - g_transfer.x, 2048 - x, 256}));
-        for (std::uint32_t i = 0; i < n; ++i, bit += bits) {
-            std::uint32_t v = 0;
-            if (bits == 4) v = (data[bit / 8] >> (bit & 4)) & 15u;
-            else std::memcpy(&v, data + bit / 8, bits / 8);
-            values[i] = v;
+        // One loop per size: a memcpy of bits / 8 bytes was a library call per pixel (test
+        // 20: the movie's 640x448 frames took a third of the render thread).
+        const std::uint8_t *from = data + bit / 8;
+        switch (bits) {
+        case 32: std::memcpy(values, from, n * 4u); break;
+        case 16:
+            for (std::uint32_t i = 0; i < n; ++i) values[i] = static_cast<std::uint32_t>(from[2 * i] | (from[2 * i + 1] << 8));
+            break;
+        case 8:
+            for (std::uint32_t i = 0; i < n; ++i) values[i] = from[i];
+            break;
+        default:
+            for (std::uint32_t i = 0, b = static_cast<std::uint32_t>(bit); i < n; ++i, b += 4) values[i] = (data[b / 8] >> (b & 4)) & 15u;
+            break;
         }
+        bit += static_cast<std::size_t>(n) * bits;
         write_row(psm, dbp, dbw, x, (dsay + g_transfer.y) & 0x7FFu, n, values);
         if ((g_transfer.x += n) >= rrw) {
             g_transfer.x = 0;

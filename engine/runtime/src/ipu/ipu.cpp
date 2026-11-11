@@ -8,10 +8,12 @@
 #include "ps2/system.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace ps2::ipu {
@@ -37,46 +39,79 @@ constexpr std::uint8_t kNonLinearScale[32] = {0,  1,  2,  3,  4,  5,  6,  7,  8,
 struct Entry {
     std::uint8_t length = 0;
     std::uint32_t value = 0;
-};
-
-struct Lookup {
-    unsigned bits = 0;
-    std::vector<Entry> entries;
+    bool operator==(const Entry &) const = default;
 };
 
 struct DctEntry {
     std::uint8_t length = 0;
     std::uint8_t run = 0;
     std::int16_t level = 0;
+    bool operator==(const DctEntry &) const = default;
 };
 
-struct DctLookup {
-    unsigned bits = 0;
-    std::vector<DctEntry> entries;
+// Codes are looked up by their first `bits` bits. A full 2^bits table (256 KB for each DCT
+// table) missed the Vita's caches on almost every coefficient, so the first 8 bits pick an
+// entry and only codes longer than that read on into a copied block of the full table. The
+// results are the full table's.
+template <typename E>
+struct TwoLevel {
+    unsigned bits = 0, low = 0;      // low: the bits after the first 8 (0 for short tables)
+    std::vector<E> first;            // one per prefix
+    std::vector<std::int32_t> block; // -1: first[] is the entry, else where its block starts in rest
+    std::vector<E> rest;
+
+    const E &at(std::uint32_t index) const {
+        const std::uint32_t p = index >> low;
+        const std::int32_t b = block[p];
+        return b < 0 ? first[p] : rest[static_cast<std::uint32_t>(b) + (index & ((1u << low) - 1u))];
+    }
 };
+
+template <typename E>
+TwoLevel<E> split(unsigned bits, const std::vector<E> &full) {
+    TwoLevel<E> t;
+    t.bits = bits;
+    t.low = bits > 8 ? bits - 8 : 0;
+    const std::uint32_t prefixes = 1u << (bits - t.low), size = 1u << t.low;
+    t.first.resize(prefixes);
+    t.block.assign(prefixes, -1);
+    for (std::uint32_t p = 0; p < prefixes; ++p) {
+        const E *b = &full[p * size];
+        if (std::all_of(b, b + size, [&](const E &e) { return e == b[0]; })) {
+            t.first[p] = b[0];
+            continue;
+        }
+        t.block[p] = static_cast<std::int32_t>(t.rest.size());
+        t.rest.insert(t.rest.end(), b, b + size);
+    }
+    return t;
+}
+
+using Lookup = TwoLevel<Entry>;
+using DctLookup = TwoLevel<DctEntry>;
 
 template <std::size_t N>
 Lookup build(const Vlc (&table)[N]) {
-    Lookup l;
-    for (const Vlc &e : table) l.bits = std::max<unsigned>(l.bits, e.length);
-    l.entries.resize(std::size_t{1} << l.bits);
+    unsigned bits = 0;
+    for (const Vlc &e : table) bits = std::max<unsigned>(bits, e.length);
+    std::vector<Entry> full(std::size_t{1} << bits);
     for (const Vlc &e : table) {
-        const unsigned shift = l.bits - e.length;
-        for (std::uint32_t i = 0; i < (1u << shift); ++i) l.entries[(static_cast<std::uint32_t>(e.code) << shift) | i] = {e.length, e.value};
+        const unsigned shift = bits - e.length;
+        for (std::uint32_t i = 0; i < (1u << shift); ++i) full[(static_cast<std::uint32_t>(e.code) << shift) | i] = {e.length, e.value};
     }
-    return l;
+    return split(bits, full);
 }
 
 template <std::size_t N>
 DctLookup build(const Dct (&table)[N]) {
-    DctLookup l;
-    for (const Dct &e : table) l.bits = std::max<unsigned>(l.bits, e.length);
-    l.entries.resize(std::size_t{1} << l.bits);
+    unsigned bits = 0;
+    for (const Dct &e : table) bits = std::max<unsigned>(bits, e.length);
+    std::vector<DctEntry> full(std::size_t{1} << bits);
     for (const Dct &e : table) {
-        const unsigned shift = l.bits - e.length;
-        for (std::uint32_t i = 0; i < (1u << shift); ++i) l.entries[(static_cast<std::uint32_t>(e.code) << shift) | i] = {e.length, e.run, e.level};
+        const unsigned shift = bits - e.length;
+        for (std::uint32_t i = 0; i < (1u << shift); ++i) full[(static_cast<std::uint32_t>(e.code) << shift) | i] = {e.length, e.run, e.level};
     }
-    return l;
+    return split(bits, full);
 }
 
 struct Tables {
@@ -84,13 +119,6 @@ struct Tables {
     Lookup motion = build(kMotionCode), dmv = build(kDmVector), dc_luma = build(kDcSizeLuma), dc_chroma = build(kDcSizeChroma);
     Lookup cbp = build(kCodedBlockPattern);
     DctLookup dct0 = build(kDctTable0), dct1 = build(kDctTable1);
-    double cosines[8][8];
-
-    Tables() {
-        for (int x = 0; x < 8; ++x)
-            for (int u = 0; u < 8; ++u)
-                cosines[x][u] = (u ? 0.5 : 0.5 / std::sqrt(2.0)) * std::cos((2 * x + 1) * u * 3.14159265358979323846 / 16.0);
-    }
 };
 
 const Tables &tables() {
@@ -117,10 +145,17 @@ std::uint16_t g_th0 = 0, g_th1 = 0;
 std::int16_t g_dc[3];
 std::uint64_t g_commands[16], g_stalls = 0, g_out_qwords = 0;
 
+// For the log every 30 s (report()): what the IPU did and the host time it took.
+struct Window {
+    std::uint64_t commands[16], us[16], macroblocks[16], stalls, in_qwords, out_qwords;
+};
+Window g_win{};
+
 bool pull() {
     std::uint8_t q[16];
     if (!dmac::ipu_pull(q)) return false;
     g_in.insert(g_in.end(), q, q + 16);
+    ++g_win.in_qwords;
     return true;
 }
 
@@ -169,7 +204,7 @@ std::uint32_t peek_soft(unsigned n, std::size_t &avail) {
 
 std::uint32_t decode(const Lookup &l) {
     std::size_t avail;
-    const Entry &e = l.entries[peek_soft(l.bits, avail)];
+    const Entry &e = l.at(peek_soft(l.bits, avail));
     if (!e.length) {
         if (avail < l.bits) throw NeedData{};
         throw BadCode{};
@@ -210,7 +245,7 @@ int read_dc_diff(int channel) {
 
 bool read_coefficient(const DctLookup &l, int &run, int &level) {
     std::size_t avail;
-    const DctEntry &e = l.entries[peek_soft(l.bits, avail)];
+    const DctEntry &e = l.at(peek_soft(l.bits, avail));
     if (!e.length) {
         if (avail < l.bits) throw NeedData{};
         throw BadCode{};
@@ -236,48 +271,100 @@ bool read_coefficient(const DctLookup &l, int &run, int &level) {
     return true;
 }
 
-// The cosines in 2.14 fixed point. The Vita's ARM has slow doubles; integers make the IDCT
-// several times faster (the menus play movies). Results stay within one level of the
-// double version (floor(s + 0.5) of the same sums, the cosines rounded to 1/16384).
-struct FixedCosines {
-    std::int32_t c[8][8];
-    FixedCosines() {
-        for (int x = 0; x < 8; ++x)
-            for (int u = 0; u < 8; ++u) c[x][u] = static_cast<std::int32_t>(std::lround(tables().cosines[x][u] * 16384.0));
-    }
-};
+// The inverse DCT by the Chen-Wang algorithm (IEEE ASSP-32, 1984) in integers, laid out as
+// in the MPEG Software Simulation Group's reference decoder (see NOTICE): 11 multiplies per
+// row or column instead of 64, and rows or columns with only a DC term take a shortcut. It
+// meets IEEE 1180 like the IPU; the earlier matrix version took most of the IPU's time on
+// the Vita (menus play movies).
+constexpr int kW1 = 2841, kW2 = 2676, kW3 = 2408, kW5 = 1609, kW6 = 1108, kW7 = 565;  // 2048 * sqrt(2) * cos(i * pi / 16)
 
-const FixedCosines &fixed_cosines() {
-    static const FixedCosines f;
-    return f;
+// (181 * v + 128) >> 8, about v / sqrt(2), in 64 bits: large coefficients overflow 32.
+int half_root2(int v) { return static_cast<int>((std::int64_t{181} * v + 128) >> 8); }
+
+void idct_row(int *b) {
+    int x1 = b[4] * 2048, x2 = b[6], x3 = b[2], x4 = b[1], x5 = b[7], x6 = b[5], x7 = b[3];
+    if (!(x1 | x2 | x3 | x4 | x5 | x6 | x7)) {
+        const int dc = b[0] * 8;
+        for (int i = 0; i < 8; ++i) b[i] = dc;
+        return;
+    }
+    int x0 = b[0] * 2048 + 128;
+    int x8 = kW7 * (x4 + x5);
+    x4 = x8 + (kW1 - kW7) * x4;
+    x5 = x8 - (kW1 + kW7) * x5;
+    x8 = kW3 * (x6 + x7);
+    x6 = x8 - (kW3 - kW5) * x6;
+    x7 = x8 - (kW3 + kW5) * x7;
+    x8 = x0 + x1;
+    x0 -= x1;
+    x1 = kW6 * (x3 + x2);
+    x2 = x1 - (kW2 + kW6) * x2;
+    x3 = x1 + (kW2 - kW6) * x3;
+    x1 = x4 + x6;
+    x4 -= x6;
+    x6 = x5 + x7;
+    x5 -= x7;
+    x7 = x8 + x3;
+    x8 -= x3;
+    x3 = x0 + x2;
+    x0 -= x2;
+    x2 = half_root2(x4 + x5);
+    x4 = half_root2(x4 - x5);
+    b[0] = (x7 + x1) >> 8;
+    b[1] = (x3 + x2) >> 8;
+    b[2] = (x0 + x4) >> 8;
+    b[3] = (x8 + x6) >> 8;
+    b[4] = (x8 - x6) >> 8;
+    b[5] = (x0 - x4) >> 8;
+    b[6] = (x3 - x2) >> 8;
+    b[7] = (x7 - x1) >> 8;
 }
 
-// Most coefficients are zero: their terms are left out of the sums.
-void idct(const int *in, std::int16_t *out) {
-    const auto &c = fixed_cosines().c;
-    std::int32_t rows[8][8];  // coefficients are within +-2048: a row sum stays under 2^27
-    int used[8];
-    int nrows = 0;
-    for (int v = 0; v < 8; ++v) {
-        int us[8];
-        int n = 0;
-        for (int u = 0; u < 8; ++u)
-            if (in[v * 8 + u]) us[n++] = u;
-        if (!n) continue;
-        used[nrows++] = v;
-        for (int x = 0; x < 8; ++x) {
-            std::int32_t s = 0;
-            for (int i = 0; i < n; ++i) s += c[x][us[i]] * in[v * 8 + us[i]];
-            rows[v][x] = s;
-        }
+std::int16_t clip(int v) { return static_cast<std::int16_t>(std::clamp(v, -256, 255)); }
+
+void idct_column(const int *b, std::int16_t *out) {
+    int x1 = b[8 * 4] * 256, x2 = b[8 * 6], x3 = b[8 * 2], x4 = b[8 * 1], x5 = b[8 * 7], x6 = b[8 * 5], x7 = b[8 * 3];
+    if (!(x1 | x2 | x3 | x4 | x5 | x6 | x7)) {
+        const std::int16_t v = clip((b[0] + 32) >> 6);
+        for (int i = 0; i < 8; ++i) out[8 * i] = v;
+        return;
     }
-    for (int y = 0; y < 8; ++y)
-        for (int x = 0; x < 8; ++x) {
-            std::int64_t s = 0;
-            for (int i = 0; i < nrows; ++i) s += static_cast<std::int64_t>(c[y][used[i]]) * rows[used[i]][x];
-            const int v = static_cast<int>((s + (std::int64_t{1} << 27)) >> 28);  // floor(s / 2^28 + 0.5)
-            out[y * 8 + x] = static_cast<std::int16_t>(std::clamp(v, -256, 255));
-        }
+    int x0 = b[0] * 256 + 8192;
+    int x8 = kW7 * (x4 + x5) + 4;
+    x4 = (x8 + (kW1 - kW7) * x4) >> 3;
+    x5 = (x8 - (kW1 + kW7) * x5) >> 3;
+    x8 = kW3 * (x6 + x7) + 4;
+    x6 = (x8 - (kW3 - kW5) * x6) >> 3;
+    x7 = (x8 - (kW3 + kW5) * x7) >> 3;
+    x8 = x0 + x1;
+    x0 -= x1;
+    x1 = kW6 * (x3 + x2) + 4;
+    x2 = (x1 - (kW2 + kW6) * x2) >> 3;
+    x3 = (x1 + (kW2 - kW6) * x3) >> 3;
+    x1 = x4 + x6;
+    x4 -= x6;
+    x6 = x5 + x7;
+    x5 -= x7;
+    x7 = x8 + x3;
+    x8 -= x3;
+    x3 = x0 + x2;
+    x0 -= x2;
+    x2 = half_root2(x4 + x5);
+    x4 = half_root2(x4 - x5);
+    out[8 * 0] = clip((x7 + x1) >> 14);
+    out[8 * 1] = clip((x3 + x2) >> 14);
+    out[8 * 2] = clip((x0 + x4) >> 14);
+    out[8 * 3] = clip((x8 + x6) >> 14);
+    out[8 * 4] = clip((x8 - x6) >> 14);
+    out[8 * 5] = clip((x0 - x4) >> 14);
+    out[8 * 6] = clip((x3 - x2) >> 14);
+    out[8 * 7] = clip((x7 - x1) >> 14);
+}
+
+// in: 64 dequantised coefficients in raster order (changed in place), out: 64 samples.
+void idct(int *in, std::int16_t *out) {
+    for (int r = 0; r < 8; ++r) idct_row(in + r * 8);
+    for (int c = 0; c < 8; ++c) idct_column(in + c, out + c);
 }
 
 void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc) {
@@ -311,7 +398,7 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
     const int scale = mpeg1() || !nonlinear_q() ? static_cast<int>(qsc) * 2 : kNonLinearScale[qsc & 31u];
     int f[64] = {};
     int sum = 0;
-    for (int k = 0; k < 64; ++k) {
+    for (int k = 0; k < index; ++k) {  // coefficients past the last one read are zero
         const int v = coef[k];
         const int r = scan[k];
         int x;
@@ -348,9 +435,13 @@ void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset,
     std::memcpy(raw + 320, blocks[5], 128);
 }
 
+constexpr auto kLuma = [] {  // 149 * max(0, Y - 16) for every Y
+    std::array<int, 256> t{};
+    for (int v = 0; v < 256; ++v) t[v] = 149 * std::max(0, v - 16);
+    return t;
+}();
+
 void convert(const std::uint8_t *raw, bool rgb16) {
-    std::uint8_t pixels[1024];
-    std::size_t size = 0;
     int rc[64], gc[64], bc[64];  // the chroma terms, once per 2x2 pixels
     for (int i = 0; i < 64; ++i) {
         const int cb = raw[256 + i] - 128, cr = raw[320 + i] - 128;
@@ -358,27 +449,35 @@ void convert(const std::uint8_t *raw, bool rgb16) {
         gc[i] = -50 * cb - 104 * cr + 64;
         bc[i] = 258 * cb + 64;
     }
-    for (int y = 0; y < 16; ++y)
+    const std::size_t at = g_out.size();
+    g_out.resize(at + (rgb16 ? 512 : 1024));
+    std::uint8_t *dst = g_out.data() + at;
+    const bool keyed = g_th0 || g_th1;  // both zero: every pixel gets alpha 0x80
+    for (int y = 0; y < 16; ++y) {
+        const std::uint8_t *row = raw + y * 16;
+        const int *rr = rc + (y >> 1) * 8, *gr = gc + (y >> 1) * 8, *br = bc + (y >> 1) * 8;
         for (int x = 0; x < 16; ++x) {
-            const int lum = 149 * std::max(0, raw[y * 16 + x] - 16);
-            const int c = (y / 2) * 8 + x / 2;
-            const int r = std::clamp((lum + rc[c]) >> 7, 0, 255);
-            const int g = std::clamp((lum + gc[c]) >> 7, 0, 255);
-            const int b = std::clamp((lum + bc[c]) >> 7, 0, 255);
+            const int lum = kLuma[row[x]];
+            const int r = std::clamp((lum + rr[x >> 1]) >> 7, 0, 255);
+            const int g = std::clamp((lum + gr[x >> 1]) >> 7, 0, 255);
+            const int b = std::clamp((lum + br[x >> 1]) >> 7, 0, 255);
             int a = 0x80;
-            if (r < g_th0 && g < g_th0 && b < g_th0) a = 0;
-            else if (r < g_th1 && g < g_th1 && b < g_th1) a = 0x40;
+            if (keyed) {
+                if (r < g_th0 && g < g_th0 && b < g_th0) a = 0;
+                else if (r < g_th1 && g < g_th1 && b < g_th1) a = 0x40;
+            }
             if (rgb16) {
                 const std::uint16_t p = static_cast<std::uint16_t>((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | (a & 0x80 ? 0x8000 : 0));
-                std::memcpy(pixels + size, &p, 2);
-                size += 2;
+                std::memcpy(dst, &p, 2);
+                dst += 2;
             } else {
-                const std::uint8_t p[4] = {static_cast<std::uint8_t>(r), static_cast<std::uint8_t>(g), static_cast<std::uint8_t>(b), static_cast<std::uint8_t>(a)};
-                std::memcpy(pixels + size, p, 4);
-                size += 4;
+                const std::uint32_t p = static_cast<std::uint32_t>(r) | static_cast<std::uint32_t>(g) << 8 | static_cast<std::uint32_t>(b) << 16 |
+                                        static_cast<std::uint32_t>(a) << 24;
+                std::memcpy(dst, &p, 4);  // bytes R, G, B, A
+                dst += 4;
             }
         }
-    g_out.insert(g_out.end(), pixels, pixels + size);
+    }
 }
 
 void emit_raw16(const std::int16_t *raw) {
@@ -403,6 +502,7 @@ bool atomic(F &&body) {
         return true;
     } catch (const NeedData &) {
         ++g_stalls;
+        ++g_win.stalls;
         g_bit = bit;
         std::memcpy(g_dc, dc, sizeof dc);
         g_out.resize(out);
@@ -434,6 +534,7 @@ bool run_idec() {
             });
             if (ok) {
                 g_first = false;
+                ++g_win.macroblocks[kIdec];
                 g_phase = 2;
             }
             break;
@@ -491,6 +592,7 @@ bool run_command() {
             std::int16_t raw[384];
             decode_macroblock(raw, (cmd >> 27) & 1u, (cmd >> 25) & 1u, (cmd >> 26) & 1u, (cmd >> 16) & 0x1Fu);
             emit_raw16(raw);
+            ++g_win.macroblocks[kBdec];
         });
         if (!ok) return false;
         commit();
@@ -557,12 +659,18 @@ bool run_command() {
         while (g_count) {
             std::uint8_t raw[384];
             const bool ok = atomic([&] {
-                for (std::uint8_t &v : raw) v = static_cast<std::uint8_t>(get(8));
+                if (!(g_bit & 7u) && have(sizeof raw * 8)) {  // whole bytes: copy them
+                    std::memcpy(raw, g_in.data() + g_bit / 8, sizeof raw);
+                    g_bit += sizeof raw * 8;
+                } else {
+                    for (std::uint8_t &v : raw) v = static_cast<std::uint8_t>(get(8));
+                }
                 convert(raw, (cmd >> 27) & 1u);
             });
             if (!ok) return false;
             commit();
             --g_count;
+            ++g_win.macroblocks[kCsc];
         }
         return true;
     case kSetth:
@@ -579,6 +687,7 @@ void drain() {
     while (g_out_pos + 16 <= g_out.size() && dmac::ipu_push(g_out.data() + g_out_pos)) {
         g_out_pos += 16;
         ++g_out_qwords;
+        ++g_win.out_qwords;
     }
     if (g_out_pos == g_out.size()) {
         g_out.clear();
@@ -589,6 +698,8 @@ void drain() {
 void step() {
     const ps2::PhaseScope phase(ps2::kPhaseIpu);
     if (g_busy && g_decoding) {
+        const auto start = std::chrono::steady_clock::now();
+        const int type = static_cast<int>(g_command >> 28);
         try {
             g_starved = !run_command();
             if (!g_starved) g_decoding = false;
@@ -598,6 +709,7 @@ void step() {
             g_decoding = false;
             g_busy = false;
         }
+        g_win.us[type] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
     }
     drain();
     if (g_busy && !g_decoding && g_out.empty()) {
@@ -661,6 +773,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
         g_ctrl &= ~(kEcd | kScd);
         g_starved = false;
         ++g_commands[v >> 28];
+        ++g_win.commands[v >> 28];
         g_command = v;
         g_last = static_cast<int>(v >> 28);
         g_busy = g_decoding = g_interrupt = true;
@@ -714,6 +827,28 @@ void read_fifo(std::uint8_t *qword) {
 }
 
 void dma_started(int) { step(); }
+
+void report() {
+    static const char *const kName[16] = {"BCLR", "IDEC", "BDEC", "VDEC", "FDEC", "SETIQ", "SETVQ", "CSC", "PACK", "SETTH", "A", "B", "C", "D", "E", "F"};
+    std::string line;
+    char part[128];
+    for (int i = 0; i < 16; ++i) {
+        if (!g_win.commands[i] && !g_win.us[i]) continue;
+        std::snprintf(part, sizeof part, "%s%s %llu x %.1f ms", line.empty() ? "" : ", ", kName[i], static_cast<unsigned long long>(g_win.commands[i]),
+                      static_cast<double>(g_win.us[i]) / 1000.0);
+        line += part;
+        if (g_win.macroblocks[i]) {
+            std::snprintf(part, sizeof part, " (%llu macroblocks, %.0f us each)", static_cast<unsigned long long>(g_win.macroblocks[i]),
+                          static_cast<double>(g_win.us[i]) / static_cast<double>(g_win.macroblocks[i]));
+            line += part;
+        }
+    }
+    if (line.empty()) return;
+    std::fprintf(stderr, "[ipu] last 30 s: %s; waited for input %llu times, in %.1f MB, out %.1f MB\n", line.c_str(),
+                 static_cast<unsigned long long>(g_win.stalls), static_cast<double>(g_win.in_qwords) * 16.0 / 1048576.0,
+                 static_cast<double>(g_win.out_qwords) * 16.0 / 1048576.0);
+    g_win = {};
+}
 
 void stats() {
     std::fprintf(stderr, "[ipu] commands:");

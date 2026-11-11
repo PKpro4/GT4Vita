@@ -197,6 +197,14 @@ void vblank() {
     if (g_options.trace_iop_modules && g_frames % 25 == 0) std::fprintf(stderr, "[frame] %llu prims %llu\n", static_cast<unsigned long long>(g_frames), static_cast<unsigned long long>(gs::primitives_drawn()));
     if (!g_options.frames_dir.empty() && g_options.frame_every && g_frames % g_options.frame_every == 0) dump_frame();
     hash_state();
+    {
+        static auto reported = std::chrono::steady_clock::now();
+        const auto t = std::chrono::steady_clock::now();
+        if (t - reported >= std::chrono::seconds(30)) {
+            reported = t;
+            ipu::report();
+        }
+    }
     hw::vblank_start();
     iop::vblank(true);
     schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
@@ -422,6 +430,7 @@ bool load_elf(const std::string &path, std::uint32_t &entry) {
 }
 
 void sync_iop() {
+    const PhaseScope phase(kPhaseIop);
     const std::uint64_t t = now();
     if (t > g_iop_synced) {
         iop::run(t - g_iop_synced);
