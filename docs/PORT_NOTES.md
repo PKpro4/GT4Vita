@@ -930,6 +930,41 @@ Changes for test 16:
   - `shader N built in X ms`: one line per shader build.
   - `slow frame`: any frame over 3 s, with where the render thread's time went.
 
+### Hardware test 18 (2026-11-11): eboot ef915c97… (no crash; race 0.9–1.0 fps)
+
+- No crash. Shader builds take 5–15 ms each now (cached); one shader took 566 ms. One
+  slow frame (3.1 s, 1.6 s of it texture decodes). The 8 s stalls of test 17 were first
+  builds of shaders.
+- Menus run at about 4 fps, limited by emulation (emu idle 0 %, gs idle 60–80 %). The
+  race is limited by the render thread (gs idle 0 %, emu idle 82 %).
+- Race interval (about 32 frames): draw 14.9 s (decode 4.6 s, GL calls 2.1 s), upload
+  2.7 s (all "RAM changed"), download 8.8 s. CLUT downloads 2,304 (6.0 s). Texture
+  downloads 2,290, now "PSMT8 mid-page" (odd TBW is fixed).
+- The CLUT downloads come from a target at bp 16064 (bw 10): GT4 draws a 64x32 sprite of
+  an 8-bit texture there (each time another one), loads a CLUT from it, then draws with
+  that CLUT. 8x32 PSMT8 textures in the same pages (tbp 16100) are decoded about 1,000
+  times per interval. Some CLUT downloads came from a page next to the CLUT (the CLUT
+  range was rounded to whole pages).
+- The car screen (about 1.5 fps): target copies take 8.9 s of a 20.8 s draw. Six
+  partial write masks (FBFFFFFF … 7FFFFFFF) write one alpha bit each, 480 times each per
+  interval.
+- Texture decodes: Z24 640x448 at tbp 0 and 2240 (a texture reads a Z buffer) take
+  1.2 s per interval; PSMT8H 640x224 0.36 s.
+
+### Changes for test 19 (2026-11-11; eboot 14845365…; no PC checks)
+
+- **CLUT loads read back only the CLUT's blocks** (4 blocks for a 32-bit 256-entry CLUT,
+  2 for 16-bit, 1 for 16 entries), not whole pages.
+- **Small draws into CLUT pages run on the CPU** (`draw_on_cpu`, `raster.cpp`): a page is
+  marked when a CLUT load had to wait for GL there. Primitives touching marked pages run
+  on the CPU rasterizer when they cover at most 16,384 pixels, use no depth, draw a
+  colour format and do not read their own frame. RAM then has the pixels at once and
+  the CLUT load needs no GPU wait. A draw the CPU does not take clears the pages it
+  touches (they go back to GL). Targets do not get marked pages from RAM until GL draws
+  or samples there (`upload_needed` holds them); the shown frame is never marked.
+- New log lines: `draws on the CPU since last`, `uploads by target since last`,
+  `partial-mask batches since last` (what the car screen's copies draw).
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

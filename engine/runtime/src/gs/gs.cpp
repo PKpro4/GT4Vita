@@ -391,7 +391,13 @@ void load_clut(std::uint64_t tex0) {
         std::uint32_t first, end;
         const std::uint32_t cformat = cpsm == 0 ? PSMCT32 : cpsm;
         if (csm) hw::range(cbp, texclut & 0x3Fu, cformat, ((texclut >> 6) & 0x3Fu) * 16, (texclut >> 12) & 0x3FFu, entries, 1, first, end);
-        else hw::range(cbp, 1, cformat, 0, 0, eight ? 16 : 8, eight ? 16 : 2, first, end);
+        else {
+            // Exactly the CLUT's blocks (16x16 32-bit: blocks 0-3; 16-bit: 0-1; 4-bit: block
+            // 0), not whole pages: a CLUT just before a target's page is not that page.
+            const std::uint32_t blocks = !eight ? 1u : (cformat == PSMCT32 || cformat == PSMCT24) ? 4u : 2u;
+            first = std::min(cbp * 256u, kMemorySize);
+            end = std::min((cbp + blocks) * 256u, kMemorySize);
+        }
         hw::before_read(first, end, hw::kReadClut);
     }
     for (std::uint32_t i = 0; i < entries; ++i) {
@@ -816,7 +822,10 @@ void kick(bool draw) {
     if (s.count < needed) return;
     if (draw) {
         if (hw::on()) {
-            if (draws()) hw::draw(s, s.queue, needed);
+            if (draws()) {
+                if (hw::draw_on_cpu(s, s.queue, needed)) raster::draw(s, s.queue, needed);
+                else hw::draw(s, s.queue, needed);
+            }
         } else if (cpu_raster() && draws()) {
             raster::draw(s, s.queue, needed);
         }

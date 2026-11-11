@@ -19,6 +19,9 @@ bool on();
 void init();
 
 void draw(const State &s, const Vertex *v, int count);
+// True when this primitive is for the CPU rasterizer (small draws into pages whose CLUTs
+// the game loads right after drawing them); RAM is made ready for it.
+bool draw_on_cpu(const State &s, const Vertex *v, int count);
 
 // The CPU is about to read GS memory bytes [first, end): targets drawn there since their
 // last download are downloaded first.
@@ -46,6 +49,7 @@ void stats();
 inline bool on() { return false; }
 inline void init() {}
 inline void draw(const State &, const Vertex *, int) {}
+inline bool draw_on_cpu(const State &, const Vertex *, int) { return false; }
 enum ReadWhy { kReadTransfer, kReadClut, kReadDisplay, kReadAll };
 inline void before_read(std::uint32_t, std::uint32_t, int = kReadAll) {}
 inline void before_write(std::uint32_t, std::uint32_t) {}

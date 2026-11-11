@@ -56,9 +56,9 @@ void gpu_wait() {
 }
 
 // Why targets went to RAM, for the stats line: count, pixels, microseconds.
-enum DownloadWhy { kWhyTransfer, kWhyClut, kWhyDisplay, kWhyAll, kWhyWrite, kWhyTexture, kWhyOverlap, kWhyGrow, kWhyEvict, kWhyCount };
+enum DownloadWhy { kWhyTransfer, kWhyClut, kWhyDisplay, kWhyAll, kWhyWrite, kWhyTexture, kWhyOverlap, kWhyGrow, kWhyEvict, kWhyCpuDraw, kWhyCount };
 static_assert(static_cast<int>(kWhyTransfer) == static_cast<int>(kReadTransfer) && static_cast<int>(kWhyAll) == static_cast<int>(kReadAll), "ReadWhy values index DownloadWhy");
-const char *const kWhyName[kWhyCount] = {"transfer read", "CLUT", "display", "all memory", "CPU write", "texture", "overlap", "grow", "evict"};
+const char *const kWhyName[kWhyCount] = {"transfer read", "CLUT", "display", "all memory", "CPU write", "texture", "overlap", "grow", "evict", "CPU draw"};
 struct WhyCount {
     std::uint64_t n, px, us;
 } g_why[kWhyCount]{}, g_why_shown[kWhyCount]{};
@@ -67,6 +67,7 @@ struct WhyCount {
 enum UploadWhy { kUpNew, kUpGrow, kUpChanged, kUpCount };
 const char *const kUpName[kUpCount] = {"new target", "grown", "RAM changed"};
 WhyCount g_up_why[kUpCount]{}, g_up_shown[kUpCount]{};
+std::unordered_map<std::string, WhyCount> g_up_by;  // uploads of RAM changes, by target
 
 struct Counters {
     std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped;
@@ -92,6 +93,34 @@ std::uint32_t g_gen[kPages];
 std::uint32_t g_clock = 1;
 std::vector<Span> g_written;  // CPU writes not yet applied to targets and textures
 std::vector<Span> g_depth;    // Z buffers the GPU wrote: depth stays on the GPU, RAM never sees it
+
+// GS memory pages whose small draws run on the CPU (raster.cpp) instead of GL. GT4 draws
+// CLUTs with the GS and loads them right away (about 70 a race frame, test 18); from GL
+// each load waits for the GPU. Drawn on the CPU, the bytes are in RAM at once. A page is
+// marked when a CLUT load had to wait for GL there, and cleared when a draw the CPU does
+// not take lands on it. Targets get these pages from RAM only when GL draws or reads there.
+std::uint8_t g_cpu_page[kPages];
+std::uint32_t g_cpu_pages = 0;  // pages marked
+struct CpuCount {
+    std::uint64_t draws, px, refused;
+} g_cpu{}, g_cpu_shown{};
+
+bool cpu_hit(std::uint32_t first, std::uint32_t end) {
+    if (!g_cpu_pages || first >= end) return false;
+    for (std::uint32_t p = first / kPage; p <= (end - 1) / kPage && p < kPages; ++p)
+        if (g_cpu_page[p]) return true;
+    return false;
+}
+
+void cpu_mark(std::uint32_t first, std::uint32_t end, bool on) {
+    if (first >= end || (!on && !g_cpu_pages)) return;
+    for (std::uint32_t p = first / kPage; p <= (end - 1) / kPage && p < kPages; ++p)
+        if (g_cpu_page[p] != (on ? 1 : 0)) {
+            g_cpu_page[p] = on ? 1 : 0;
+            if (on) ++g_cpu_pages;
+            else --g_cpu_pages;
+        }
+}
 
 void check_depth(Span s, const char *what) {
     for (const Span &d : g_depth)
@@ -242,6 +271,7 @@ std::unordered_map<std::uint32_t, std::uint64_t> g_fetch_why;
 // Partial FBMSK values (psm in the top bits) and CLUT reads that had to wait for a target,
 // by what was last drawn into that target, for the stats lines.
 std::unordered_map<std::uint64_t, std::uint64_t> g_partial_masks;
+std::unordered_map<std::string, std::uint64_t> g_partial_draws;  // what the partial-mask batches draw
 std::unordered_map<std::string, std::uint64_t> g_clut_from;
 struct DecodeCount {
     std::uint64_t n, us;
@@ -881,6 +911,11 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     const Timed timed_why(g_up_why[why].us);
     ++g_up_why[why].n;
     g_up_why[why].px += static_cast<std::uint64_t>(x1 - x0) * (y1 - y0);
+    char by[64];
+    std::snprintf(by, sizeof by, "%sbp %u bw %u psm %02X h %u", why == kUpNew ? "new " : why == kUpGrow ? "grown " : "", t.bp, t.bw, t.psm, t.h);
+    WhyCount &bc = g_up_by[by];
+    ++bc.n;
+    bc.px += static_cast<std::uint64_t>(x1 - x0) * (y1 - y0);
     const std::uint32_t w = x1 - x0;
     glBindTexture(GL_TEXTURE_2D, t.tex);
 #ifdef __vita__
@@ -936,6 +971,25 @@ void upload_needed(Target &t) {
     if (!t.need) return;
     std::uint32_t pw, ph;
     page_dims(t.psm, pw, ph);
+    // Pages the CPU draws in stay needed but are not sent (see g_cpu_page).
+    std::uint64_t held[64] = {};
+    bool holding = false;
+    if (g_cpu_pages) {
+        const std::uint32_t per_row = pages_per_row(t), base = t.bp * 256;
+        for (std::uint32_t r = 0; r < 64; ++r) {
+            if (!(t.need >> r & 1)) continue;
+            for (std::uint32_t c = 0; c < 64; ++c) {
+                if (!(t.need_cols[r] >> c & 1)) continue;
+                const std::uint64_t at = base + static_cast<std::uint64_t>(r * per_row + c) * kPage;
+                if (at < kMemorySize && cpu_hit(static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(std::min<std::uint64_t>(at + kPage, kMemorySize)))) {
+                    held[r] |= 1ull << c;
+                    holding = true;
+                }
+            }
+            t.need_cols[r] &= ~held[r];
+            if (!t.need_cols[r]) t.need &= ~(1ull << r);
+        }
+    }
     for (std::uint32_t r = 0; r < 64;) {
         if (!(t.need >> r & 1)) {
             ++r;
@@ -958,6 +1012,12 @@ void upload_needed(Target &t) {
         r = e;
     }
     forget_needed(t);
+    if (holding)
+        for (std::uint32_t r = 0; r < 64; ++r)
+            if (held[r]) {
+                t.need_cols[r] = held[r];
+                t.need |= 1ull << r;
+            }
 }
 
 // Hands the dirty pages among `want` to RAM (all of them by default).
@@ -1487,6 +1547,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         ++g_texture_why[why][s.tpsm & 63];
         download(t, kWhyTexture, pages);
     }
+    if (direct || remap) cpu_mark(span.first, span.end, false);  // GL reads these pages: they go to GL again
     if (direct) {
         Target &t = *direct;
         upload_needed(t);
@@ -1775,7 +1836,14 @@ void run(Batch &b) {
     if (fetch || date)
         ++g_fetch_why[(partial ? 0x1000u : 0u) | (blend.fetch ? 0x2000u : 0u) | ((s.abe && s.pabe) ? 0x4000u : 0u) | (date ? 0x8000u : 0u) |
                       (s.abe ? (s.a << 6 | s.b << 4 | s.c << 2 | s.d) : 0xFFu) | (blend.fetch && s.c == 1 && ct24 ? 0x100u : 0u)];
-    if (partial) ++g_partial_masks[static_cast<std::uint64_t>(s.fpsm) << 32 | s.fbmsk];
+    if (partial) {
+        ++g_partial_masks[static_cast<std::uint64_t>(s.fpsm) << 32 | s.fbmsk];
+        char key[160];
+        std::snprintf(key, sizeof key, "fb bp %u bw %u, %dx%d, tme %u tbp %u psm %02X, abe %u, ate %u atst %u aref %u", s.fbp, s.fbw,
+                      static_cast<int>(b.maxx - b.minx), static_cast<int>(b.maxy - b.miny), s.tme, s.tme ? s.tbp : 0u, s.tme ? s.tpsm : 0u, s.abe, s.ate,
+                      s.atst, s.aref);
+        ++g_partial_draws[key];
+    }
     if (!s.colclamp && s.abe && !fetch) warn("COLCLAMP off with fixed-function blending (clamped instead of wrapped)");
 
     std::uint32_t common = 0;
@@ -2054,14 +2122,17 @@ void flush() {
     g_batch.v.clear();
 }
 
+void update_setup(const State &st) {
+    if (g_setup_generation == g_generation) return;
+    g_generation = g_setup_generation;
+    const Setup s = make_setup(st);
+    if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0) flush();
+    g_setup = s;
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     if (!ensure()) return;
-    if (g_setup_generation != g_generation) {
-        g_generation = g_setup_generation;
-        const Setup s = make_setup(st);
-        if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0) flush();
-        g_setup = s;
-    }
+    update_setup(st);
     if (!g_valid) return;
     Batch &b = g_batch;
     if (!b.open) {
@@ -2125,6 +2196,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
                 char key[192];
                 std::snprintf(key, sizeof key, "clut page %u in bp %u bw %u psm %02X h %u, last %s", first / kPage, t->bp, t->bw, t->psm, t->h, t->drew);
                 ++g_clut_from[key];
+                cpu_mark(first, end, true);  // draws there go to the CPU from now on
             }
             download(*t, why, pages_in(*t, first, end));
         }
@@ -2134,6 +2206,59 @@ void before_write(std::uint32_t first, std::uint32_t end) {
     if (!g_ready) return;
     before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
+}
+
+bool draw_on_cpu(const State &st, const Vertex *v, int count) {
+    if (!g_cpu_pages || !g_ready || g_broken) return false;
+    update_setup(st);
+    if (!g_valid) return false;
+    const Setup &s = g_setup;
+    const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
+    const int n = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : 3;
+    if (prim == 7 || count < n) return false;
+    float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+    std::uint32_t minu = ~0u, minv = ~0u, maxu = 0, maxv = 0;
+    for (int i = 0; i < n; ++i) {
+        const float x = (static_cast<float>(v[i].x) - g_ofx) / 16.0f, y = (static_cast<float>(v[i].y) - g_ofy) / 16.0f;
+        minx = std::min(minx, x), maxx = std::max(maxx, x);
+        miny = std::min(miny, y), maxy = std::max(maxy, y);
+        minu = std::min(minu, v[i].u), maxu = std::max(maxu, v[i].u);
+        minv = std::min(minv, v[i].v), maxv = std::max(maxv, v[i].v);
+    }
+    const int x0 = std::max(static_cast<int>(s.scax0), static_cast<int>(std::floor(minx)));
+    const int y0 = std::max(static_cast<int>(s.scay0), static_cast<int>(std::floor(miny)));
+    const int x1 = std::min(static_cast<int>(s.scax1), static_cast<int>(std::ceil(maxx)));
+    const int y1 = std::min(static_cast<int>(s.scay1), static_cast<int>(std::ceil(maxy)));
+    if (x0 > x1 || y0 > y1 || x1 >= 2048 || y1 >= 2048) return false;
+    std::uint32_t first, end;
+    range(s.fbp, s.fbw, s.fpsm, static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0), static_cast<std::uint32_t>(x1 - x0 + 1),
+          static_cast<std::uint32_t>(y1 - y0 + 1), first, end);
+    if (!cpu_hit(first, end)) return false;
+    const std::uint64_t px = static_cast<std::uint64_t>(x1 - x0 + 1) * static_cast<std::uint64_t>(y1 - y0 + 1);
+    bool ok = px <= 16384 && (!s.zte || (s.ztst == 1 && s.zmsk)) &&
+              (s.fpsm == PSMCT32 || s.fpsm == PSMCT24 || s.fpsm == PSMCT16 || s.fpsm == PSMCT16S);
+    std::uint32_t tfirst = 0, tend = 0;
+    if (ok && s.tme) {
+        // The texels the draw reads: its U/V box when given in texels and inside the texture.
+        const std::uint32_t tw = 1u << s.tw, th = 1u << s.th;
+        std::uint32_t u0 = 0, v0 = 0, u1 = tw, v1 = th;
+        if (s.fst && maxu / 16 < tw && maxv / 16 < th) u0 = minu / 16, v0 = minv / 16, u1 = maxu / 16 + 2, v1 = maxv / 16 + 2;
+        u1 = std::min(u1, tw), v1 = std::min(v1, th);
+        range(s.tbp, s.tbw, s.tpsm, u0, v0, u1 - u0, v1 - v0, tfirst, tend);
+        ok = !(tfirst < end && first < tend);  // a draw reading its own frame stays on GL
+    }
+    if (!ok) {
+        cpu_mark(first, end, false);
+        ++g_cpu.refused;
+        return false;
+    }
+    before_read(first, end, kWhyCpuDraw);
+    if (s.tme) before_read(tfirst, tend, kWhyCpuDraw);
+    g_written.push_back({first, end});
+    cpu_mark(first, end, true);
+    ++g_cpu.draws;
+    g_cpu.px += px;
+    return true;
 }
 
 // A frame slower than 3 s says where the render thread's time went (shader builds stall the Vita).
@@ -2185,6 +2310,11 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     std::uint32_t h = ((static_cast<std::uint32_t>(disp >> 44) & 0x7FFu) + 1) / magv;
     if ((r.smode2 & 3u) == 3u) h /= 2;  // field mode: each buffer line shows twice
     if (!fbw || !w || !h || w > 2048 || h > 2048 || storage(psm) == ~0u) return true;
+    {
+        std::uint32_t first, end;
+        range(fbp * 32, fbw, storage(psm), 0, 0, fbw * 64, dby + h, first, end);
+        cpu_mark(first, end, false);  // the shown frame comes from GL
+    }
     Target *t = find_target(fbp * 32, fbw, storage(psm), dby + h);
     if (!t) return true;
     // 4:3 picture, centred.
@@ -2223,6 +2353,8 @@ void reset() {
     g_batch.v.clear();
     g_written.clear();
     g_depth.clear();
+    std::fill(std::begin(g_cpu_page), std::end(g_cpu_page), std::uint8_t{0});
+    g_cpu_pages = 0;
     if (!g_ready) return;
     for (auto &t : g_targets) glDeleteTextures(1, &t->tex);
     g_targets.clear();
@@ -2273,6 +2405,24 @@ void stats() {
         g_up_shown[i] = n;
     }
     if (!up.empty()) std::fprintf(stderr, "[hw] uploads since last: %s\n", up.c_str());
+    if (!g_up_by.empty()) {
+        std::vector<std::pair<std::string, WhyCount>> v(g_up_by.begin(), g_up_by.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.n > b.second.n; });
+        std::string line;
+        for (std::size_t i = 0; i < v.size() && i < 6; ++i) {
+            char part[128];
+            std::snprintf(part, sizeof part, "%s%llu x %s (%.2f Mpx)", line.empty() ? "" : "; ", static_cast<unsigned long long>(v[i].second.n), v[i].first.c_str(),
+                          v[i].second.px / 1e6);
+            line += part;
+        }
+        std::fprintf(stderr, "[hw] uploads by target since last: %s\n", line.c_str());
+        g_up_by.clear();
+    }
+    if (g_cpu.draws != g_cpu_shown.draws || g_cpu.refused != g_cpu_shown.refused)
+        std::fprintf(stderr, "[hw] draws on the CPU since last: %llu (%.2f Mpx), %llu left to GL; %u pages marked\n",
+                     static_cast<unsigned long long>(g_cpu.draws - g_cpu_shown.draws), (g_cpu.px - g_cpu_shown.px) / 1e6,
+                     static_cast<unsigned long long>(g_cpu.refused - g_cpu_shown.refused), g_cpu_pages);
+    g_cpu_shown = g_cpu;
     if (!g_decoded.empty()) {
         std::vector<std::pair<std::uint64_t, DecodeCount>> v(g_decoded.begin(), g_decoded.end());
         std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.us > b.second.us; });
@@ -2330,6 +2480,14 @@ void stats() {
         }
         std::fprintf(stderr, "[hw] partial write masks since last: %s\n", line.c_str());
         g_partial_masks.clear();
+    }
+    if (!g_partial_draws.empty()) {
+        std::vector<std::pair<std::string, std::uint64_t>> v(g_partial_draws.begin(), g_partial_draws.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::string line;
+        for (std::size_t i = 0; i < v.size() && i < 6; ++i) line += (line.empty() ? "" : "; ") + std::to_string(v[i].second) + " x " + v[i].first;
+        std::fprintf(stderr, "[hw] partial-mask batches since last: %s\n", line.c_str());
+        g_partial_draws.clear();
     }
     if (!g_clut_from.empty()) {
         std::vector<std::pair<std::string, std::uint64_t>> v(g_clut_from.begin(), g_clut_from.end());
