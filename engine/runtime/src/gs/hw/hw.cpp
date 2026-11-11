@@ -63,6 +63,11 @@ struct WhyCount {
     std::uint64_t n, px, us;
 } g_why[kWhyCount]{}, g_why_shown[kWhyCount]{};
 
+// Why RAM went to targets, for the stats line.
+enum UploadWhy { kUpNew, kUpGrow, kUpChanged, kUpCount };
+const char *const kUpName[kUpCount] = {"new target", "grown", "RAM changed"};
+WhyCount g_up_why[kUpCount]{}, g_up_shown[kUpCount]{};
+
 struct Counters {
     std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped;
 } g_count{};
@@ -164,6 +169,7 @@ struct Target {
     std::uint64_t need = 0;  // rows of pages holding a page RAM changed since GL had it (sent before GL uses the target)
     std::uint64_t need_cols[64] = {};
     bool stale = false;      // new: filled from RAM by find_target
+    char drew[96] = {};      // the last draw into it, for the CLUT stats line
     std::uint32_t zbp = ~0u; // Z buffer last drawn with (depth lives with the target, as in vitaGL)
     std::uint64_t used = 0;
 };
@@ -230,6 +236,17 @@ struct Overlap {
     std::uint64_t n;
 };
 std::vector<Overlap> g_overlaps;
+// Batches that read their own frame, for the stats line: by blend equation (a b c d, 3 = not
+// blended), with why (partial FBMSK, blend, PABE, DATE only) in the top bits.
+std::unordered_map<std::uint32_t, std::uint64_t> g_fetch_why;
+// Partial FBMSK values (psm in the top bits) and CLUT reads that had to wait for a target,
+// by what was last drawn into that target, for the stats lines.
+std::unordered_map<std::uint64_t, std::uint64_t> g_partial_masks;
+std::unordered_map<std::string, std::uint64_t> g_clut_from;
+struct DecodeCount {
+    std::uint64_t n, us;
+};
+std::unordered_map<std::uint64_t, DecodeCount> g_decoded;  // texture decodes by tbp, psm, size, first time
 
 struct TexKey {
     std::uint32_t tbp, tbw, psm, tw, th, cpsm, csa, clut, ta0, ta1, aem;
@@ -765,7 +782,12 @@ const Program *program(std::uint32_t bits) {
     Program p;
     const auto started = std::chrono::steady_clock::now();
     p.id = link(kPrecision + kVertexShader, defs + kFragmentShader, {"a_pos", "a_color", "a_tex"});
-    g_compile_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    g_compile_ms += took;
+    std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u fetch %u date %u atst %u wrap %u %u)\n",
+                 static_cast<unsigned long long>(g_programs.size() + 1), took,
+                 p.id ? "" : " FAILED", bits, bits & kTex ? 1u : 0u, (bits >> kTfxShift) & 3u, bits & kPalette ? 1u : 0u, bits & kRemap ? 1u : 0u, bits & kFetch ? 1u : 0u,
+                 (bits >> kDateShift) & 3u, (bits >> kAtstShift) & 7u, (bits >> kWrapSShift) & 3u, (bits >> kWrapTShift) & 3u);
     if (p.id) {
         glUseProgram(p.id);
         glUniform1i(glGetUniformLocation(p.id, "u_tex"), 0);
@@ -851,11 +873,14 @@ void texture_params(GLenum filter, GLenum wrap_s, GLenum wrap_t) {
 // ---------------------------------------------------------------- targets
 
 // Sends GL the pixels x0..x1, y0..y1 (exclusive ends) of t from RAM.
-void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) {
+void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1, int why) {
     const Timed timed(g_us.upload);
     x1 = std::min(x1, t.w);
     y1 = std::min(y1, t.h);
     if (x0 >= x1 || y0 >= y1) return;
+    const Timed timed_why(g_up_why[why].us);
+    ++g_up_why[why].n;
+    g_up_why[why].px += static_cast<std::uint64_t>(x1 - x0) * (y1 - y0);
     const std::uint32_t w = x1 - x0;
     glBindTexture(GL_TEXTURE_2D, t.tex);
 #ifdef __vita__
@@ -927,7 +952,7 @@ void upload_needed(Target &t) {
             }
             std::uint32_t ce = c;
             while (ce < 64 && (cols >> ce & 1)) ++ce;
-            upload(t, c * pw, r * ph, ce * pw, e * ph);
+            upload(t, c * pw, r * ph, ce * pw, e * ph, kUpChanged);
             c = ce;
         }
         r = e;
@@ -1185,11 +1210,11 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
         ++it->n;
     }
     if (found->stale) {
-        upload(*found, 0, 0, found->w, found->h);
+        upload(*found, 0, 0, found->w, found->h, kUpNew);
         found->stale = false;
         forget_needed(*found);
     } else {
-        if (grown_from) upload(*found, 0, grown_from, found->w, found->h);
+        if (grown_from) upload(*found, 0, grown_from, found->w, found->h, kUpGrow);
         upload_needed(*found);
     }
     found->used = ++g_use_clock;
@@ -1450,7 +1475,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         }
         // GT4 draws PSMT8 textures into 32-bit targets (about 140 a race frame): the shader
         // reads their indices where GL drew them instead of waiting for a download.
-        if (palette && !remap && s.tpsm == PSMT8 && t.psm == PSMCT32 && s.tbw >= 2 && !(s.tbw & 1) && s.tbp >= t.bp && (s.tbp - t.bp) % 32 == 0 &&
+        if (palette && !remap && s.tpsm == PSMT8 && t.psm == PSMCT32 && s.tbp >= t.bp && (s.tbp - t.bp) % 32 == 0 &&
             span.first >= t.span.first && span.end <= t.span.end) {
             remap = &t;
             continue;
@@ -1458,7 +1483,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         // Why GL's pixels could not be sampled where they are, for the stats line.
         int why = storage(s.tpsm) != t.psm ? 0 : is16(t.psm) ? 1 : s.tbw != t.bw ? 2 : s.tbp < t.bp ? 3 : (s.tbp - t.bp) % (32 * t.bw) ? 4 : !same ? 5 : 6;
         if (s.tpsm == PSMT8 && t.psm == PSMCT32)
-            why = !palette ? 7 : (s.tbw < 2 || (s.tbw & 1)) ? 8 : s.tbp < t.bp ? 9 : (s.tbp - t.bp) % 32 ? 10 : (span.first < t.span.first || span.end > t.span.end) ? 11 : 12;
+            why = !palette ? 7 : s.tbp < t.bp ? 9 : (s.tbp - t.bp) % 32 ? 10 : (span.first < t.span.first || span.end > t.span.end) ? 11 : 12;
         ++g_texture_why[why][s.tpsm & 63];
         download(t, kWhyTexture, pages);
     }
@@ -1494,7 +1519,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             out.norm_h = 1.0f / static_cast<float>(g_scratch_h[1]);
         }
         out.rp[0] = static_cast<float>((s.tbp - t.bp) / 32);
-        out.rp[1] = static_cast<float>(s.tbw / 2);
+        out.rp[1] = static_cast<float>(std::max<std::uint32_t>(1, s.tbw / 2));  // pages per row, as page_address counts them
         out.rp[2] = static_cast<float>(t.bw);
         out.palette = true;
         out.palette_row = palette_row(s);
@@ -1518,6 +1543,10 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             e.stamp = g_clock;
             ++g_count.decode_same;
         } else {
+            const auto decode_start = std::chrono::steady_clock::now();
+            const std::uint64_t decode_key = static_cast<std::uint64_t>(s.tbp) | static_cast<std::uint64_t>(s.tpsm) << 14 | static_cast<std::uint64_t>(kw) << 20 |
+                                             static_cast<std::uint64_t>(kh) << 32 | static_cast<std::uint64_t>(e.tex ? 0 : 1) << 44 |
+                                             static_cast<std::uint64_t>(palette ? 1 : 0) << 45;
             e.fingerprinted = cheap;
             e.fingerprint = print;
             g_pixels.resize(static_cast<std::size_t>(kw) * kh);
@@ -1547,6 +1576,9 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             e.stamp = g_clock;
             ++g_count.decodes;
             g_count.decode_px += static_cast<std::uint64_t>(kw) * kh;
+            DecodeCount &dc = g_decoded[decode_key];
+            ++dc.n;
+            dc.us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - decode_start).count());
         }
     }
     out.tex = e.tex;
@@ -1740,6 +1772,10 @@ void run(Batch &b) {
     const std::uint32_t date = s.date && !(ct24 && s.datm) ? (s.datm ? 2u : 1u) : 0u;
     const Blend blend = s.abe ? map_blend(s, ct24) : Blend{};
     const bool fetch = partial || blend.fetch || (s.abe && s.pabe);
+    if (fetch || date)
+        ++g_fetch_why[(partial ? 0x1000u : 0u) | (blend.fetch ? 0x2000u : 0u) | ((s.abe && s.pabe) ? 0x4000u : 0u) | (date ? 0x8000u : 0u) |
+                      (s.abe ? (s.a << 6 | s.b << 4 | s.c << 2 | s.d) : 0xFFu) | (blend.fetch && s.c == 1 && ct24 ? 0x100u : 0u)];
+    if (partial) ++g_partial_masks[static_cast<std::uint64_t>(s.fpsm) << 32 | s.fbmsk];
     if (!s.colclamp && s.abe && !fetch) warn("COLCLAMP off with fixed-function blending (clamped instead of wrapped)");
 
     std::uint32_t common = 0;
@@ -1952,6 +1988,8 @@ void run(Batch &b) {
             mark_dirty(*t, static_cast<std::uint32_t>(std::max(x0, 0)), static_cast<std::uint32_t>(std::max(y0, 0)), static_cast<std::uint32_t>(x1),
                        static_cast<std::uint32_t>(y1));
             read_copy_drawn(t, x0, y0, x1 + 1, y1 + 1);
+            std::snprintf(t->drew, sizeof t->drew, "%dx%d at %d,%d tme %u tbp %u psm %02X abe %u", x1 - x0 + 1, y1 - y0 + 1, x0, y0, s.tme, s.tme ? s.tbp : 0u,
+                          s.tme ? s.tpsm : 0u, s.abe);
         }
     }
     ++g_count.batches;
@@ -2082,7 +2120,14 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
     flush();
     apply_written();
     for (auto &t : g_targets)
-        if (t->dirty && t->span.hits(first, end)) download(*t, why, pages_in(*t, first, end));
+        if (t->dirty && t->span.hits(first, end)) {
+            if (why == kWhyClut && dirty_in(*t, pages_in(*t, first, end))) {
+                char key[192];
+                std::snprintf(key, sizeof key, "clut page %u in bp %u bw %u psm %02X h %u, last %s", first / kPage, t->bp, t->bw, t->psm, t->h, t->drew);
+                ++g_clut_from[key];
+            }
+            download(*t, why, pages_in(*t, first, end));
+        }
 }
 
 void before_write(std::uint32_t first, std::uint32_t end) {
@@ -2091,8 +2136,33 @@ void before_write(std::uint32_t first, std::uint32_t end) {
     if (first < end) g_written.push_back({first, end});
 }
 
+// A frame slower than 3 s says where the render thread's time went (shader builds stall the Vita).
+struct FrameMark {
+    Times us;
+    double compile_ms;
+    std::uint64_t programs, downloads, uploads, decodes;
+    std::chrono::steady_clock::time_point at;
+    bool set;
+} g_frame_mark{};
+
+void note_slow_frame() {
+    const auto now = std::chrono::steady_clock::now();
+    const FrameMark &m = g_frame_mark;
+    const double ms = std::chrono::duration<double, std::milli>(now - m.at).count();
+    if (m.set && ms > 3000.0)
+        std::fprintf(stderr,
+                     "[hw] slow frame: %.0f ms; render thread draw %.0f (texture decode %.0f, copies %.0f), upload %.0f, download %.0f; %llu shaders built (%.0f ms), "
+                     "%llu downloads, %llu uploads, %llu texture decodes (the rest is the game itself)\n",
+                     ms, (g_us.draw - m.us.draw) / 1e3, (g_us.decode - m.us.decode) / 1e3, (g_us.copy - m.us.copy) / 1e3, (g_us.upload - m.us.upload) / 1e3,
+                     (g_us.download - m.us.download) / 1e3, static_cast<unsigned long long>(g_programs.size() - m.programs), g_compile_ms - m.compile_ms,
+                     static_cast<unsigned long long>(g_count.downloads - m.downloads), static_cast<unsigned long long>(g_count.uploads - m.uploads),
+                     static_cast<unsigned long long>(g_count.decodes - m.decodes));
+    g_frame_mark = {g_us, g_compile_ms, g_programs.size(), g_count.downloads, g_count.uploads, g_count.decodes, now, true};
+}
+
 bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     if (!ensure()) return false;
+    note_slow_frame();
     const Timed timed(g_us.present);
     flush();
     apply_written();
@@ -2192,9 +2262,35 @@ void stats() {
         g_why_shown[i] = n;
     }
     if (!why.empty()) std::fprintf(stderr, "[hw] downloads since last: %s\n", why.c_str());
+    std::string up;
+    for (int i = 0; i < kUpCount; ++i) {
+        const WhyCount &n = g_up_why[i], &o = g_up_shown[i];
+        if (n.n == o.n) continue;
+        char part[96];
+        std::snprintf(part, sizeof part, "%s%s %llu (%.1f Mpx, %.0f ms)", up.empty() ? "" : ", ", kUpName[i], static_cast<unsigned long long>(n.n - o.n),
+                      (n.px - o.px) / 1e6, (n.us - o.us) / 1e3);
+        up += part;
+        g_up_shown[i] = n;
+    }
+    if (!up.empty()) std::fprintf(stderr, "[hw] uploads since last: %s\n", up.c_str());
+    if (!g_decoded.empty()) {
+        std::vector<std::pair<std::uint64_t, DecodeCount>> v(g_decoded.begin(), g_decoded.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.us > b.second.us; });
+        std::string line;
+        for (std::size_t i = 0; i < v.size() && i < 8; ++i) {
+            const std::uint64_t k = v[i].first;
+            char part[128];
+            std::snprintf(part, sizeof part, "%s%llu x tbp %u psm %02X %ux%u%s%s (%.0f ms)", line.empty() ? "" : "; ", static_cast<unsigned long long>(v[i].second.n),
+                          static_cast<unsigned>(k & 0x3FFFu), static_cast<unsigned>(k >> 14 & 0x3Fu), static_cast<unsigned>(k >> 20 & 0xFFFu),
+                          static_cast<unsigned>(k >> 32 & 0xFFFu), k >> 44 & 1u ? " new" : " changed", k >> 45 & 1u ? " indices" : "", v[i].second.us / 1e3);
+            line += part;
+        }
+        std::fprintf(stderr, "[hw] texture decodes since last, slowest first (%llu different): %s\n", static_cast<unsigned long long>(v.size()), line.c_str());
+        g_decoded.clear();
+    }
     {
         static const char *const kWhyNot[13] = {"other format", "16-bit", "other width", "below", "mid-row", "past the end", "?",
-                                                "PSMT8 filtered region repeat", "PSMT8 odd TBW", "PSMT8 below", "PSMT8 mid-page", "PSMT8 past the target",
+                                                "PSMT8 filtered region repeat", "", "PSMT8 below", "PSMT8 mid-page", "PSMT8 past the target",
                                                 "PSMT8 second target"};
         std::string tex;
         for (int i = 0; i < 13; ++i)
@@ -2206,6 +2302,42 @@ void stats() {
                     g_texture_why[i][f] = 0;
                 }
         if (!tex.empty()) std::fprintf(stderr, "[hw] texture downloads since last, why not sampled in place: %s\n", tex.c_str());
+    }
+    if (!g_fetch_why.empty()) {
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> v(g_fetch_why.begin(), g_fetch_why.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::string line;
+        for (std::size_t i = 0; i < v.size() && i < 8; ++i) {
+            const std::uint32_t k = v[i].first;
+            char part[96];
+            std::snprintf(part, sizeof part, "%s%llu x%s%s%s%s abcd %u%u%u%u", line.empty() ? "" : "; ", static_cast<unsigned long long>(v[i].second),
+                          k & 0x1000u ? " partial-mask" : "", k & 0x2000u ? " blend" : "", k & 0x4000u ? " pabe" : "", k & 0x8000u ? " date" : "",
+                          (k >> 6) & 3u, (k >> 4) & 3u, (k >> 2) & 3u, k & 3u);
+            line += part;
+        }
+        std::fprintf(stderr, "[hw] batches reading their own frame since last: %s\n", line.c_str());
+        g_fetch_why.clear();
+    }
+    if (!g_partial_masks.empty()) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> v(g_partial_masks.begin(), g_partial_masks.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::string line;
+        for (std::size_t i = 0; i < v.size() && i < 6; ++i) {
+            char part[96];
+            std::snprintf(part, sizeof part, "%s%llu x psm %02X fbmsk %08X", line.empty() ? "" : "; ", static_cast<unsigned long long>(v[i].second),
+                          static_cast<unsigned>(v[i].first >> 32), static_cast<unsigned>(v[i].first));
+            line += part;
+        }
+        std::fprintf(stderr, "[hw] partial write masks since last: %s\n", line.c_str());
+        g_partial_masks.clear();
+    }
+    if (!g_clut_from.empty()) {
+        std::vector<std::pair<std::string, std::uint64_t>> v(g_clut_from.begin(), g_clut_from.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::string line;
+        for (std::size_t i = 0; i < v.size() && i < 6; ++i) line += (line.empty() ? "" : "; ") + std::to_string(v[i].second) + " x " + v[i].first;
+        std::fprintf(stderr, "[hw] CLUT downloads since last: %s\n", line.c_str());
+        g_clut_from.clear();
     }
     if (!g_overlaps.empty()) {
         std::sort(g_overlaps.begin(), g_overlaps.end(), [](const Overlap &a, const Overlap &b) { return a.n > b.n; });

@@ -902,6 +902,34 @@ Changes for test 16:
   PSMT8: 131,393 → 65,683. Downloads 3.28 → 2.59 Gpx, uploads 2.21 → 1.63 Gpx (overlap
   1,063 → 511 Mpx).
 
+### Hardware test 17 (2026-11-11): eboot 4b60d360… (no crash; race about 1.0 fps)
+
+- No crash. The race runs at 0.9–1.0 fps (frames 1177–1270), up from 0.6 in test 15.
+  The car screen is about 2 fps (frames 1125–1136).
+- Each race interval (about 35 frames, render thread): draw 14–15 s (texture decode
+  4.4–4.6 s, GL calls 2.1–2.3 s), upload 2.7–2.9 s, download 8.6–9.3 s.
+- Downloads per interval: CLUT 2,364–2,625 (6.2–6.9 s, about 2.6 ms each, almost all of
+  it the GPU wait). Texture 2,280–2,485, almost all "PSMT8 odd TBW" (psm 13).
+- Two stalls of about 8 s (frames 774 and 1113), probably shader builds.
+- Copies on menus and car screens (Linux, 1,400 frames): 5,148 batches copy their own
+  frame for a partial FBMSK with normal alpha blending (abcd 0101), and 642 for DATE.
+
+### Changes for test 18 (2026-11-11; eboot ef915c97…; owner: no PC checks, straight to the Vita)
+
+- **kRemap for odd TBW**: texture pages per row are max(1, TBW / 2), as `page_address`
+  counts them. It was limited to even TBW, which left the race's 2,400 PSMT8 texture
+  downloads per interval. **Not checked on the PC** (the owner asked to skip PC checks);
+  the full replay was stopped at frame 3,300.
+- More in the log (to see what and why on the Vita):
+  - `CLUT downloads since last`: the CLUT page, the target holding it and the last draw
+    into that target.
+  - `partial write masks since last`: the FBMSK values that force copies.
+  - `uploads since last`: new target, grown, RAM changed (count, Mpx, ms).
+  - `texture decodes since last, slowest first`: by TBP, format and size, new or
+    changed.
+  - `shader N built in X ms`: one line per shader build.
+  - `slow frame`: any frame over 3 s, with where the render thread's time went.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the
