@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ps2::state {
@@ -18,5 +19,7 @@ void write(std::uint32_t a, std::uint32_t v);
 void resume(int ch);
 bool ipu_pull(std::uint8_t *qword);
 bool ipu_push(const std::uint8_t *qword);
+// Up to `qwords` quadwords for fromIPU at once (what ipu_push does one at a time): how many it took.
+std::size_t ipu_push_many(const std::uint8_t *data, std::size_t qwords);
 
 }

@@ -16,6 +16,9 @@ struct CodegenOptions {
     std::string output;
     std::uint32_t unit_bits = 14;
     std::set<std::uint32_t> probes;
+    // Function entries a native implementation in the runtime may take over
+    // (ps2::native_call; when it declines, the translated code runs).
+    std::set<std::uint32_t> natives;
 };
 
 struct Translation {

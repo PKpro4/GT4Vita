@@ -1100,6 +1100,45 @@ Changes for test 16:
   wait, target copies, framebuffer setup, present). Every 30 s: `[gs] render thread
   (sampled, innermost part): …` with shares of time, waits, and time between jobs.
 
+### Hardware test 23 (2026-11-12)
+
+- Race 1.0-1.2 fps (test 22: 0.6-0.8), still render-bound: GPU wait 43% of the render
+  thread; about 72 CLUT downloads per frame from page 382 (CLUTs drawn by GL) and 2,520
+  texture downloads per 30 s from PSMT8 textures that start mid-page (tbp 12260).
+- Movie menus 4.7-6.1 fps, limited by the emulation thread: game code 67% (motion
+  compensation 0x00568000 22%, macroblock loop 0x00564000 14%), IPU 23% (BDEC 31-48 us and
+  CSC 24 us per macroblock), IOP 8%. In `[speed]`, "vu" and "gs" are the VU1 and render
+  threads' idle shares (79% and 34-58% here), so neither of them limits the menus.
+- The purple block: at the race start the game draws with FBW 0 (`no target for (fbp 0 fbw 0
+  psm 00)` and fbp 4480), page by page over pages 0-209; those draws were skipped.
+
+### Changes for test 24 (2026-11-12; no PC game runs; eboot 988f58e3…)
+
+- **Native movie functions** (`runtime/src/natives.cpp`, list in `runtime/src/natives.txt`,
+  passed to `eerecomp --natives` by `tools/build.sh`): the translated function first calls
+  `native_call`, which does the work in C++ or declines (then the translated code runs). Four
+  libmpeg functions: residual add/clamp 0x00563E10, luma prediction 0x00568B40, chroma
+  prediction 0x005692C0, reference gather 0x00569938 (together about 24% of the emulation
+  thread in movie menus by the test-23 sampler). They decline unaligned or overlapping
+  buffers. Checked on the PC against the translated functions (compiled before the hooks)
+  on random inputs, comparing all of guest RAM, the scratchpad and the saved registers:
+  residual 4,000, luma 20,000, chroma 20,000, gather 30,000 cases, no differences; the check
+  caught each deliberate error tried (rounding, clamping, 16-bit wrap, window offsets). The
+  callers reload every temporary register after these calls, so leaving them unchanged is
+  safe. `PS2_NO_NATIVES=1` (options.txt) turns them off; `[native] last 30 s: …` counts them.
+- **FBW 0 draws** (purple block): a draw with FBW 0 goes into the target that holds its page
+  (vertices moved by the page's offset) or onto a one-page target, instead of being skipped.
+  Only draws without depth are moved. Logged once per kind (`FBW 0 draw (…)`), counted in
+  `[hw] FBW 0 (page by page) draws so far`.
+- `[trace]`: once 4,000 GL-drawn CLUTs have been downloaded, 500 render events in a row
+  (uploads, downloads with the last draw, CPU reads and writes, draws with their texture
+  path, presents), to see why the race reads CLUTs back.
+- IPU: its output goes to RAM in runs instead of 16 bytes per call (`dmac::ipu_push_many`).
+- Sampler: `[vu] VU1 thread (sampled, innermost part)` (VIF1 unpacks, microcode, XGKICK,
+  PATH3); `[ee] movie decoding (IPU) by part` (commands by type, IDCT, CSC pixels, input,
+  output); render-thread draw setup split into target lookup, texture lookup and palette
+  rows. Every IOP module load is logged with its name and address.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

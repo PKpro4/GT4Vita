@@ -25,7 +25,8 @@ if [ ! -x "$engine/build/tools/eerecomp" ] || [ ! -x "$engine/build/tools/vureco
     ninja -C "$engine/build/tools" eerecomp vurecomp
 fi
 touch "$game/entries.txt"
-"$engine/build/tools/eerecomp" "$game/core.elf" --entries "$game/entries.txt" --out "$generated" | tail -1
+"$engine/build/tools/eerecomp" "$game/core.elf" --entries "$game/entries.txt" \
+    --natives "$engine/runtime/src/natives.txt" --out "$generated" | tail -1
 # vurecomp rewrites its files unconditionally, which would recompile them every time
 if [ ! -f "$generated/vu1_table.cpp" ] || [ -n "$(find "$game/vu1" -newer "$generated/vu1_table.cpp" | head -1)" ]; then
     "$engine/build/tools/vurecomp" "$game/vu1" "$generated" | tail -1

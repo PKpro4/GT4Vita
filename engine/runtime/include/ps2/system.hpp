@@ -138,6 +138,23 @@ struct RenderDoing {
     RenderDoing &operator=(const RenderDoing &) = delete;
 };
 const char *render_waits_on();
+// The same for the VU1 thread (VIF1 data, VU1 microcode, GIF packets) and for the IPU's work
+// on the emulation thread (commands, input and output), for the sampler.
+extern std::atomic<const char *> g_vu_doing, g_ipu_doing;
+template <std::atomic<const char *> &Slot>
+struct Doing {
+    const char *was;
+    explicit Doing(const char *what) : was(Slot.load(std::memory_order_relaxed)) { Slot.store(what, std::memory_order_relaxed); }
+    ~Doing() { Slot.store(was, std::memory_order_relaxed); }
+    Doing(const Doing &) = delete;
+    Doing &operator=(const Doing &) = delete;
+};
+using VuDoing = Doing<g_vu_doing>;
+using IpuDoing = Doing<g_ipu_doing>;
+const char *vu_waits_on();
+
+// Native versions of hot guest functions (natives.cpp): what they did in the last 30 s.
+void report_natives();
 extern std::atomic<int> g_ee_phase;
 struct PhaseScope {
     int was;

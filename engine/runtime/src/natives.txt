@@ -1,0 +1,7 @@
+# Guest functions of GT4 (SCUS-97328) that start with a call to ps2::native_call
+# (runtime/src/natives.cpp; tools/build.sh passes this file to eerecomp --natives).
+# Hex addresses; '#' starts a comment. A native_call that does not know an address declines.
+563e10  # libmpeg: residual add/clamp of one macroblock (after an IPU BDEC)
+568b40  # libmpeg: luma motion compensation, 16x16
+5692c0  # libmpeg: chroma motion compensation, 8x8
+569938  # libmpeg: gathers the reference macroblocks a prediction reads into its window

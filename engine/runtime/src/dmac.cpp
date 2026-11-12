@@ -393,6 +393,28 @@ bool ipu_push(const std::uint8_t *qword) {
     return true;
 }
 
+std::size_t ipu_push_many(const std::uint8_t *data, std::size_t qwords) {
+    Channel &c = g_ch[3];
+    std::size_t done = 0;
+    while (done < qwords && (c.chcr & 0x100u) && c.qwc) {
+        if (c.madr & 15u) {  // never seen; one at a time as before
+            if (!ipu_push(data + done * 16)) break;
+            ++done;
+            continue;
+        }
+        // a run that ends where target() would wrap (end of RAM or of the scratchpad)
+        const std::uint32_t room = (c.madr & 0x80000000u) ? (kScratchpadSize - (c.madr & (kScratchpadSize - 1))) / 16 : (kRamSize - (c.madr & (kRamSize - 16))) / 16;
+        const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>({qwords - done, c.qwc, room}));
+        std::memcpy(target(c.madr), data + done * 16, std::size_t{n} * 16);
+        watch_span(c.madr, n * 16, "dma:ipu_push");
+        c.madr += n * 16;
+        c.qwc -= n;
+        done += n;
+        if (!c.qwc) finish(3);
+    }
+    return done;
+}
+
 void reset() {
     for (Channel &c : g_ch) c = Channel{};
     g_ctrl = g_pcr = g_sqwc = g_rbsr = g_rbor = g_stadr = g_enable = 0;

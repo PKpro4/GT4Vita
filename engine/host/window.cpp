@@ -503,8 +503,8 @@ void watch_for_stalls() {
 // or as the spots it calls from.
 void sample_emulation() {
     std::unordered_map<std::uint32_t, std::uint32_t> pcs, iop_pcs;
-    std::unordered_map<const char *, std::uint32_t> waits, render, render_waits;
-    std::uint64_t samples = 0, paced = 0, ipu = 0, iop = 0, spu = 0, idle = 0, game = 0, render_free = 0;
+    std::unordered_map<const char *, std::uint32_t> waits, render, render_waits, vu, vu_waits, ipu_parts;
+    std::uint64_t samples = 0, paced = 0, ipu = 0, iop = 0, spu = 0, idle = 0, game = 0, render_free = 0, vu_free = 0;
     std::uint64_t last = ps2::frame_count();
     for (int tick = 1;; ++tick) {
         sceKernelDelayThread(2000);
@@ -512,9 +512,16 @@ void sample_emulation() {
         if (const char *what = ps2::render_waits_on()) ++render_waits[what];
         else if (const char *doing = ps2::g_render_doing.load(std::memory_order_relaxed)) ++render[doing];
         else ++render_free;
+        if (const char *what = ps2::vu_waits_on()) ++vu_waits[what];
+        else if (const char *doing = ps2::g_vu_doing.load(std::memory_order_relaxed)) ++vu[doing];
+        else ++vu_free;
         if (const char *what = ps2::emulation_waits_on()) ++waits[what];
         else if (g_pacing.load(std::memory_order_relaxed)) ++paced;
-        else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIpu) ++ipu;
+        else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIpu) {
+            ++ipu;
+            const char *doing = ps2::g_ipu_doing.load(std::memory_order_relaxed);
+            ++ipu_parts[doing ? doing : "other IPU work"];
+        }
         else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIop) {
             ++iop;
             ++iop_pcs[ps2::iop_pc() & ~0x3Fu];  // 64-byte spans of IOP code
@@ -565,23 +572,35 @@ void sample_emulation() {
             line += part;
         }
         if (!line.empty()) std::fprintf(stderr, "[ee] IOP code by 64-byte span (%% of all samples): %s\n", line.c_str());
-        {
-            std::vector<std::pair<const char *, std::uint32_t>> parts(render.begin(), render.end());
-            for (const auto &w : render_waits) parts.push_back(w);
+        std::vector<std::pair<const char *, std::uint32_t>> parts(ipu_parts.begin(), ipu_parts.end());
+        std::sort(parts.begin(), parts.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        line.clear();
+        for (const auto &p : parts) {
+            std::snprintf(part, sizeof part, "%s%s %.1f%%", line.empty() ? "" : ", ", p.first, p.second * k);
+            line += part;
+        }
+        if (!line.empty()) std::fprintf(stderr, "[ee] movie decoding (IPU) by part (%% of all samples): %s\n", line.c_str());
+        ipu_parts.clear();
+        const auto thread_line = [&](const char *title, std::unordered_map<const char *, std::uint32_t> &doing, std::unordered_map<const char *, std::uint32_t> &waiting,
+                                     std::uint64_t &free) {
+            std::vector<std::pair<const char *, std::uint32_t>> parts(doing.begin(), doing.end());
+            for (const auto &w : waiting) parts.push_back(w);
             std::sort(parts.begin(), parts.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
             line.clear();
             for (const auto &p : parts) {
-                const bool wait = render_waits.count(p.first) && !render.count(p.first);
+                const bool wait = waiting.count(p.first) && !doing.count(p.first);
                 std::snprintf(part, sizeof part, "%s%s%s %.0f%%", line.empty() ? "" : ", ", wait ? "waits on " : "", p.first, p.second * k);
                 line += part;
             }
-            std::snprintf(part, sizeof part, "%sbetween jobs %.0f%%", line.empty() ? "" : ", ", render_free * k);
+            std::snprintf(part, sizeof part, "%sbetween jobs %.0f%%", line.empty() ? "" : ", ", free * k);
             line += part;
-            std::fprintf(stderr, "[gs] render thread (sampled, innermost part): %s\n", line.c_str());
-            render.clear();
-            render_waits.clear();
-            render_free = 0;
-        }
+            std::fprintf(stderr, "%s (sampled, innermost part): %s\n", title, line.c_str());
+            doing.clear();
+            waiting.clear();
+            free = 0;
+        };
+        thread_line("[gs] render thread", render, render_waits, render_free);
+        thread_line("[vu] VU1 thread", vu, vu_waits, vu_free);
         iop_pcs.clear();
         pcs.clear();
         waits.clear();

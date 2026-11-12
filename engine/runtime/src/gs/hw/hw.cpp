@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdarg>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -74,7 +75,7 @@ WhyCount g_up_why[kUpCount]{}, g_up_shown[kUpCount]{};
 std::unordered_map<std::string, WhyCount> g_up_by;  // uploads of RAM changes, by target
 
 struct Counters {
-    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped;
+    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped, page_moved, page_own, page_skipped;
 } g_count{};
 
 void warn(const char *what) {
@@ -82,6 +83,25 @@ void warn(const char *what) {
     if (std::find(said.begin(), said.end(), what) != said.end()) return;
     said.emplace_back(what);
     std::fprintf(stderr, "[hw] not exact yet: %s\n", what);
+}
+
+// One look, in order, at the GS work around the CLUTs GT4 draws on the GPU (test 24): from
+// the kTraceAfter-th CLUT download on (well into a race), the next kTraceEvents draws,
+// reads, downloads and uploads go to the log as "[trace]" lines.
+constexpr std::uint64_t kTraceAfter = 4000;
+constexpr int kTraceEvents = 500;
+int g_trace_left = 0;
+bool g_traced = false;
+__attribute__((format(printf, 1, 2))) void trace(const char *fmt, ...) {
+    if (g_trace_left <= 0) return;
+    --g_trace_left;
+    char line[512];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(line, sizeof line, fmt, args);
+    va_end(args);
+    std::fprintf(stderr, "[trace] %s\n", line);
+    if (!g_trace_left) std::fprintf(stderr, "[trace] end\n");
 }
 
 // ---------------------------------------------------------------- GS memory bookkeeping
@@ -508,8 +528,9 @@ Setup make_setup(const State &st) {
     g_ofy = static_cast<float>((c.xyoffset >> 32) & 0xFFFFu);
     g_zmax = z_max(s.zpsm);
     g_zscale = 1.0 / static_cast<double>(g_zmax);
-    g_valid = s.fbw != 0 && storage(s.fpsm) != ~0u;
-    if (!g_valid) {  // which one, for the log (test 22: a purple block at the race start)
+    // FBW 0 is drawn too (into_page): GT4 draws page by page that way at the race start (test 23).
+    g_valid = storage(s.fpsm) != ~0u;
+    if (!g_valid) {  // which one, for the log
         char what[128];
         std::snprintf(what, sizeof what, "a frame buffer format the renderer has no target for (fbp %u fbw %u psm %02X; its draws are skipped)", s.fbp, s.fbw, s.fpsm);
         warn(what);
@@ -922,6 +943,7 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     y1 = std::min(y1, t.h);
     if (x0 >= x1 || y0 >= y1) return;
     const Timed timed_why(g_up_why[why].us, "uploads to GL");
+    trace("  upload to bp %u bw %u psm %02X: %ux%u at %u,%u (%s)", t.bp, t.bw, t.psm, x1 - x0, y1 - y0, x0, y0, kUpName[why]);
     ++g_up_why[why].n;
     g_up_why[why].px += static_cast<std::uint64_t>(x1 - x0) * (y1 - y0);
     char by[64];
@@ -1109,6 +1131,12 @@ void download(Target &t, int why, Pages want = kAllPages) {
     }
     ++g_why[why].n;
     ++g_count.downloads;
+    trace("  download from bp %u bw %u psm %02X pages %u-%u (%s), last drawn: %s", t.bp, t.bw, t.psm, want.lo, std::min(want.hi, 9999u), kWhyName[why], t.drew);
+    if (why == kWhyClut && !g_traced && g_why[kWhyClut].n >= kTraceAfter) {
+        g_traced = true;
+        g_trace_left = kTraceEvents;
+        std::fprintf(stderr, "[trace] the next %d GS events in order, from CLUT download %llu on\n", kTraceEvents, static_cast<unsigned long long>(g_why[kWhyClut].n));
+    }
 }
 
 // Every GXM render target that may exist: slots, the two scratch copies, the display, and
@@ -1245,6 +1273,7 @@ void evict_targets(const Target *keep) {
 // One target owns any page at a time: others that overlap it hand their pixels to RAM and
 // go stale (kept, and reloaded when drawn into again).
 Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t height) {
+    const RenderDoing doing("draw setup: finding the target");
     std::uint32_t pw, ph;
     page_dims(psm, pw, ph);
     height = std::min<std::uint32_t>((std::max<std::uint32_t>(height, 1) + ph - 1) / ph * ph, 2048);
@@ -1420,6 +1449,7 @@ void make_remap_table() {
 bool indexed(std::uint32_t psm) { return psm == PSMT8 || psm == PSMT8H || psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH; }
 
 float palette_row(const Setup &s) {
+    const RenderDoing doing("draw setup: palette rows");
     std::uint32_t row[256] = {};
     const bool four = s.tpsm == PSMT4 || s.tpsm == PSMT4HL || s.tpsm == PSMT4HH;
     const bool wide = s.cpsm == PSMCT32 || s.cpsm == PSMCT24;
@@ -1523,6 +1553,7 @@ GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
 // The texture of setup s, for drawing into target `into`. RAM must be current for the
 // texture's pages unless a target in the same layout holds them (sampled directly).
 bool bind_texture(const Setup &s, Target &into, Bound &out) {
+    const RenderDoing doing("draw setup: texture lookup");
     const std::uint32_t tw = 1u << s.tw, th = 1u << s.th;
     // A region clamp reads only MINU..MAXU, MINV..MAXV (the shader clamps to them), so only
     // those texels are decoded and kept, at an offset in a smaller GL texture.
@@ -2128,12 +2159,86 @@ void range(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t 
     end = std::min((bp * 256 + hi * kPage + kPage + kPage - 1) & ~(kPage - 1), kMemorySize);
 }
 
+// A frame buffer FBW 0 wide: a row of pages is 0 pages long, so on the GS every page-high
+// band of rows (32 for 32-bit) lands on the same page, and x runs on into the next pages.
+// GT4 clears or fills memory this way at the race start, one page per draw over pages
+// 0-209 (test 23: those draws were skipped, and a purple block of old memory showed
+// through). A draw inside one page goes into the target that holds that page, moved to
+// where the page lies in it; with no such target it gets a one-page-wide target of its own.
+// Pixels outside the page are clipped (the GS would wrap them; GT4 stays inside).
+// False: nothing of the draw is inside the page.
+bool into_page(Batch &b) {
+    Setup &s = b.s;
+    std::uint32_t pw, ph;
+    page_dims(s.fpsm, pw, ph);
+    const std::uint32_t x0 = s.scax0, y0 = s.scay0;
+    const std::uint32_t x1 = std::min<std::uint32_t>(s.scax1, pw - 1), y1 = std::min<std::uint32_t>(s.scay1, ph - 1);
+    char what[200];
+    const auto note = [&](const char *where) {  // what GT4 draws this way, once per kind
+        std::snprintf(what, sizeof what,
+                      "FBW 0 draw (%s): psm %02X kind %u box %.0fx%.0f, scissor %u-%u x %u-%u, tme %u tbp %u tbw %u psm %02X, abe %u abcd %u%u%u%u fix %u, "
+                      "zte %u ztst %u zmsk %u, fbmsk %08X, ate %u atst %u",
+                      where, s.fpsm, s.kind, b.maxx - b.minx, b.maxy - b.miny, s.scax0, s.scax1, s.scay0, s.scay1, s.tme, s.tme ? s.tbp : 0u,
+                      s.tme ? s.tbw : 0u, s.tme ? s.tpsm : 0u, s.abe, s.a, s.b, s.c, s.d, s.fix, s.zte, s.ztst, s.zmsk, s.fbmsk, s.ate, s.atst);
+        warn(what);
+    };
+    if (x0 > x1 || y0 > y1) {
+        ++g_count.page_skipped;
+        note("outside its page, skipped");
+        return false;
+    }
+    const std::uint32_t cls = storage(s.fpsm);
+    // Depth would land at the page's place in the target's own Z buffer, which need not be
+    // where ZBP points: only draws that neither test nor write Z are moved.
+    const bool no_depth = !s.zte || (s.ztst == 1 && s.zmsk);
+    Target *into = nullptr;
+    std::uint32_t k = 0;
+    for (auto &o : g_targets) {
+        Target &t = *o;
+        if (!no_depth || t.psm != cls || s.fbp < t.bp || (s.fbp - t.bp) % 32u) continue;
+        const std::uint32_t page = (s.fbp - t.bp) / 32u;
+        if (page >= pages_per_row(t) * (t.h / ph)) continue;
+        if (!into || (into->stale && !t.stale) || (into->stale == t.stale && t.used > into->used)) into = &t, k = page;
+    }
+    if (into) {
+        const std::uint32_t dx = (k % pages_per_row(*into)) * pw, dy = (k / pages_per_row(*into)) * ph;
+        for (GLVertex &v : b.v) v.x += static_cast<float>(dx), v.y += static_cast<float>(dy);
+        b.minx += static_cast<float>(dx), b.maxx += static_cast<float>(dx);
+        b.miny += static_cast<float>(dy), b.maxy += static_cast<float>(dy);
+        s.fbp = into->bp;
+        s.fbw = into->bw;
+        s.scax0 = x0 + dx, s.scax1 = x1 + dx, s.scay0 = y0 + dy, s.scay1 = y1 + dy;
+        if (s.zte) s.zte = 0, s.ztst = 0, s.zbp = 0, s.zmsk = 0;  // no_depth: Z changes nothing
+        ++g_count.page_moved;
+        note("moved into the target holding its page");
+    } else {
+        s.fbw = 1;
+        s.scax1 = x1, s.scay1 = y1;
+        ++g_count.page_own;
+        note("on a one-page target");
+    }
+    return true;
+}
+
 void flush() {
     if (!g_batch.open) return;
     g_batch.open = false;
     if (g_batch.v.empty()) return;
     apply_written();
-    run(g_batch);
+    const Counters before = g_count;
+    if (g_batch.s.fbw != 0 || into_page(g_batch)) run(g_batch);
+    if (g_trace_left > 0) {
+        const Setup &s = g_batch.s;
+        const Counters &n = g_count;
+        trace("draw into bp %u bw %u psm %02X: kind %u, %u vertices, box %.0f,%.0f-%.0f,%.0f; tex %u tbp %u tbw %u psm %02X %ux%u cpsm %02X csa %u (%s%s%s%s); "
+              "abe %u abcd %u%u%u%u fix %u; ate %u atst %u aref %u afail %u; zte %u ztst %u zmsk %u; fbmsk %08X; date %u",
+              s.fbp, s.fbw, s.fpsm, s.kind, static_cast<unsigned>(g_batch.v.size()), g_batch.minx, g_batch.miny, g_batch.maxx, g_batch.maxy, s.tme, s.tbp,
+              s.tbw, s.tpsm, 1u << s.tw, 1u << s.th, s.cpsm, s.csa,
+              n.direct != before.direct ? "sampled in place" : n.remapped != before.remapped ? "indices read in place" : "",
+              n.decodes != before.decodes ? "decoded" : n.decode_same != before.decode_same ? "unchanged" : "",
+              n.palettes != before.palettes ? ", new palette" : "", n.copies != before.copies ? ", copied" : "", s.abe, s.a, s.b, s.c, s.d, s.fix, s.ate,
+              s.atst, s.aref, s.afail, s.zte, s.ztst, s.zmsk, s.fbmsk, s.date);
+    }
     g_batch.v.clear();
 }
 
@@ -2202,6 +2307,7 @@ void draw(const State &st, const Vertex *v, int count) {
 
 void before_read(std::uint32_t first, std::uint32_t end, int why) {
     if (!g_ready) return;
+    if (why != kWhyWrite && end - first < kMemorySize) trace("CPU reads bytes %X-%X (%s)", first, end, kWhyName[why]);
     if (end - first < kMemorySize) check_depth({first, end}, "the CPU reads or writes a Z buffer (depth is kept on the GPU only)");
     flush();
     apply_written();
@@ -2219,6 +2325,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
 
 void before_write(std::uint32_t first, std::uint32_t end) {
     if (!g_ready) return;
+    trace("CPU writes bytes %X-%X (image transfer)", first, end);
     before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
 }
@@ -2306,6 +2413,7 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     note_slow_frame();
     const Timed timed(g_us.present, "present");
     flush();
+    trace("present");
     apply_written();
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -2544,6 +2652,10 @@ void stats() {
                  static_cast<unsigned long long>(g_slots.size()), static_cast<unsigned long long>(g_lent), static_cast<unsigned long long>(g_resized),
                  static_cast<unsigned long long>(render_targets()), static_cast<unsigned long long>(g_starved),
                  static_cast<unsigned long long>(g_programs.size()), g_compile_ms);
+    if (g_count.page_moved || g_count.page_own || g_count.page_skipped)
+        std::fprintf(stderr, "[hw] FBW 0 (page by page) draws so far: %llu moved into the target holding their page, %llu on one-page targets, %llu outside their page\n",
+                     static_cast<unsigned long long>(g_count.page_moved), static_cast<unsigned long long>(g_count.page_own),
+                     static_cast<unsigned long long>(g_count.page_skipped));
 }
 
 }

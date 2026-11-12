@@ -1,5 +1,6 @@
 #include "codegen.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <filesystem>
 #include <format>
@@ -183,7 +184,12 @@ private:
         }
 
         out_.str({});
-        out_ << "#include \"units.hpp\"\n\nnamespace gen {\n\nusing namespace ps2;\n\n";
+        out_ << "#include \"units.hpp\"\n\n";
+        // Only units with native entries declare the hook: units.hpp stays as it is, so
+        // listing a native rebuilds just its unit.
+        if (!relocatable_ && std::any_of(ids_[u].begin(), ids_[u].end(), [&](const auto &e) { return options_.natives.count(e.first) != 0; }))
+            out_ << "namespace ps2 {\nbool native_call(Cpu &c, std::uint32_t pc);\n}\n\n";
+        out_ << "namespace gen {\n\nusing namespace ps2;\n\n";
         out_ << "const std::uint16_t " << table_name(u) << "[" << (layout_.size() / 4) << "] = {";
         std::vector<std::uint16_t> dense(layout_.size() / 4, 0);
         for (const auto &[a, id] : ids_[u]) dense[(a - base_) >> 2] = id;
@@ -214,6 +220,9 @@ private:
                 out_ << label(a) << ":\n";
             }
             if (options_.probes.count(a)) line(std::format("probe(c, {});", pc(a)));
+            // A native takes the whole function and returns as its jr ra would.
+            if (labelled && !relocatable_ && options_.natives.count(a))
+                line(std::format("if (native_call(c, {})) {{ const std::uint32_t t = c.r[31].w[0]; c.pc = t; return; }}", pc(a)));
             const Insn i = at(a);
             const Flow fl = flow(i.op);
             if (fl == Flow::None) {

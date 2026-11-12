@@ -152,6 +152,7 @@ struct Window {
 Window g_win{};
 
 bool pull() {
+    const IpuDoing doing("input from RAM (IPU_TO DMA)");
     std::uint8_t q[16];
     if (!dmac::ipu_pull(q)) return false;
     g_in.insert(g_in.end(), q, q + 16);
@@ -415,6 +416,7 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
         sum += x;
     }
     if (!mpeg1() && !(sum & 1)) f[63] += f[63] & 1 ? -1 : 1;
+    const IpuDoing doing("inverse DCT (BDEC, IDEC)");
     idct(f, out);
 }
 
@@ -665,6 +667,7 @@ bool run_command() {
                 } else {
                     for (std::uint8_t &v : raw) v = static_cast<std::uint8_t>(get(8));
                 }
+                const IpuDoing doing("colour conversion of the pixels (CSC)");
                 convert(raw, (cmd >> 27) & 1u);
             });
             if (!ok) return false;
@@ -684,10 +687,12 @@ bool run_command() {
 }
 
 void drain() {
-    while (g_out_pos + 16 <= g_out.size() && dmac::ipu_push(g_out.data() + g_out_pos)) {
-        g_out_pos += 16;
-        ++g_out_qwords;
-        ++g_win.out_qwords;
+    const IpuDoing doing("output to RAM (IPU_FROM DMA)");
+    if (g_out_pos + 16 <= g_out.size()) {
+        const std::size_t n = dmac::ipu_push_many(g_out.data() + g_out_pos, (g_out.size() - g_out_pos) / 16);
+        g_out_pos += n * 16;
+        g_out_qwords += n;
+        g_win.out_qwords += n;
     }
     if (g_out_pos == g_out.size()) {
         g_out.clear();
@@ -702,6 +707,10 @@ void step() {
         // library reads its bits with about a million FDEC commands per 30 s (test 21).
         const int type = static_cast<int>(g_command >> 28);
         const bool timed = type == kBdec || type == kIdec || type == kCsc;
+        static const char *const kDoing[16] = {"BCLR", "IDEC", "BDEC (decoding the coefficients)", "VDEC (one code for the game's bit reader)",
+                                               "FDEC (32 bits for the game's bit reader)", "SETIQ", "SETVQ", "CSC (reading its input)", "PACK",
+                                               "SETTH", "command A", "command B", "command C", "command D", "command E", "command F"};
+        const IpuDoing doing(kDoing[type]);
         const std::uint64_t start = timed ? platform::clock_us() : 0;
         try {
             g_starved = !run_command();

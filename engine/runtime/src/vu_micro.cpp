@@ -482,6 +482,7 @@ void xgkick(Unit &u, std::uint32_t address) {
             std::memcpy(buffer + count * 16, qword(u, q), 16);
         done = eop;
     }
+    const VuDoing doing("XGKICK packets (VU1 to GS)");
     gif::transfer(1, buffer, count);
 }
 
@@ -982,6 +983,7 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
                 return;
             }
+            const VuDoing doing("VU1 microcode");
             if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
             else fn(g_vu1, g_vu1_mem);
             return;
@@ -1003,6 +1005,11 @@ void run_entry(int unit, std::uint32_t pc) {
             for (const auto &[a, n] : misses) std::fprintf(stderr, " %04X:%llu", a, static_cast<unsigned long long>(n));
             std::fprintf(stderr, "\n");
         }
+    }
+    if (unit == 1) {
+        const VuDoing doing("VU1 microcode, interpreted");
+        run_fast(unit, pc);
+        return;
     }
     run_fast(unit, pc);
 }

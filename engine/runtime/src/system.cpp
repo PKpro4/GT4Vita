@@ -204,6 +204,7 @@ void vblank() {
         if (t - reported >= 30000000u) {
             reported = t;
             ipu::report();
+            report_natives();
         }
     }
     hw::vblank_start();
@@ -555,6 +556,8 @@ std::atomic<int> g_ee_phase{kPhaseGame};
 std::uint32_t iop_pc() { return __atomic_load_n(&iop::g_cpu.pc, __ATOMIC_RELAXED); }
 std::atomic<const char *> g_render_doing{nullptr};
 const char *render_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Render); }
+std::atomic<const char *> g_vu_doing{nullptr}, g_ipu_doing{nullptr};
+const char *vu_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Vu); }
 std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
 
 void run_vu_thread() {
@@ -565,9 +568,17 @@ void run_vu_thread() {
         const std::uint8_t *payload = nullptr;
         while (in.peek(h, payload)) {
             switch (h.type) {
-            case gs::queue::kVif1: vif::transfer(1, payload, h.arg0); break;
+            case gs::queue::kVif1: {
+                const VuDoing doing("VIF1 data (unpacks)");
+                vif::transfer(1, payload, h.arg0);
+                break;
+            }
             case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
-            case gs::queue::kGif: gif::transfer(static_cast<int>(h.arg0), payload, h.arg1); break;
+            case gs::queue::kGif: {
+                const VuDoing doing("GIF packets from the EE (PATH3)");
+                gif::transfer(static_cast<int>(h.arg0), payload, h.arg1);
+                break;
+            }
             case gs::queue::kPath3Idle: gif::vif1_idle(); break;
             case gs::queue::kGifReset:
                 gif::drop_held();
