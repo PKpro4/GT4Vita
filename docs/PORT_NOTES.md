@@ -1054,6 +1054,52 @@ Changes for test 16:
   waits, the VU idle time and the IPU use it.
 - The IPU times only BDEC, IDEC and CSC; the other commands are only counted.
 
+### Hardware test 22 (2026-11-12)
+
+- `[vita] clock cost per call: sceKernelGetProcessTimeWide 694 ns, sceKernelGetSystemTimeWide
+  1854 ns, gettimeofday 5528 ns`: the process time is now used for every timer.
+- Menus back above test 20: 389, 301 and 270 emulated frames per 30 s on the same screens
+  (test 20: 368, 272, 206). IPU 15-21% (BDEC 23-35 us and CSC 24 us per macroblock), IOP
+  9-16%, game code 61-71%.
+- The intro movie (640x224 frames) reads its bits with 3-4 million FDEC per 30 s (65 per
+  macroblock); its game code is led by the bit-reader functions at 0x00563158-0x005632B8
+  (show bits: wait on IPU_CTRL, FDEC 0, wait, read IPU_CMD; flush bits: FDEC n). The
+  menu movie (640x448) is led by motion compensation (0x00568000, 0x00564000).
+- Compiled game code is about 7 ARM instructions per EE instruction in copy loops (each
+  guest register write is a 64-bit store, registers are reloaded after every guest RAM
+  store, budget and the PS2_WATCH flag are loaded per iteration). `Cpu &__restrict c`
+  in a unit changed nothing in GCC's output.
+- The race was barely reached (log ends at frame 1142, loading into the race).
+
+### Hardware test 22, second run (2026-11-12, owner: red stripes, purple block)
+
+- A race this time: 0.6-0.8 fps; the emulation thread waits on space in the VU ring 99%
+  (render-bound). In the last 30 s window: CPU draws 27,090 (4.1 Mpx) caused 6,230
+  downloads (4.4 s) and 9,418 "RAM changed" uploads (7.5 s, mostly bp 15904/16224/16064
+  bw 10), plus 6.9 s GPU wait. Test 18 had no CPU draws and ran 0.9-1.0 fps. Other costs:
+  texture decodes of tbp 0/2240 as PSMZ24 640x448 (about 37 ms each, 23 per 30 s) and of
+  tbp 0/4480 as PSMT8H 640x224 (alpha as index), both from downloads ("other format"),
+  CLUT loads 4.8-6.8 s (including the flushes they force).
+- Owner: red stripes during the race that grow, shrink and come back; a purple block at the
+  top of the screen at the race start that then goes away. At the race start the log says
+  `not exact yet: a frame buffer format the renderer has no target for`.
+
+### Changes for test 23 (2026-11-12; no PC game runs; eboot 48f0a240…)
+
+- **CPU draws off** (`kCpuDraws`): CLUT pages are no longer marked, so draws stay on GL and
+  CLUTs drawn by GL are downloaded again, as in test 18.
+- The "no target" warning names the frame buffer (fbp, fbw, psm) whose draws are skipped,
+  for the purple block at the race start.
+- The Vita build leaves the PS2_WATCH check out of every guest store (`watched()` in
+  `memory.hpp`); `init_watch` says so if PS2_WATCH is set in options.txt.
+- Sampler: sound mixing (SPU2 ticks) is told apart from IOP code, and `[ee] IOP code by
+  64-byte span` lists where the IOP interpreter runs.
+- Render-thread sampler: every timed part of the render thread also names itself
+  (`RenderDoing`, innermost wins: GIF packets, image transfers, CLUT loads, CPU raster
+  draws, draw setup, GL draw calls, texture decodes, glTexImage2D, uploads, downloads, GPU
+  wait, target copies, framebuffer setup, present). Every 30 s: `[gs] render thread
+  (sampled, innermost part): …` with shares of time, waits, and time between jobs.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

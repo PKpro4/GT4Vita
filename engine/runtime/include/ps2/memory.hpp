@@ -22,7 +22,13 @@ void init_watch();
 
 template <typename T>
 inline bool watched(std::uint32_t a, std::uint32_t v) {
+#ifdef __vita__
+    // PS2_WATCH is a PC tool: the Vita build leaves its check (a load and a branch) out of
+    // every guest store.
+    (void)a, (void)v;
+#else
     if (g_watch_on && a >= g_watch_base && a < g_watch_end) [[unlikely]] watch_hit(a, v, "store");
+#endif
     return false;
 }
 

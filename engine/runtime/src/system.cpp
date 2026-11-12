@@ -552,6 +552,9 @@ double thread_waited_ms(int role) { return gs::queue::waited_ms(static_cast<gs::
 std::string thread_waits() { return gs::queue::describe_waits(); }
 const char *emulation_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Emulation); }
 std::atomic<int> g_ee_phase{kPhaseGame};
+std::uint32_t iop_pc() { return __atomic_load_n(&iop::g_cpu.pc, __ATOMIC_RELAXED); }
+std::atomic<const char *> g_render_doing{nullptr};
+const char *render_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Render); }
 std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
 
 void run_vu_thread() {

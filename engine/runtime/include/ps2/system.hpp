@@ -124,7 +124,20 @@ double thread_waited_ms(int role);
 // What the emulation thread waits on right now (nullptr while it runs), for the sampler.
 const char *emulation_waits_on();
 // What the emulation thread does besides game code, for the Vita's sampling profile.
-enum EePhase : int { kPhaseGame, kPhaseIpu, kPhaseIop };
+enum EePhase : int { kPhaseGame, kPhaseIpu, kPhaseIop, kPhaseSpu };
+std::uint32_t iop_pc();  // for the sampler: where the IOP runs now
+
+// What the render thread is doing, for the sampler (a name; nullptr between jobs). Set by
+// the render thread's timed parts, the innermost one counting.
+extern std::atomic<const char *> g_render_doing;
+struct RenderDoing {
+    const char *was;
+    explicit RenderDoing(const char *what) : was(g_render_doing.load(std::memory_order_relaxed)) { g_render_doing.store(what, std::memory_order_relaxed); }
+    ~RenderDoing() { g_render_doing.store(was, std::memory_order_relaxed); }
+    RenderDoing(const RenderDoing &) = delete;
+    RenderDoing &operator=(const RenderDoing &) = delete;
+};
+const char *render_waits_on();
 extern std::atomic<int> g_ee_phase;
 struct PhaseScope {
     int was;

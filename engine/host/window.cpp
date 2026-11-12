@@ -502,17 +502,23 @@ void watch_for_stalls() {
 // runtime saw last (a call target or a return address), so a hot function shows as itself
 // or as the spots it calls from.
 void sample_emulation() {
-    std::unordered_map<std::uint32_t, std::uint32_t> pcs;
-    std::unordered_map<const char *, std::uint32_t> waits;
-    std::uint64_t samples = 0, paced = 0, ipu = 0, iop = 0, idle = 0, game = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> pcs, iop_pcs;
+    std::unordered_map<const char *, std::uint32_t> waits, render, render_waits;
+    std::uint64_t samples = 0, paced = 0, ipu = 0, iop = 0, spu = 0, idle = 0, game = 0, render_free = 0;
     std::uint64_t last = ps2::frame_count();
     for (int tick = 1;; ++tick) {
         sceKernelDelayThread(2000);
         ++samples;
+        if (const char *what = ps2::render_waits_on()) ++render_waits[what];
+        else if (const char *doing = ps2::g_render_doing.load(std::memory_order_relaxed)) ++render[doing];
+        else ++render_free;
         if (const char *what = ps2::emulation_waits_on()) ++waits[what];
         else if (g_pacing.load(std::memory_order_relaxed)) ++paced;
         else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIpu) ++ipu;
-        else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIop) ++iop;
+        else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIop) {
+            ++iop;
+            ++iop_pcs[ps2::iop_pc() & ~0x3Fu];  // 64-byte spans of IOP code
+        } else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseSpu) ++spu;
         else if ((__atomic_load_n(&ps2::g_cpu.pc, __ATOMIC_RELAXED) & ~ps2::kUnwind) == ps2::kIdle) ++idle;
         else {
             ++game;
@@ -524,8 +530,9 @@ void sample_emulation() {
         const double k = 100.0 / static_cast<double>(samples);
         std::string line;
         char part[160];
-        std::snprintf(part, sizeof part, "game code %.0f%%, movie decoding (IPU) %.0f%%, sound/disc processor (IOP) %.0f%%, no thread ready %.0f%%, pacing %.0f%%",
-                      game * k, ipu * k, iop * k, idle * k, paced * k);
+        std::snprintf(part, sizeof part,
+                      "game code %.0f%%, movie decoding (IPU) %.0f%%, sound/disc processor (IOP) code %.0f%%, sound mixing (SPU2) %.0f%%, no thread ready %.0f%%, pacing %.0f%%",
+                      game * k, ipu * k, iop * k, spu * k, idle * k, paced * k);
         line += part;
         for (const auto &w : waits) {
             std::snprintf(part, sizeof part, ", waits on %s %.0f%%", w.first, w.second * k);
@@ -550,9 +557,35 @@ void sample_emulation() {
             line += part;
         }
         std::fprintf(stderr, "[ee] game code by 4 KB area: %s\n", line.c_str());
+        v.assign(iop_pcs.begin(), iop_pcs.end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        line.clear();
+        for (std::size_t i = 0; i < v.size() && i < 10; ++i) {
+            std::snprintf(part, sizeof part, "%s%08X %.1f%%", i ? ", " : "", v[i].first, v[i].second * k);
+            line += part;
+        }
+        if (!line.empty()) std::fprintf(stderr, "[ee] IOP code by 64-byte span (%% of all samples): %s\n", line.c_str());
+        {
+            std::vector<std::pair<const char *, std::uint32_t>> parts(render.begin(), render.end());
+            for (const auto &w : render_waits) parts.push_back(w);
+            std::sort(parts.begin(), parts.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+            line.clear();
+            for (const auto &p : parts) {
+                const bool wait = render_waits.count(p.first) && !render.count(p.first);
+                std::snprintf(part, sizeof part, "%s%s%s %.0f%%", line.empty() ? "" : ", ", wait ? "waits on " : "", p.first, p.second * k);
+                line += part;
+            }
+            std::snprintf(part, sizeof part, "%sbetween jobs %.0f%%", line.empty() ? "" : ", ", render_free * k);
+            line += part;
+            std::fprintf(stderr, "[gs] render thread (sampled, innermost part): %s\n", line.c_str());
+            render.clear();
+            render_waits.clear();
+            render_free = 0;
+        }
+        iop_pcs.clear();
         pcs.clear();
         waits.clear();
-        samples = paced = ipu = iop = idle = game = 0;
+        samples = paced = ipu = iop = spu = idle = game = 0;
     }
 }
 

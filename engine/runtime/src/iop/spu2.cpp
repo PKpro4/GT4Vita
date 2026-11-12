@@ -5,6 +5,7 @@
 #include "kernel.hpp"
 
 #include "ps2/state.hpp"
+#include "ps2/system.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -521,7 +522,10 @@ void write_global(std::uint32_t off, std::uint32_t value) {
 }
 
 void reset() {
-    kernel::register_job(kernel::kJobSpuTick, [](const kernel::Job &) { tick(); });
+    kernel::register_job(kernel::kJobSpuTick, [](const kernel::Job &) {
+        const ps2::PhaseScope phase(ps2::kPhaseSpu);  // for the sampler: sound mixing, not IOP code
+        tick();
+    });
     std::fill(g_ram.begin(), g_ram.end(), 0);
     for (Core &k : g_cores) k = Core{};
     std::memset(g_block_end, 0, sizeof g_block_end);

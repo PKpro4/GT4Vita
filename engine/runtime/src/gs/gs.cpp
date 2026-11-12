@@ -272,7 +272,8 @@ std::uint64_t g_part_us[3], g_part_us_shown[3];
 struct PartTimer {  // platform::clock_us: steady_clock is a slow system call on the Vita
     std::uint64_t &into;
     std::uint64_t start = platform::clock_us();
-    explicit PartTimer(std::uint64_t &counter) : into(counter) {}
+    RenderDoing doing;  // for the sampler
+    PartTimer(std::uint64_t &counter, const char *what) : into(counter), doing(what) {}
     ~PartTimer() { into += platform::clock_us() - start; }
 };
 
@@ -282,7 +283,7 @@ std::size_t g_carried = 0;
 std::uint64_t g_image_bytes[64], g_image_calls[64];
 
 void feed_image(const std::uint8_t *data, std::size_t bytes) {
-    const PartTimer timed(g_part_us[0]);
+    const PartTimer timed(g_part_us[0], "image transfers");
     const std::uint32_t image_psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
     g_image_bytes[image_psm] += bytes;
     ++g_image_calls[image_psm];
@@ -357,7 +358,7 @@ void hw_transfer(std::uint64_t dir) {
 }
 
 void local_copy() {
-    const PartTimer timed(g_part_us[1]);
+    const PartTimer timed(g_part_us[1], "local copies");
     const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
     const std::uint32_t sbp = static_cast<std::uint32_t>(buf) & 0x3FFFu, sbw = static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, spsm = static_cast<std::uint32_t>(buf >> 24) & 0x3Fu;
     const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, dpsm = static_cast<std::uint32_t>(buf >> 56) & 0x3Fu;
@@ -379,7 +380,7 @@ void local_copy() {
 }
 
 void load_clut(std::uint64_t tex0) {
-    const PartTimer timed(g_part_us[2]);
+    const PartTimer timed(g_part_us[2], "CLUT loads");
     const std::uint32_t cld = static_cast<std::uint32_t>(tex0 >> 61) & 7u;
     static std::uint32_t cbp0 = ~0u, cbp1 = ~0u;
     const std::uint32_t cbp = static_cast<std::uint32_t>(tex0 >> 37) & 0x3FFFu;
@@ -839,7 +840,10 @@ void kick(bool draw) {
     if (draw) {
         if (hw::on()) {
             if (draws()) {
-                if (hw::draw_on_cpu(s, s.queue, needed)) raster::draw(s, s.queue, needed);
+                if (hw::draw_on_cpu(s, s.queue, needed)) {
+                    const RenderDoing doing("CPU raster draws");
+                    raster::draw(s, s.queue, needed);
+                }
                 else hw::draw(s, s.queue, needed);
             }
         } else if (cpu_raster() && draws()) {
@@ -1421,6 +1425,8 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         if (!(n & 7u) && static_cast<double>(platform::clock_us() - start) / 1000.0 > budget_ms) return Rendered::busy;
         bool presented = false;
         const std::uint64_t began = platform::clock_us();
+        const RenderDoing doing(h.type == queue::kGif ? "GIF packets" : h.type == queue::kPresent ? "present" :
+                                h.type == queue::kDownload || h.type == queue::kDownloadAsync ? "downloads for the EE" : "other jobs");
         switch (h.type) {
         case queue::kGif: gif::render(static_cast<int>(h.arg0), payload, h.arg1); break;
         case queue::kGifReset: gif::render_reset(); break;

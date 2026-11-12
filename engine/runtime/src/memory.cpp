@@ -29,6 +29,10 @@ bool g_watch_on = false;
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
 
 void init_watch() {
+#ifdef __vita__
+    if (std::getenv("PS2_WATCH")) std::fprintf(stderr, "[watch] PS2_WATCH is not available in the Vita build\n");
+    return;
+#endif
     if (const char *spec = std::getenv("PS2_WATCH")) {
         std::uint32_t base = 0, len = 0;
         if (std::sscanf(spec, "%x,%x", &base, &len) == 2 && len) {

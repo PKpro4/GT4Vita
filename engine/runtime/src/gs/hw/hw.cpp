@@ -7,6 +7,7 @@
 #include "gl.hpp"
 
 #include "ps2/platform.hpp"
+#include "ps2/system.hpp"
 
 #ifndef __vita__
 #include <EGL/egl.h>
@@ -43,14 +44,15 @@ struct Times {
 struct Timed {  // platform::clock_us: steady_clock is a slow system call on the Vita
     std::uint64_t &into;
     std::uint64_t start = platform::clock_us();
-    explicit Timed(std::uint64_t &counter) : into(counter) {}
+    RenderDoing doing;  // for the sampler
+    Timed(std::uint64_t &counter, const char *what) : into(counter), doing(what) {}
     ~Timed() { into += platform::clock_us() - start; }
 };
 
 bool g_gpu_busy = false;
 void gpu_wait() {
     if (!g_gpu_busy) return;
-    const Timed timed(g_us.wait);
+    const Timed timed(g_us.wait, "GPU wait");
     g_gpu_busy = false;
 #ifdef __vita__
     glFinish();
@@ -104,6 +106,10 @@ std::vector<Span> g_depth;    // Z buffers the GPU wrote: depth stays on the GPU
 // there.
 std::uint8_t g_cpu_page[kPages];
 std::uint32_t g_cpu_pages = 0;  // pages marked
+// Off since test 23: in a real race (test 22) the CPU draws cost far more than the CLUT
+// downloads they replace (6,230 downloads and 9,418 uploads in 30 s as GL and the CPU
+// took turns on the same pages; 0.7 fps against 0.9-1.0 in test 18 without them).
+constexpr bool kCpuDraws = false;
 struct CpuCount {
     std::uint64_t draws, px, refused;
 } g_cpu{}, g_cpu_shown{};
@@ -503,7 +509,11 @@ Setup make_setup(const State &st) {
     g_zmax = z_max(s.zpsm);
     g_zscale = 1.0 / static_cast<double>(g_zmax);
     g_valid = s.fbw != 0 && storage(s.fpsm) != ~0u;
-    if (!g_valid) warn("a frame buffer format the renderer has no target for");
+    if (!g_valid) {  // which one, for the log (test 22: a purple block at the race start)
+        char what[128];
+        std::snprintf(what, sizeof what, "a frame buffer format the renderer has no target for (fbp %u fbw %u psm %02X; its draws are skipped)", s.fbp, s.fbw, s.fpsm);
+        warn(what);
+    }
     return s;
 }
 
@@ -907,11 +917,11 @@ void texture_params(GLenum filter, GLenum wrap_s, GLenum wrap_t) {
 
 // Sends GL the pixels x0..x1, y0..y1 (exclusive ends) of t from RAM.
 void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1, int why) {
-    const Timed timed(g_us.upload);
+    const Timed timed(g_us.upload, "uploads to GL");
     x1 = std::min(x1, t.w);
     y1 = std::min(y1, t.h);
     if (x0 >= x1 || y0 >= y1) return;
-    const Timed timed_why(g_up_why[why].us);
+    const Timed timed_why(g_up_why[why].us, "uploads to GL");
     ++g_up_why[why].n;
     g_up_why[why].px += static_cast<std::uint64_t>(x1 - x0) * (y1 - y0);
     char by[64];
@@ -1026,8 +1036,8 @@ void upload_needed(Target &t) {
 // Hands the dirty pages among `want` to RAM (all of them by default).
 void download(Target &t, int why, Pages want = kAllPages) {
     if (!dirty_in(t, want)) return;
-    const Timed timed(g_us.download);
-    const Timed timed_why(g_why[why].us);
+    const Timed timed(g_us.download, "downloads from GL");
+    const Timed timed_why(g_why[why].us, "downloads from GL");
     gpu_wait();
     std::uint32_t pw, ph;
     page_dims(t.psm, pw, ph);
@@ -1126,7 +1136,7 @@ std::uint32_t texture_rows(std::uint32_t height) {
 
 // The framebuffer target t draws through, 0 if no render target can be had right now.
 GLuint target_fbo(Target &t) {
-    const Timed timed(g_us.fbo);
+    const Timed timed(g_us.fbo, "framebuffer setup");
     if (t.slot >= 0 && g_slots[t.slot].owner == &t) {
         g_slots[t.slot].used = ++g_use_clock;
         return g_slots[t.slot].fbo;
@@ -1472,7 +1482,7 @@ void evict_textures() {
 // glCopyTexSubImage2D is a CPU readback through a temporary buffer, then an upload).
 // Leaves the scratch framebuffer bound and blending, depth test and scissor off.
 GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
-    const Timed timed(g_us.copy);
+    const Timed timed(g_us.copy, "target copies");
     if (t.w > g_scratch_w[i] || t.h > g_scratch_h[i]) {
         if (g_scratch_w[i]) ++g_deleted[g_deleted_at];  // vitaGL replaces the render target of a resized framebuffer
         g_scratch_w[i] = std::max(g_scratch_w[i], t.w);
@@ -1598,7 +1608,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     Texture &e = g_textures[key];
     e.used = ++g_use_clock;
     if (!e.tex || !unchanged(e.span, e.stamp)) {
-        const Timed timed(g_us.decode);
+        const Timed timed(g_us.decode, "texture decodes");
         // Fingerprinting pays when the span is mostly this texture's bytes.
         const std::uint32_t bits = s.tpsm == PSMT4 ? 4 : s.tpsm == PSMT8 ? 8 : is16(s.tpsm) ? 16 : 32;
         const bool cheap = span.end > span.first && span.end - span.first <= static_cast<std::uint64_t>(kw) * kh * bits / 8 * 2 + kPage;
@@ -1632,7 +1642,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             }
             glBindTexture(GL_TEXTURE_2D, e.tex);
             {
-                const Timed timed_gl(g_us.teximage);
+                const Timed timed_gl(g_us.teximage, "glTexImage2D");
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
             }
             if (kw * kh <= 1024) ++g_count.decode_small;
@@ -1798,7 +1808,7 @@ int wrap_mode(std::uint32_t wm, bool direct) {
 }
 
 void run(Batch &b) {
-    const Timed timed(g_us.draw);
+    const Timed timed(g_us.draw, "draw setup");
     const Setup &s = b.s;
     const std::uint32_t cls = storage(s.fpsm);
     const int bottom = std::min(static_cast<int>(s.scay1), static_cast<int>(std::ceil(b.maxy)));
@@ -2002,6 +2012,7 @@ void run(Batch &b) {
     const float st_x = s.fst ? 1.0f : tw, st_y = s.fst ? 1.0f : th;
 
     const std::uint64_t gl_start = platform::clock_us();
+    const char *const doing_before = g_render_doing.exchange("GL draw calls", std::memory_order_relaxed);
     for (const Pass &p : passes) {
         const Program *prog = program(p.bits);
         if (!prog) {
@@ -2052,6 +2063,7 @@ void run(Batch &b) {
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     g_us.gl += platform::clock_us() - gl_start;
+    g_render_doing.store(doing_before, std::memory_order_relaxed);
     {
         const int x0 = std::max(sx0, static_cast<int>(std::floor(b.minx))), x1 = std::min(sx1, static_cast<int>(std::ceil(b.maxx)));
         const int y0 = std::max(sy0, static_cast<int>(std::floor(b.miny))), y1 = std::min(sy1, static_cast<int>(std::ceil(b.maxy)));
@@ -2199,7 +2211,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
                 char key[192];
                 std::snprintf(key, sizeof key, "clut page %u in bp %u bw %u psm %02X h %u, last %s", first / kPage, t->bp, t->bw, t->psm, t->h, t->drew);
                 ++g_clut_from[key];
-                cpu_mark(first, end, true);  // draws there go to the CPU from now on
+                if (kCpuDraws) cpu_mark(first, end, true);  // draws there go to the CPU from now on
             }
             download(*t, why, pages_in(*t, first, end));
         }
@@ -2292,7 +2304,7 @@ void note_slow_frame() {
 bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     if (!ensure()) return false;
     note_slow_frame();
-    const Timed timed(g_us.present);
+    const Timed timed(g_us.present, "present");
     flush();
     apply_written();
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
