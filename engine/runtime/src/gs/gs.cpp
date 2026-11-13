@@ -405,6 +405,10 @@ void load_clut(std::uint64_t tex0) {
     const std::uint32_t entries = eight ? 256u : 16u;
     const std::uint32_t texclut = static_cast<std::uint32_t>(g_state.texclut);
     if (hw::on()) {
+        // GT4 races load most CLUTs right after drawing them on the GPU: those stay there,
+        // and the CPU does not wait for the GPU to finish (docs/PORT_NOTES.md, test 25).
+        if (eight && !csm && cpsm == PSMCT32 && hw::clut_on_gpu(cbp)) return;
+        hw::before_clut_load(eight && !csm);
         std::uint32_t first, end;
         const std::uint32_t cformat = cpsm == 0 ? PSMCT32 : cpsm;
         if (csm) hw::range(cbp, texclut & 0x3Fu, cformat, ((texclut >> 6) & 0x3Fu) * 16, (texclut >> 12) & 0x3FFu, entries, 1, first, end);
@@ -1523,6 +1527,7 @@ std::string g_state_error;
 
 void render_state(ps2::state::Stream &s) {
     flush_and_wait();
+    if (s.saving()) hw::clut_to_ram();
     s.pod(g_state);
     ++g_setup_generation;
     s.pod(g_pmode);

@@ -76,6 +76,7 @@ std::unordered_map<std::string, WhyCount> g_up_by;  // uploads of RAM changes, b
 
 struct Counters {
     std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped, page_moved, page_own, page_skipped;
+    std::uint64_t gpu_cluts, gpu_clut_draws;  // CLUTs kept on the GPU, palette draws reading one
 } g_count{};
 
 void warn(const char *what) {
@@ -102,6 +103,12 @@ __attribute__((format(printf, 1, 2))) void trace(const char *fmt, ...) {
     va_end(args);
     std::fprintf(stderr, "[trace] %s\n", line);
     if (!g_trace_left) std::fprintf(stderr, "[trace] end\n");
+}
+void start_trace(const char *from, std::uint64_t n) {
+    if (g_traced) return;
+    g_traced = true;
+    g_trace_left = kTraceEvents;
+    std::fprintf(stderr, "[trace] the next %d GS events in order, from %s %llu on\n", kTraceEvents, from, static_cast<unsigned long long>(n));
 }
 
 // ---------------------------------------------------------------- GS memory bookkeeping
@@ -233,6 +240,38 @@ struct Target {
 };
 
 std::vector<std::unique_ptr<Target>> g_targets;
+
+// A CLUT left on the GPU (clut_on_gpu, test 25): GT4 draws a race's CLUTs with the GS and
+// loads each right away; loading them on the CPU waited for the GPU every time (2,610 CLUT
+// downloads in 30 s of a race, test 24). Kept, it is the 16 x 16 pixels at ox, oy of target
+// t as GL drew them, and palette draws read it there. Anything that would change those
+// pixels in GL (a draw, an upload, dropping t) first brings it to g_state.clut
+// (materialize_clut), as does anything on the CPU that needs it.
+struct GpuClut {
+    bool on = false;
+    Target *t = nullptr;
+    std::uint32_t cbp = 0, ox = 0, oy = 0, id = 0;  // id: Setup::gpu_clut of draws reading it
+} g_gpu_clut;
+std::uint32_t g_gpu_clut_ids = 0;
+enum ClutWhy { kClutReplaced, kClutPartial, kClutFormat, kClutSameTarget, kClutDrawnOver, kClutUploaded, kClutDropped, kClutSaved, kClutCount };
+const char *const kClutName[kClutCount] = {"replaced by a CPU load", "a partial CPU load over it", "a draw in another format or filter",
+                                           "a draw into its own target", "drawn over", "RAM sent over it", "its target dropped", "a save state"};
+std::uint64_t g_clut_ram[kClutCount], g_clut_ram_shown[kClutCount];
+enum ClutRefused { kRefusedTwo, kRefusedPlace, kRefusedNeed, kRefusedCount };
+const char *const kRefusedName[kRefusedCount] = {"two targets drew there", "not 16 x 16 pixels of one 32-bit target", "RAM changed there"};
+std::uint64_t g_clut_refused[kRefusedCount], g_clut_refused_shown[kRefusedCount];
+void materialize_clut(int why);
+// Whether pixels x0..x1, y0..y1 (exclusive ends) of the kept CLUT's target hold some of it.
+bool clut_hits(int x0, int y0, int x1, int y1) {
+    const int ox = static_cast<int>(g_gpu_clut.ox), oy = static_cast<int>(g_gpu_clut.oy);
+    return x0 < ox + 16 && ox < x1 && y0 < oy + 16 && oy < y1;
+}
+// PS2_NO_GPU_CLUT=1 loads every CLUT on the CPU, as before test 25. Read at the first call:
+// on the Vita, options.txt sets the environment after static init.
+bool gpu_cluts_off() {
+    static const bool v = std::getenv("PS2_NO_GPU_CLUT") != nullptr;
+    return v;
+}
 
 // Pages of a target by index (row of pages * pages per row + column), lo..hi inclusive.
 struct Pages {
@@ -408,6 +447,7 @@ struct Setup {
     std::uint32_t tbp, tbw, tpsm, tw, th, tcc, tfx, cpsm, csa, bilinear;
     std::uint32_t wms, wmt, minu, maxu, minv, maxv;
     std::uint32_t ta0, ta1, aem, fogcol, clut;
+    std::uint32_t gpu_clut;  // the id of the kept CLUT (g_gpu_clut) its palette is, or 0
 };
 
 struct GLVertex {
@@ -514,7 +554,13 @@ Setup make_setup(const State &st) {
         if (palette) {
             s.cpsm = static_cast<std::uint32_t>(c.tex0 >> 51) & 0xFu;
             s.csa = static_cast<std::uint32_t>(c.tex0 >> 56) & 0x1Fu;
-            s.clut = clut_hash(s.tpsm, s.csa);
+            // A kept CLUT serves PSMT8 draws whose colours the shader looks up (bind_texture's
+            // `palette`); any other draw reads g_state.clut on the CPU.
+            if (g_gpu_clut.on) {
+                if (s.tpsm == PSMT8 && s.cpsm == PSMCT32 && (!s.bilinear || (s.wms != 3 && s.wmt != 3))) s.gpu_clut = g_gpu_clut.id;
+                else materialize_clut(kClutFormat);
+            }
+            s.clut = s.gpu_clut ? s.gpu_clut : clut_hash(s.tpsm, s.csa);
         }
         const bool texa = s.tpsm == PSMCT24 || s.tpsm == PSMZ24 || is16(s.tpsm) || (palette && s.cpsm != PSMCT32 && s.cpsm != PSMCT24);
         if (texa) {
@@ -555,6 +601,7 @@ enum : std::uint32_t {
     kNearest = 1u << 22,
     kPalette = 1u << 23,            // the texture holds CLUT indices; colours come from u_pal
     kRemap = 1u << 24,              // with kPalette: PSMT8 indices read from the 32-bit target GL drew them in
+    kPalTarget = 1u << 25,          // with kPalette: the CLUT is read from the target GL drew it in (u_pal, u_pc)
 };
 
 const char *kVertexShader = R"(
@@ -637,7 +684,15 @@ vec2 pal_tap(vec2 p) { return vec2(wrap(p.x, u_wrap.x, u_wrap.z, u_off.z, WRAPS)
 float pal_index(vec2 texel) { return floor(texture2D(u_tex, texel * u_st.zw).r * 255.0 + 0.5); }
 vec2 pal_tap(vec2 p) { return p; }
 #endif
-#if PALETTE
+#if PALETTE && PALTARGET
+// u_pal is the target holding the CLUT: 16 x 16 pixels from u_pc.xy, entries 8-15 and 16-23
+// of every 32 in each other's place (CSM1, as gs.cpp load_clut reads them).
+uniform vec4 u_pc;  // xy: the CLUT's first pixel; zw: 1 / the target texture's size
+vec4 pal_colour(float i) {
+    float pc_j = i + 8.0 * (pmod(floor(i / 8.0), 2.0) - pmod(floor(i / 16.0), 2.0));
+    return texture2D(u_pal, (u_pc.xy + vec2(pmod(pc_j, 16.0), floor(pc_j / 16.0)) + 0.5) * u_pc.zw);
+}
+#elif PALETTE
 vec4 pal_colour(float i) { return texture2D(u_pal, vec2((i + 0.5) / 256.0, u_palrow)); }
 #endif
 
@@ -777,7 +832,7 @@ void main() {
 
 struct Program {
     GLuint id = 0;
-    GLint xform, st, off, wrap, fog, ref, dstn, sa, sb, sd, sc, mask, palrow, rp;
+    GLint xform, st, off, wrap, fog, ref, dstn, sa, sb, sd, sc, mask, palrow, rp, pc;
 };
 std::unordered_map<std::uint32_t, Program> g_programs;
 GLuint g_blit = 0, g_copy = 0;
@@ -843,14 +898,16 @@ const Program *program(std::uint32_t bits) {
     def("NEAREST", bits & kNearest ? 1 : 0);
     def("PALETTE", bits & kPalette ? 1 : 0);
     def("REMAP", bits & kRemap ? 1 : 0);
+    def("PALTARGET", bits & kPalTarget ? 1 : 0);
     Program p;
     const auto started = std::chrono::steady_clock::now();
     p.id = link(kPrecision + kVertexShader, defs + kFragmentShader, {"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
-    std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u fetch %u date %u atst %u wrap %u %u)\n",
+    std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u)\n",
                  static_cast<unsigned long long>(g_programs.size() + 1), took,
-                 p.id ? "" : " FAILED", bits, bits & kTex ? 1u : 0u, (bits >> kTfxShift) & 3u, bits & kPalette ? 1u : 0u, bits & kRemap ? 1u : 0u, bits & kFetch ? 1u : 0u,
+                 p.id ? "" : " FAILED", bits, bits & kTex ? 1u : 0u, (bits >> kTfxShift) & 3u, bits & kPalette ? 1u : 0u, bits & kRemap ? 1u : 0u,
+                 bits & kPalTarget ? 1u : 0u, bits & kFetch ? 1u : 0u,
                  (bits >> kDateShift) & 3u, (bits >> kAtstShift) & 7u, (bits >> kWrapSShift) & 3u, (bits >> kWrapTShift) & 3u);
     if (p.id) {
         glUseProgram(p.id);
@@ -872,6 +929,7 @@ const Program *program(std::uint32_t bits) {
         p.mask = glGetUniformLocation(p.id, "u_mask");
         p.palrow = glGetUniformLocation(p.id, "u_palrow");
         p.rp = glGetUniformLocation(p.id, "u_rp");
+        p.pc = glGetUniformLocation(p.id, "u_pc");
     }
     const Program &stored = g_programs[bits] = p;
     return stored.id ? &stored : nullptr;
@@ -942,6 +1000,8 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     x1 = std::min(x1, t.w);
     y1 = std::min(y1, t.h);
     if (x0 >= x1 || y0 >= y1) return;
+    if (g_gpu_clut.on && g_gpu_clut.t == &t && clut_hits(static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1)))
+        materialize_clut(kClutUploaded);
     const Timed timed_why(g_up_why[why].us, "uploads to GL");
     trace("  upload to bp %u bw %u psm %02X: %ux%u at %u,%u (%s)", t.bp, t.bw, t.psm, x1 - x0, y1 - y0, x0, y0, kUpName[why]);
     ++g_up_why[why].n;
@@ -1132,11 +1192,7 @@ void download(Target &t, int why, Pages want = kAllPages) {
     ++g_why[why].n;
     ++g_count.downloads;
     trace("  download from bp %u bw %u psm %02X pages %u-%u (%s), last drawn: %s", t.bp, t.bw, t.psm, want.lo, std::min(want.hi, 9999u), kWhyName[why], t.drew);
-    if (why == kWhyClut && !g_traced && g_why[kWhyClut].n >= kTraceAfter) {
-        g_traced = true;
-        g_trace_left = kTraceEvents;
-        std::fprintf(stderr, "[trace] the next %d GS events in order, from CLUT download %llu on\n", kTraceEvents, static_cast<unsigned long long>(g_why[kWhyClut].n));
-    }
+    if (why == kWhyClut && g_why[kWhyClut].n >= kTraceAfter) start_trace("CLUT download", g_why[kWhyClut].n);
 }
 
 // Every GXM render target that may exist: slots, the two scratch copies, the display, and
@@ -1150,6 +1206,7 @@ std::size_t render_targets() {
 // Forgets target i (its pixels must be in RAM already); its slot becomes free.
 void drop_target(std::size_t i) {
     Target &t = *g_targets[i];
+    if (g_gpu_clut.on && g_gpu_clut.t == &t) materialize_clut(kClutDropped);
     if (g_read_copy.of == &t) g_read_copy.of = nullptr;
     if (t.slot >= 0 && g_slots[t.slot].owner == &t) g_slots[t.slot].owner = nullptr;
     glDeleteTextures(1, &t.tex);
@@ -1344,6 +1401,8 @@ struct Bound {
     bool direct = false, rgb24 = false, palette = false, remap = false;
     float palette_row = 0;  // u_palrow
     float rp[3] = {};       // u_rp, for remap
+    GLuint pal_tex = 0;     // the target holding a kept CLUT (kPalTarget), else g_palettes is used
+    float pc[4] = {};       // u_pc
 };
 
 std::uint32_t texel(const Setup &s, std::uint32_t raw) {
@@ -1488,6 +1547,81 @@ float palette_row(const Setup &s) {
     return (static_cast<float>(r) + 0.5f) / kPaletteRows;
 }
 
+// Brings the kept CLUT to g_state.clut: its pixels straight from GL (the target's pages in
+// RAM may hold something newer by now), in the order gs.cpp load_clut reads them.
+void materialize_clut(int why) {
+    if (!g_gpu_clut.on) return;
+    const GpuClut c = g_gpu_clut;
+    g_gpu_clut.on = false;
+    ++g_clut_ram[why];
+    trace("  CLUT at %X to RAM: %s", c.cbp * 256u, kClutName[why]);
+    const Timed timed(g_us.download, "downloads from GL");
+    gpu_wait();
+    std::uint32_t px[256];
+#ifdef __vita__
+    glBindTexture(GL_TEXTURE_2D, c.t->tex);
+    const std::uint32_t *texels = static_cast<const std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D));
+    for (std::uint32_t y = 0; y < 16; ++y) std::memcpy(px + y * 16, texels + static_cast<std::size_t>(c.oy + y) * c.t->w + c.ox, 16 * 4);
+#else
+    if (!g_read_fbo) glGenFramebuffers(1, &g_read_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_read_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c.t->tex, 0);
+    glReadPixels(static_cast<GLint>(c.ox), static_cast<GLint>(c.oy), 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px);
+#endif
+    for (std::uint32_t i = 0; i < 256; ++i) g_state.clut[i] = px[(i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1)];
+}
+
+// Where in 32-bit target t a 256-entry CSM1 CLUT at cbp lies as one 16 x 16 square, pixel for
+// pixel at the addresses load_clut reads; false when it does not. Remembered per bp, bw, cbp.
+std::unordered_map<std::uint64_t, std::uint32_t> g_clut_places;  // ox | oy << 16 | 1 << 31, or 0: none
+bool clut_place(const Target &t, std::uint32_t cbp, std::uint32_t &ox, std::uint32_t &oy) {
+    if (t.psm != PSMCT32 || cbp < t.bp || !t.bw) return false;
+    const std::uint64_t key = t.bp | static_cast<std::uint64_t>(t.bw) << 14 | static_cast<std::uint64_t>(cbp) << 20;
+    auto it = g_clut_places.find(key);
+    if (it == g_clut_places.end()) {
+        std::uint32_t v = 0;
+        const std::uint32_t k = (cbp - t.bp) / 32, per_row = pages_per_row(t);
+        const std::uint32_t px = k % per_row * 64, py = k / per_row * 32, start = address32(cbp, 1, 0, 0);
+        for (std::uint32_t y = 0; y < 32 && !v; ++y)
+            for (std::uint32_t x = 0; x < 64; ++x)
+                if (address32(t.bp, t.bw, px + x, py + y) == start) {
+                    v = (px + x) | (py + y) << 16 | 1u << 31;
+                    break;
+                }
+        for (std::uint32_t y = 0; y < 16 && v; ++y)
+            for (std::uint32_t x = 0; x < 16; ++x)
+                if (address32(cbp, 1, x, y) != address32(t.bp, t.bw, (v & 0xFFFFu) + x, ((v >> 16) & 0x7FFFu) + y)) {
+                    v = 0;
+                    break;
+                }
+        it = g_clut_places.emplace(key, v).first;
+    }
+    if (!it->second) return false;
+    ox = it->second & 0xFFFFu;
+    oy = (it->second >> 16) & 0x7FFFu;
+    return ox + 16 <= t.w && oy + 16 <= t.h;
+}
+
+// The draw's palette: the kept CLUT, read where GL drew it, or a row of g_palettes.
+void use_palette(const Setup &s, const Target &into, Bound &out) {
+    out.palette = true;
+    ++g_count.palette_draws;
+    if (s.gpu_clut && g_gpu_clut.on && g_gpu_clut.id == s.gpu_clut) {
+        if (g_gpu_clut.t != &into) {
+            const Target &t = *g_gpu_clut.t;
+            out.pal_tex = t.tex;
+            out.pc[0] = static_cast<float>(g_gpu_clut.ox);
+            out.pc[1] = static_cast<float>(g_gpu_clut.oy);
+            out.pc[2] = 1.0f / static_cast<float>(t.w);
+            out.pc[3] = 1.0f / static_cast<float>(t.ah);
+            ++g_count.gpu_clut_draws;
+            return;
+        }
+        materialize_clut(kClutSameTarget);  // GL cannot read the target it draws into
+    }
+    out.palette_row = palette_row(s);
+}
+
 // Past kTextureEntries entries or kTextureTexels, drops the least recently used third.
 void evict_textures() {
     if (g_textures.size() < kTextureEntries && g_texture_texels < kTextureTexels) return;
@@ -1626,9 +1760,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         out.rp[0] = static_cast<float>((s.tbp - t.bp) / 32);
         out.rp[1] = static_cast<float>(std::max<std::uint32_t>(1, s.tbw / 2));  // pages per row, as page_address counts them
         out.rp[2] = static_cast<float>(t.bw);
-        out.palette = true;
-        out.palette_row = palette_row(s);
-        ++g_count.palette_draws;
+        use_palette(s, into, out);
         ++g_count.remapped;
         return true;
     }
@@ -1691,11 +1823,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     out.norm_h = 1.0f / static_cast<float>(kh);
     out.off_x = -static_cast<float>(x0);
     out.off_y = -static_cast<float>(y0);
-    if (palette) {
-        out.palette = true;
-        out.palette_row = palette_row(s);
-        ++g_count.palette_draws;
-    }
+    if (palette) use_palette(s, into, out);
     evict_textures();  // after the copy of e.tex above: eviction never takes the newest entry
     return true;
 }
@@ -1893,7 +2021,7 @@ void run(Batch &b) {
     std::uint32_t common = 0;
     if (s.tme) {
         common |= kTex | (s.tfx << kTfxShift) | (s.tcc ? kTcc : 0u) | (tex.rgb24 ? kRgb24 : 0u) | (s.bilinear ? 0u : kNearest) | (tex.palette ? kPalette : 0u) |
-                  (tex.remap ? kRemap : 0u);
+                  (tex.remap ? kRemap : 0u) | (tex.pal_tex ? kPalTarget : 0u);
         common |= static_cast<std::uint32_t>(wrap_mode(s.wms, tex.direct || tex.remap)) << kWrapSShift;
         common |= static_cast<std::uint32_t>(wrap_mode(s.wmt, tex.direct || tex.remap)) << kWrapTShift;
     }
@@ -1979,6 +2107,16 @@ void run(Batch &b) {
     const int sx0 = static_cast<int>(s.scax0), sy0 = static_cast<int>(s.scay0);
     const int sx1 = std::min(static_cast<int>(s.scax1), static_cast<int>(t->w) - 1), sy1 = std::min(static_cast<int>(s.scay1), static_cast<int>(t->h) - 1);
     if (sx1 < sx0 || sy1 < sy0) return;
+    // The pixels the draw can reach. GL fills the pixels of a triangle whose centres lie
+    // inside it, right and bottom edges left out: vertices are at GS x + 0.5, so pixel i
+    // is filled only when i < max x - 0.5. Points and lines reach at most the pixel holding
+    // max x. (Before test 25 this was max x + 1: a 64 x 32 draw into one page marked the
+    // pages right of and below it as drawn, and their bytes were downloaded for nothing.)
+    const bool tri = s.kind == 2;
+    const auto last = [&](float m) { return static_cast<int>(tri ? std::ceil(m - 0.5f) - 1.0f : std::floor(m)); };
+    const int dx0 = std::max(sx0, static_cast<int>(std::floor(b.minx))), dx1 = std::min(sx1, last(b.maxx));
+    const int dy0 = std::max(sy0, static_cast<int>(std::floor(b.miny))), dy1 = std::min(sy1, last(b.maxy));
+    if (g_gpu_clut.on && g_gpu_clut.t == t && dx0 <= dx1 && dy0 <= dy1 && clut_hits(dx0, dy0, dx1 + 1, dy1 + 1)) materialize_clut(kClutDrawnOver);
     if (fetch || date)
         copy_for_reads(*t, std::max(sx0, static_cast<int>(std::floor(b.minx))), std::max(sy0, static_cast<int>(std::floor(b.miny))),
                        std::min(sx1, static_cast<int>(std::ceil(b.maxx))) + 1, std::min(sy1, static_cast<int>(std::ceil(b.maxy))) + 1, sx0, sy0, sx1 + 1,
@@ -2002,7 +2140,8 @@ void run(Batch &b) {
     if (s.tme) {
         if (tex.palette) {
             glActiveTexture(GL_TEXTURE2);
-            glBindTexture(GL_TEXTURE_2D, g_palettes);
+            glBindTexture(GL_TEXTURE_2D, tex.pal_tex ? tex.pal_tex : g_palettes);
+            if (tex.pal_tex) texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
             if (tex.remap) {
                 glActiveTexture(GL_TEXTURE3);
                 glBindTexture(GL_TEXTURE_2D, g_remap);
@@ -2053,7 +2192,8 @@ void run(Batch &b) {
         glUseProgram(prog->id);
         glUniform4f(prog->xform, 2.0f / static_cast<float>(t->w), 2.0f / static_cast<float>(t->ah), 0, 0);
         if (s.tme) {
-            if (tex.palette) glUniform1f(prog->palrow, tex.palette_row);
+            if (tex.pal_tex) glUniform4f(prog->pc, tex.pc[0], tex.pc[1], tex.pc[2], tex.pc[3]);
+            else if (tex.palette) glUniform1f(prog->palrow, tex.palette_row);
             if (tex.remap) glUniform4f(prog->rp, tex.rp[0], tex.rp[1], tex.rp[2], 0);
             glUniform4f(prog->st, st_x, st_y, tex.norm_w, tex.norm_h);
             glUniform4f(prog->off, tex.off_x, tex.off_y, tw, th);
@@ -2096,8 +2236,7 @@ void run(Batch &b) {
     g_us.gl += platform::clock_us() - gl_start;
     g_render_doing.store(doing_before, std::memory_order_relaxed);
     {
-        const int x0 = std::max(sx0, static_cast<int>(std::floor(b.minx))), x1 = std::min(sx1, static_cast<int>(std::ceil(b.maxx)));
-        const int y0 = std::max(sy0, static_cast<int>(std::floor(b.miny))), y1 = std::min(sy1, static_cast<int>(std::ceil(b.maxy)));
+        const int x0 = dx0, x1 = dx1, y0 = dy0, y1 = dy1;
         if (x0 <= x1 && y0 <= y1) {
             mark_dirty(*t, static_cast<std::uint32_t>(std::max(x0, 0)), static_cast<std::uint32_t>(std::max(y0, 0)), static_cast<std::uint32_t>(x1),
                        static_cast<std::uint32_t>(y1));
@@ -2236,7 +2375,7 @@ void flush() {
               s.tbw, s.tpsm, 1u << s.tw, 1u << s.th, s.cpsm, s.csa,
               n.direct != before.direct ? "sampled in place" : n.remapped != before.remapped ? "indices read in place" : "",
               n.decodes != before.decodes ? "decoded" : n.decode_same != before.decode_same ? "unchanged" : "",
-              n.palettes != before.palettes ? ", new palette" : "", n.copies != before.copies ? ", copied" : "", s.abe, s.a, s.b, s.c, s.d, s.fix, s.ate,
+              n.gpu_clut_draws != before.gpu_clut_draws ? ", CLUT read on the GPU" : n.palettes != before.palettes ? ", new palette" : "", n.copies != before.copies ? ", copied" : "", s.abe, s.a, s.b, s.c, s.d, s.fix, s.ate,
               s.atst, s.aref, s.afail, s.zte, s.ztst, s.zmsk, s.fbmsk, s.date);
     }
     g_batch.v.clear();
@@ -2328,6 +2467,58 @@ void before_write(std::uint32_t first, std::uint32_t end) {
     trace("CPU writes bytes %X-%X (image transfer)", first, end);
     before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
+}
+
+bool clut_on_gpu(std::uint32_t cbp) {
+    if (!g_ready || g_broken || gpu_cluts_off()) return false;
+    const std::uint32_t first = cbp * 256u, end = first + 1024u;
+    if (end > kMemorySize) return false;
+    flush();  // the batch so far reads the CLUT before this one
+    apply_written();
+    Target *found = nullptr;
+    for (auto &tp : g_targets) {
+        Target &t = *tp;
+        if (t.stale || !t.span.hits(first, end) || !dirty_in(t, pages_in(t, first, end))) continue;
+        if (found) {
+            ++g_clut_refused[kRefusedTwo];
+            return false;
+        }
+        found = &t;
+    }
+    if (!found) return false;  // RAM has it: loading it costs no wait
+    std::uint32_t ox, oy;
+    if (!clut_place(*found, cbp, ox, oy)) {
+        ++g_clut_refused[kRefusedPlace];
+        return false;
+    }
+    const Pages p = pages_in(*found, first, end);
+    const std::uint32_t per_row = pages_per_row(*found);
+    for (std::uint32_t k = p.lo; k <= p.hi; ++k)
+        if (k / per_row < 64 && (found->need >> (k / per_row) & 1) && (found->need_cols[k / per_row] >> (k % per_row) & 1)) {
+            ++g_clut_refused[kRefusedNeed];
+            return false;
+        }
+    if (!++g_gpu_clut_ids) ++g_gpu_clut_ids;  // 0 means none
+    g_gpu_clut = {true, found, cbp, ox, oy, g_gpu_clut_ids};
+    ++g_count.gpu_cluts;
+    trace("CLUT at %X kept on the GPU: bp %u bw %u at %u,%u", first, found->bp, found->bw, ox, oy);
+    if (g_count.gpu_cluts >= kTraceAfter) start_trace("CLUT kept on the GPU", g_count.gpu_cluts);
+    return true;
+}
+
+void before_clut_load(bool whole) {
+    if (!g_gpu_clut.on) return;
+    flush();  // the batch so far reads the kept CLUT
+    if (!whole) {
+        materialize_clut(kClutPartial);
+        return;
+    }
+    g_gpu_clut.on = false;
+    ++g_clut_ram[kClutReplaced];
+}
+
+void clut_to_ram() {
+    if (g_gpu_clut.on) materialize_clut(kClutSaved);
 }
 
 bool draw_on_cpu(const State &st, const Vertex *v, int count) {
@@ -2473,6 +2664,7 @@ void frame_shown() {
 }
 
 void reset() {
+    g_gpu_clut.on = false;  // GS memory was cleared or replaced (a save state loads g_state.clut itself)
     g_batch.open = false;
     g_batch.v.clear();
     g_written.clear();
@@ -2620,6 +2812,28 @@ void stats() {
         for (std::size_t i = 0; i < v.size() && i < 6; ++i) line += (line.empty() ? "" : "; ") + std::to_string(v[i].second) + " x " + v[i].first;
         std::fprintf(stderr, "[hw] CLUT downloads since last: %s\n", line.c_str());
         g_clut_from.clear();
+    }
+    {
+        static std::uint64_t kept_shown = 0, draws_shown = 0;
+        std::string ram, refused;
+        for (int i = kClutPartial; i < kClutCount; ++i)
+            if (g_clut_ram[i] != g_clut_ram_shown[i])
+                ram += (ram.empty() ? "" : ", ") + std::string(kClutName[i]) + " " + std::to_string(g_clut_ram[i] - g_clut_ram_shown[i]);
+        for (int i = 0; i < kRefusedCount; ++i)
+            if (g_clut_refused[i] != g_clut_refused_shown[i])
+                refused += (refused.empty() ? "" : ", ") + std::string(kRefusedName[i]) + " " + std::to_string(g_clut_refused[i] - g_clut_refused_shown[i]);
+        if (g_count.gpu_cluts != kept_shown || !refused.empty() || gpu_cluts_off())
+            std::fprintf(stderr,
+                         "[hw] CLUTs kept on the GPU since last%s: %llu (palette draws reading one: %llu; replaced before the CPU needed them: %llu); "
+                         "brought to RAM for: %s; not kept (downloaded): %s\n",
+                         gpu_cluts_off() ? " (off: PS2_NO_GPU_CLUT)" : "", static_cast<unsigned long long>(g_count.gpu_cluts - kept_shown),
+                         static_cast<unsigned long long>(g_count.gpu_clut_draws - draws_shown),
+                         static_cast<unsigned long long>(g_clut_ram[kClutReplaced] - g_clut_ram_shown[kClutReplaced]), ram.empty() ? "nothing" : ram.c_str(),
+                         refused.empty() ? "none" : refused.c_str());
+        kept_shown = g_count.gpu_cluts;
+        draws_shown = g_count.gpu_clut_draws;
+        std::copy(std::begin(g_clut_ram), std::end(g_clut_ram), g_clut_ram_shown);
+        std::copy(std::begin(g_clut_refused), std::end(g_clut_refused), g_clut_refused_shown);
     }
     if (!g_overlaps.empty()) {
         std::sort(g_overlaps.begin(), g_overlaps.end(), [](const Overlap &a, const Overlap &b) { return a.n > b.n; });

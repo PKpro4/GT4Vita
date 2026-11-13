@@ -1139,6 +1139,48 @@ Changes for test 16:
   output); render-thread draw setup split into target lookup, texture lookup and palette
   rows. Every IOP module load is logged with its name and address.
 
+### Hardware test 24 (2026-11-13)
+
+- The purple block at the race start is gone (owner); 1,680 FBW 0 draws moved into the
+  target holding their page.
+- Movie menus 5.8-7.9 fps (test 23: 4.7-6.1); the natives were taken every time, none
+  declined. Still slowish per call (luma about 11 us, residual about 9.5 us). IPU by part:
+  BDEC coefficients 6.3%, CSC 5.7%, IDCT 2.8%, input 2.6%, output 1.5% of all samples.
+- Car menus 1-1.8 fps, render-bound: per 30 s, target copies 9.5-13 s, downloads 5.5-7.3 s,
+  GPU wait 4.7-6.8 s; 1,800-3,500 partial-mask batches reading their own frame.
+- Race 1.0-1.2 fps. Per 30 s: 2,610 CLUT downloads (6.6 s), 2,649 texture downloads (2,590 of
+  them "PSMT8 mid-page"), GPU wait 10.2 s. The trace showed the pattern, repeated about 90
+  times a frame: three draws of 64 x 32 pixels into page 0 of target bp 15936 bw 10 (or
+  16288), which are eight CLUTs side by side; then eight 8 x 32 strips into the frame, each
+  with the PSMT8 texture at tbp 15972 (page 1 of that target) and the next of those CLUTs.
+  Each pattern downloaded page 0 (the first CLUT) and pages 1-2 (the texture), two GPU waits.
+  GL never drew pages 1-2: a draw's drawn area was taken one pixel too far right and down
+  (64 x 32 counted as 66 x 34), so the next page counted as drawn.
+
+### Changes for test 25 (2026-11-13; no PC game runs; eboot 311860ce…)
+
+- **Drawn area exact** (`run`): a triangle fills pixel i only when i < max x - 0.5 (vertices
+  are at GS x + 0.5; right and bottom edges are left out); points and lines up to the pixel
+  holding max x. Pages next to a draw no longer count as drawn, so the race's strip texture
+  in page 1 is no longer downloaded (and no longer decoded again each time).
+- **CLUTs kept on the GPU** (`clut_on_gpu`, `materialize_clut`): a 256-entry 32-bit CSM1 CLUT
+  load from pages that one target drew (and RAM lacks) is not downloaded. The renderer notes
+  where its 16 x 16 pixels are in that target (checked address by address against what
+  `load_clut` reads; the race's CLUTs at bp 15936/16288 + 0, 4, … 32 all qualify, checked on
+  the PC with the GS address tables), and palette draws read the colours there (shader bit
+  `kPalTarget`, uniform `u_pc`; same entry order as `load_clut`, checked for all 256). The
+  CLUT comes to `g_state.clut` (straight from the GL pixels, one GPU wait) before anything
+  changes those pixels in GL (a draw over them, an upload, the target dropped), before a
+  partial CPU CLUT load, a draw that needs the colours on the CPU (another format, filtered
+  region repeat), a draw into the CLUT's own target, and a save state. A full CPU load
+  replaces it with no wait. Expected in the race: no GPU wait for the strip pattern at all.
+  `PS2_NO_GPU_CLUT=1` (options.txt) turns it off. Logged: `[hw] CLUTs kept on the GPU since
+  last: …` (kept, palette draws reading one, replaced, brought to RAM by reason, not kept by
+  reason); `[trace]` now starts at the 4,000th kept CLUT (or 4,000th CLUT download).
+- Not done: PSMT8 textures starting mid-page read in place (not needed for this pattern
+  once the page is no longer counted as drawn; `PSMT8 mid-page` in the texture download line
+  shows if it still happens).
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the
