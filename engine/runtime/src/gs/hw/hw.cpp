@@ -76,6 +76,7 @@ std::unordered_map<std::string, WhyCount> g_up_by;  // uploads of RAM changes, b
 
 struct Counters {
     std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped, page_moved, page_own, page_skipped;
+    std::uint64_t write_skipped, moved_pages, moved_batches;  // pages a CPU write replaced whole (not downloaded); overlap pages copied on the GPU
     std::uint64_t gpu_cluts, gpu_clut_draws;  // CLUTs kept on the GPU, palette draws reading one
 } g_count{};
 
@@ -270,6 +271,16 @@ bool clut_hits(int x0, int y0, int x1, int y1) {
 // on the Vita, options.txt sets the environment after static init.
 bool gpu_cluts_off() {
     static const bool v = std::getenv("PS2_NO_GPU_CLUT") != nullptr;
+    return v;
+}
+// PS2_NO_WRITE_SKIP=1: CPU writes download every page they touch, as before test 26.
+bool no_write_skip() {
+    static const bool v = std::getenv("PS2_NO_WRITE_SKIP") != nullptr;
+    return v;
+}
+// PS2_NO_PAGE_MOVES=1: a target taking pages of another gets them through RAM, as before test 26.
+bool no_page_moves() {
+    static const bool v = std::getenv("PS2_NO_PAGE_MOVES") != nullptr;
     return v;
 }
 
@@ -1326,6 +1337,111 @@ void evict_targets(const Target *keep) {
     }
 }
 
+// Pages a target takes over from another of the same format, copied on the GPU instead of
+// going through RAM (test 26): in a race GT4 draws a 128 x 256 picture (bp 6720 bw 2) over
+// the first pages of its 640 x 448 frame (bp 6720 bw 10) and back every frame, and each way
+// was a download that waited for the GPU and then an upload (test 25: 47 times each way in
+// 30 s). Calls f(o page k, row, column, source x, y, t's row, column, x, y) for each page of
+// `shared` GL drew in o; false when one of them cannot be copied (then none is).
+template <class F> bool each_move(const Target &o, const Target &t, Pages shared, F f) {
+    if (o.psm != t.psm) return false;
+    const std::int64_t diff = static_cast<std::int64_t>(o.bp) - static_cast<std::int64_t>(t.bp);  // blocks; 32 a page
+    if (diff % 32) return false;
+    std::uint32_t pw, ph;
+    page_dims(o.psm, pw, ph);
+    const std::uint32_t oper = pages_per_row(o), tper = pages_per_row(t);
+    for (std::uint32_t r = shared.lo / oper; r <= std::min<std::uint32_t>(shared.hi / oper, 63); ++r) {
+        if (!(o.dirty >> r & 1)) continue;
+        const std::uint64_t cols = o.cols[r] & columns(shared, r, oper);
+        for (std::uint32_t c = 0; c < 64; ++c) {
+            if (!(cols >> c & 1)) continue;
+            if ((o.need >> r & 1) && (o.need_cols[r] >> c & 1)) return false;  // RAM changed there too
+            const std::int64_t kt = static_cast<std::int64_t>(r) * oper + c + diff / 32;
+            if (kt < 0) return false;
+            const std::uint32_t tr = static_cast<std::uint32_t>(kt) / tper, tc = static_cast<std::uint32_t>(kt) % tper;
+            const std::uint32_t ox = c * pw, oy = r * ph, tx = tc * pw, ty = tr * ph;
+            if (tr >= 64 || tc >= 64 || ox + pw > o.w || oy + ph > o.h || tx + pw > t.w || ty + ph > t.h) return false;
+            if (!f(r * oper + c, r, c, ox, oy, tr, tc, tx, ty)) return false;
+        }
+    }
+    return true;
+}
+
+bool can_move(const Target &o, const Target &t, Pages shared) {
+    if (no_page_moves()) return false;
+    return each_move(o, t, shared, [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                                      std::uint32_t) { return true; });
+}
+
+// t's pages that come from o by move_pages need not come from RAM first.
+void skip_moved_uploads(const Target &o, Target &t, Pages shared) {
+    each_move(o, t, shared, [&](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t tr, std::uint32_t tc, std::uint32_t,
+                                std::uint32_t) {
+        t.need_cols[tr] &= ~(1ull << tc);
+        if (!t.need_cols[tr]) t.need &= ~(1ull << tr);
+        return true;
+    });
+}
+
+void move_pages(Target &o, Target &t, Pages shared) {
+    const GLuint fbo = target_fbo(t);
+    if (!fbo) {  // no render target for t right now: through RAM, as before
+        download(o, kWhyOverlap, shared);
+        upload_needed(t);
+        return;
+    }
+    const Timed timed(g_us.copy, "target copies");
+    std::uint32_t pw, ph;
+    page_dims(o.psm, pw, ph);
+    static std::vector<float> quads;
+    quads.clear();
+    const float tw = static_cast<float>(t.w), th = static_cast<float>(t.ah), sw = static_cast<float>(o.w), sh = static_cast<float>(o.ah);
+    std::uint32_t moved = 0;
+    each_move(o, t, shared, [&](std::uint32_t k, std::uint32_t r, std::uint32_t c, std::uint32_t ox, std::uint32_t oy, std::uint32_t tr, std::uint32_t tc,
+                                std::uint32_t tx, std::uint32_t ty) {
+        if (g_gpu_clut.on && g_gpu_clut.t == &t && clut_hits(static_cast<int>(tx), static_cast<int>(ty), static_cast<int>(tx + pw), static_cast<int>(ty + ph)))
+            materialize_clut(kClutDrawnOver);
+        const float ax = static_cast<float>(tx) / tw * 2 - 1, bx = static_cast<float>(tx + pw) / tw * 2 - 1;
+        const float ay = static_cast<float>(ty) / th * 2 - 1, by = static_cast<float>(ty + ph) / th * 2 - 1;
+        const float u0 = static_cast<float>(ox) / sw, u1 = static_cast<float>(ox + pw) / sw, v0 = static_cast<float>(oy) / sh, v1 = static_cast<float>(oy + ph) / sh;
+        const float q[24] = {ax, ay, u0, v0, bx, ay, u1, v0, ax, by, u0, v1, bx, ay, u1, v0, bx, by, u1, v1, ax, by, u0, v1};
+        quads.insert(quads.end(), q, q + 24);
+        // t holds the page now; o's copy of it is behind (o gets it back from t, or from RAM).
+        o.cols[r] &= ~(1ull << c);
+        if (!o.cols[r]) o.dirty &= ~(1ull << r);
+        mark_needed(o, o.bp * 256 + k * kPage, o.bp * 256 + (k + 1) * kPage);
+        t.cols[tr] |= 1ull << tc;
+        t.dirty |= 1ull << tr;
+        t.need_cols[tr] &= ~(1ull << tc);
+        if (!t.need_cols[tr]) t.need &= ~(1ull << tr);
+        ++moved;
+        return true;
+    });
+    if (!moved) return;
+    if (g_read_copy.of == &t) g_read_copy.of = nullptr;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glViewport(0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(g_copy);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, o.tex);
+    texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quads.data());
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, quads.data() + 2);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(moved * 6));
+    g_gpu_busy = true;
+    g_count.moved_pages += moved;
+    ++g_count.moved_batches;
+    trace("  %u pages of bp %u bw %u psm %02X copied on the GPU into bp %u bw %u (pages %u-%u)", moved, o.bp, o.bw, o.psm, t.bp, t.bw, shared.lo,
+          std::min(shared.hi, 9999u));
+}
+
 // The target for frame buffer bp/bw/psm, at least `height` rows, holding what RAM holds.
 // One target owns any page at a time: others that overlap it hand their pixels to RAM and
 // go stale (kept, and reloaded when drawn into again).
@@ -1355,12 +1471,25 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     }
     if (!found && !(found = make_target(bp, bw, psm, height))) return nullptr;
     // Pages found shares with other targets: their drawing goes to RAM, and from there to
-    // found (download marks them needed by every other target over them).
+    // found (download marks them needed by every other target over them), or straight to
+    // found on the GPU (move_pages) once found has what RAM has for it.
+    struct Move {
+        Target *o;
+        Pages p;
+    };
+    constexpr int kMoves = 8;
+    Move moves[kMoves];
+    int nmoves = 0;
     for (auto &o : g_targets) {
         if (o.get() == found || o->stale || !o->span.hits(found->span.first, found->span.end)) continue;
         const Pages shared = pages_in(*o, found->span.first, found->span.end);
         if (!dirty_in(*o, shared)) continue;
-        download(*o, kWhyOverlap, shared);
+        if (nmoves < kMoves && can_move(*o, *found, shared)) {
+            moves[nmoves++] = {o.get(), shared};
+            skip_moved_uploads(*o, *found, shared);
+        } else {
+            download(*o, kWhyOverlap, shared);
+        }
         const Overlap key{found->bp, found->bw, found->psm, found->h, o->bp, o->bw, o->psm, o->h, 0};
         auto it = std::find_if(g_overlaps.begin(), g_overlaps.end(), [&](const Overlap &v) {
             return v.bp == key.bp && v.bw == key.bw && v.psm == key.psm && v.h == key.h && v.obp == key.obp && v.obw == key.obw && v.opsm == key.opsm && v.oh == key.oh;
@@ -1376,6 +1505,7 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
         if (grown_from) upload(*found, 0, grown_from, found->w, found->h, kUpGrow);
         upload_needed(*found);
     }
+    for (int i = 0; i < nmoves; ++i) move_pages(*moves[i].o, *found, moves[i].p);
     found->used = ++g_use_clock;
     evict_targets(found);
     return found;
@@ -2366,10 +2496,16 @@ void flush() {
     apply_written();
     const Counters before = g_count;
     if (g_batch.s.fbw != 0 || into_page(g_batch)) run(g_batch);
-    if (g_trace_left > 0) {
+    // Draws into Z-format targets, a few well into a race (test 26): GT4 draws its 640 x 224
+    // target in format 30 whole every frame, after RAM sent it again (5 Mpx of uploads in 30 s).
+    // Whether that upload can be skipped depends on how it is drawn, which this shows.
+    static std::uint64_t z_draws = 0;
+    const bool z_show = (storage(g_batch.s.fpsm) & 0x30u) == 0x30u && ++z_draws > 3000 && z_draws <= 3012;
+    if (g_trace_left > 0 || z_show) {
         const Setup &s = g_batch.s;
         const Counters &n = g_count;
-        trace("draw into bp %u bw %u psm %02X: kind %u, %u vertices, box %.0f,%.0f-%.0f,%.0f; tex %u tbp %u tbw %u psm %02X %ux%u cpsm %02X csa %u (%s%s%s%s); "
+        char line[640];
+        std::snprintf(line, sizeof line, "draw into bp %u bw %u psm %02X: kind %u, %u vertices, box %.0f,%.0f-%.0f,%.0f; tex %u tbp %u tbw %u psm %02X %ux%u cpsm %02X csa %u (%s%s%s%s); "
               "abe %u abcd %u%u%u%u fix %u; ate %u atst %u aref %u afail %u; zte %u ztst %u zmsk %u; fbmsk %08X; date %u",
               s.fbp, s.fbw, s.fpsm, s.kind, static_cast<unsigned>(g_batch.v.size()), g_batch.minx, g_batch.miny, g_batch.maxx, g_batch.maxy, s.tme, s.tbp,
               s.tbw, s.tpsm, 1u << s.tw, 1u << s.th, s.cpsm, s.csa,
@@ -2377,6 +2513,23 @@ void flush() {
               n.decodes != before.decodes ? "decoded" : n.decode_same != before.decode_same ? "unchanged" : "",
               n.gpu_clut_draws != before.gpu_clut_draws ? ", CLUT read on the GPU" : n.palettes != before.palettes ? ", new palette" : "", n.copies != before.copies ? ", copied" : "", s.abe, s.a, s.b, s.c, s.d, s.fix, s.ate,
               s.atst, s.aref, s.afail, s.zte, s.ztst, s.zmsk, s.fbmsk, s.date);
+        trace("%s", line);
+        if (z_show) {
+            // Sprites arrive as two triangles each: the first few rectangles show how it is cut.
+            std::string rects;
+            for (std::size_t i = 0; i + 5 < g_batch.v.size() && i < 6 * 6; i += 6) {
+                float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+                for (std::size_t j = i; j < i + 6; ++j)
+                    x0 = std::min(x0, g_batch.v[j].x), y0 = std::min(y0, g_batch.v[j].y), x1 = std::max(x1, g_batch.v[j].x), y1 = std::max(y1, g_batch.v[j].y);
+                char r[64];
+                std::snprintf(r, sizeof r, "%s%.1f,%.1f-%.1f,%.1f", rects.empty() ? "" : " ", x0, y0, x1, y1);
+                rects += r;
+            }
+            std::fprintf(stderr, "[hw] Z-format target draw %llu: %s; uploads before it %llu (%llu px), downloads %llu; first rectangles %s\n",
+                         static_cast<unsigned long long>(z_draws), line, static_cast<unsigned long long>(n.uploads - before.uploads),
+                         static_cast<unsigned long long>(n.upload_px - before.upload_px), static_cast<unsigned long long>(n.downloads - before.downloads),
+                         rects.c_str());
+        }
     }
     g_batch.v.clear();
 }
@@ -2462,9 +2615,55 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
         }
 }
 
-void before_write(std::uint32_t first, std::uint32_t end) {
+// Pages a transfer writes every byte of: what GL drew there is replaced, so it need not come
+// to RAM first. In a race GT4 sends its textures each frame over the pages a 640 x 224
+// target was drawn in (test 25: about 20 downloads a frame, 957 in 30 s, for this).
+// Formats that write only some bits of each word (24-bit, 8H, 4HL, 4HH) are left out.
+void forget_overwritten(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) {
+    switch (psm) {
+    case PSMCT32: case PSMCT16: case PSMCT16S: case PSMT8: case PSMT4: case PSMZ32: case PSMZ16: case PSMZ16S: break;
+    default: return;
+    }
+    std::uint32_t pw, ph;
+    page_dims(psm, pw, ph);
+    if (!bw || (bw * 64) % pw || x + w > 2048 || y + h > 2048) return;
+    const std::uint32_t per_row = bw * 64 / pw;
+    const std::uint32_t c0 = (x + pw - 1) / pw, c1 = std::min((x + w) / pw, per_row);  // whole page columns [c0, c1)
+    const std::uint32_t r0 = (y + ph - 1) / ph, r1 = (y + h) / ph;                      // whole page rows [r0, r1)
+    if (c0 >= c1 || r0 >= r1) return;
+    for (std::uint32_t r = r0; r < r1; ++r) {
+        // Bytes [a, z) of memory the transfer replaces in this row of its pages.
+        const std::uint64_t a = static_cast<std::uint64_t>(bp) * 256 + static_cast<std::uint64_t>(r * per_row + c0) * kPage;
+        const std::uint64_t z = static_cast<std::uint64_t>(bp) * 256 + static_cast<std::uint64_t>(r * per_row + c1) * kPage;
+        if (z > kMemorySize) break;
+        for (auto &tp : g_targets) {
+            Target &t = *tp;
+            if (!t.dirty || !t.span.hits(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(z))) continue;
+            const std::uint64_t base = static_cast<std::uint64_t>(t.bp) * 256;
+            if (z <= base) continue;
+            // t's pages lying wholly inside [a, z).
+            const std::uint64_t k0 = a <= base ? 0 : (a - base + kPage - 1) / kPage, k1 = (z - base) / kPage;
+            const std::uint32_t tper = pages_per_row(t);
+            for (std::uint64_t k = k0; k < k1; ++k) {
+                const std::uint64_t row = k / tper, col = k % tper;
+                if (row >= 64 || col >= 64) break;
+                if (!(t.dirty >> row & 1) || !(t.cols[row] >> col & 1)) continue;
+                t.cols[row] &= ~(1ull << col);
+                if (!t.cols[row]) t.dirty &= ~(1ull << row);
+                ++g_count.write_skipped;
+            }
+        }
+    }
+}
+
+void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) {
     if (!g_ready) return;
-    trace("CPU writes bytes %X-%X (image transfer)", first, end);
+    std::uint32_t first, end;
+    range(bp, bw, psm, x, y, w, h, first, end);
+    trace("CPU writes bytes %X-%X (image transfer: psm %02X bw %u, %ux%u at %u,%u)", first, end, psm, bw, w, h, x, y);
+    flush();  // draws so far land before the transfer
+    apply_written();
+    if (!no_write_skip()) forget_overwritten(bp, bw, psm, x, y, w, h);
     before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
 }
@@ -2847,6 +3046,19 @@ void stats() {
         }
         std::fprintf(stderr, "[hw] targets taking pages of others since last: %s\n", line.c_str());
         g_overlaps.clear();
+    }
+    {
+        static std::uint64_t skipped_shown = 0, moved_shown = 0, batches_shown = 0;
+        if (g_count.write_skipped != skipped_shown || g_count.moved_pages != moved_shown || no_write_skip() || no_page_moves())
+            std::fprintf(stderr,
+                         "[hw] since last: pages a CPU write replaced whole, so not read back first%s: %llu; pages handed to another target on the GPU "
+                         "instead of through RAM%s: %llu (in %llu copies)\n",
+                         no_write_skip() ? " (off: PS2_NO_WRITE_SKIP)" : "", static_cast<unsigned long long>(g_count.write_skipped - skipped_shown),
+                         no_page_moves() ? " (off: PS2_NO_PAGE_MOVES)" : "", static_cast<unsigned long long>(g_count.moved_pages - moved_shown),
+                         static_cast<unsigned long long>(g_count.moved_batches - batches_shown));
+        skipped_shown = g_count.write_skipped;
+        moved_shown = g_count.moved_pages;
+        batches_shown = g_count.moved_batches;
     }
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "

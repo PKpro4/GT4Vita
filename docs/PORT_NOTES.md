@@ -1181,6 +1181,49 @@ Changes for test 16:
   once the page is no longer counted as drawn; `PSMT8 mid-page` in the texture download line
   shows if it still happens).
 
+### Hardware test 25 (2026-11-13)
+
+Owner: no wrong colours or stripes, "fps the same I think". Log (race, 30 s intervals):
+- CLUTs kept on the GPU: 26,320 per 30 s, every one read by palette draws, none
+  downloaded; 47 brought to RAM for a partial CPU load. The CLUT downloads are gone.
+- The race went from 1.0-1.2 fps (test 24) to 1.5 fps: a small gain, as the owner saw.
+- Render thread per 30 s: draw 20.3 s (texture decode 5.5, GL draw calls 5.8),
+  upload 4.1 s, download 3.4 s, GPU wait 5.2 s. 130,536 batches.
+- Downloads: CPU write 957 (1.5 s), texture 54, overlap 141 (1.0 s).
+- The trace (from the 4,000th kept CLUT) shows the frame start. GT4 sends its textures
+  over 0x2FC000-0x3FE000, where target bp 12224 bw 10 psm 30 (640 x 224) was drawn. Each
+  transfer downloaded the pages it touched first (about 20 a frame).
+- Every frame bp 6720 bw 2 (128 x 256) and the frame bp 6720 bw 10 take the same 16 pages
+  from each other: each way is a download and an upload (47 each in 30 s).
+- bp 12224 psm 30 is uploaded whole every frame (RAM changed: the textures) and then drawn
+  whole (5.3 Mpx in 30 s).
+
+### Changes for test 26 (2026-11-13; no PC game runs; eboot f2f7e9ca...)
+
+- **CPU writes that replace whole pages do not download them** (hw.cpp forget_overwritten,
+  called by before_write, which now takes the transfer rectangle). This covers formats that
+  write every bit of a word: 32, 16, 16S, T8, T4, Z32, Z16 and Z16S. GL's pages there stop
+  counting as drawn; RAM gets the transfer and the target is sent it before GL uses it
+  again. Risk: a transfer that ends early (less data than its rectangle) would leave those
+  pages with old RAM; GT4 has not been seen to do that. Off: PS2_NO_WRITE_SKIP=1.
+- **Targets of the same format whose pages line up hand pages over on the GPU** (move_pages,
+  called by find_target). These are the drawn pages of the other target in the new one's
+  span. They are copied with the copy shader into the new target after its uploads, so
+  there is no download, upload or GPU wait. The other target's pages go back to "needed".
+  The fallback is the RAM way, as before: different formats, pages that don't line up,
+  RAM also changed there, or no render target. Off: PS2_NO_PAGE_MOVES=1.
+- **New log line:** "[hw] since last: pages a CPU write replaced whole, so not read back
+  first: N; pages handed to another target on the GPU instead of through RAM: M (in K
+  copies)".
+- **New log lines "[hw] Z-format target draw N"** (draws 3001-3012 into a format-3x target):
+  the full draw, the uploads just before it, and its first six rectangles. They show whether
+  bp 12224's whole-frame upload can be skipped (only if the draw writes every pixel).
+- Trace lines for CPU writes now include the transfer format and rectangle.
+- Checked: Vita and Linux syntax checks are clean, and the Vita build and pthread check
+  pass. Not run on the PC or on hardware.
+- Expected: about 20 fewer downloads a frame and two fewer GPU waits mid-frame. That is
+  roughly a tenth of the race frame, not a big jump.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the
