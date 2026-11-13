@@ -1224,6 +1224,39 @@ Owner: no wrong colours or stripes, "fps the same I think". Log (race, 30 s inte
 - Expected: about 20 fewer downloads a frame and two fewer GPU waits mid-frame. That is
   roughly a tenth of the race frame, not a big jump.
 
+### Hardware test 26 (2026-11-13)
+
+The owner raced (a different race than test 25: two format-30 640 x 224 targets, bp 12224
+and 14112). Log, per 30 s of the race:
+- Both changes work: 2,000-3,100 pages per 30 s were not read back because a CPU write
+  replaced them whole, and 960-1,370 pages went between targets on the GPU (60-87 copies).
+  Downloads for CPU writes fell from 957 (1.5 s) to 180-550 (0.5-1.0 s). Overlap downloads
+  fell from 141 to 42-60.
+- Speed is still 0.9-1.4 fps. The emulation thread waits on the VU ring 98% and VU1 waits on
+  the render ring 100%, so the render thread is the limit. Its sampled inner parts: GL draw
+  calls 30%, GPU wait 12%, CLUT loads 10%, draw setup 9%, texture lookup 7%.
+- 36,700 batches per 30 s, of which 16,800-24,000 are palette strips reading kept CLUTs:
+  one GL draw per 8 x 32 strip.
+- No "Z-format target draw" lines: only a few such draws happen per frame, and the 3,000th
+  was never reached.
+
+### Changes for test 27 (2026-11-13; no PC game runs; eboot 47ac443f...)
+
+- **Strips reading kept CLUTs share a batch.** Setup::gpu_clut is now the uid of the target
+  holding the CLUT (Target::uid, never reused), not one id per CLUT. Each vertex carries its
+  CLUT's first pixel (Batch::pc, attribute 3 `a_pc`, varying `v_pc` in PALTARGET shaders;
+  u_pc keeps only 1/size). clut_on_gpu no longer flushes when the open batch reads kept CLUTs
+  and does not draw where the new CLUT lies. A whole CPU CLUT load no longer flushes.
+  update_setup recomputes the Setup when its kept CLUT is gone. make_setup sends draws into
+  the CLUT's own target to the CPU palette. evict_targets keeps the CLUT target of the batch
+  being drawn. Expected: up to 8 strips in one GL draw, so 15,000-20,000 fewer batches per
+  30 s. Off: PS2_NO_GPU_CLUT=1, as before (it turns the whole kept-CLUT path off).
+- The CLUT stats line adds "sent to GL as N batches" and any batches whose CLUT target was gone.
+- The Z-format draw lines now come from the 151st such draw.
+- Checked: Vita and Linux syntax checks are clean, and the Vita build and pthread check
+  pass. Not run on the PC or on hardware. Risks: the new shader attribute on vitaGL, and
+  wrong strip colours if an origin is wrong.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the
