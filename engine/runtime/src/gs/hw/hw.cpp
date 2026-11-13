@@ -79,6 +79,7 @@ struct Counters {
     std::uint64_t write_skipped, moved_pages, moved_batches;  // pages a CPU write replaced whole (not downloaded); overlap pages copied on the GPU
     std::uint64_t gpu_cluts, gpu_clut_draws;  // CLUTs kept on the GPU, palette draws reading one
     std::uint64_t gpu_clut_batches, gpu_clut_lost;  // GL draws those went out as; batches whose CLUT target was gone
+    std::uint64_t filter_blocks, filter_dropped, filter_abandoned, filter_batches;  // race colour filter: blocks drawn as one lookup, GS sprites left out, blocks given up, GL draws
 } g_count{};
 
 void warn(const char *what) {
@@ -465,6 +466,8 @@ struct Setup {
     // lies there (GLVertex::f, see pal_colour), so draws reading different CLUTs of one target share a batch
     // (test 27: GT4 draws a race's 8-pixel strips each with its own CLUT, 8 to a 64 x 32 block).
     std::uint32_t gpu_clut;
+    // Not 0 (a fingerprint of Batch::lut, low bit set): the race colour filter's lookup, see filter_draw.
+    std::uint32_t lut;
 };
 
 struct GLVertex {
@@ -478,6 +481,7 @@ struct Batch {
     Setup s{};
     std::vector<GLVertex> v;
     float minx = 0, miny = 0, maxx = 0, maxy = 0;
+    std::uint32_t lut[256] = {};  // with Setup::lut: the CLUT each channel is looked up in
 } g_batch;
 
 std::uint32_t g_generation = ~0u;
@@ -621,6 +625,7 @@ enum : std::uint32_t {
     kPalette = 1u << 23,            // the texture holds CLUT indices; colours come from u_pal
     kRemap = 1u << 24,              // with kPalette: PSMT8 indices read from the 32-bit target GL drew them in
     kPalTarget = 1u << 25,          // with kPalette: the CLUT is read from the target GL drew it in (u_pal, u_pc)
+    kLut = 1u << 26,                // red, green and blue each looked up in a palette row (u_pal, u_palrow): filter_draw
 };
 
 const char *kVertexShader = R"(
@@ -743,6 +748,10 @@ void main() {
 #endif
 #if RGB24
     tx.a = (u_ref.w > 0.5 && tx.r + tx.g + tx.b == 0.0) ? 0.0 : u_ref.z;
+#endif
+#if LUT
+    tx.rgb = floor(vec3(texture2D(u_pal, vec2((tx.r + 0.5) / 256.0, u_palrow)).r, texture2D(u_pal, vec2((tx.g + 0.5) / 256.0, u_palrow)).g,
+                        texture2D(u_pal, vec2((tx.b + 0.5) / 256.0, u_palrow)).b) * 255.0 + 0.5);
 #endif
 #if TFX == 0
     c.rgb = min(floor(tx.rgb * c.rgb / 128.0), 255.0);
@@ -922,16 +931,17 @@ const Program *program(std::uint32_t bits) {
     def("PALETTE", bits & kPalette ? 1 : 0);
     def("REMAP", bits & kRemap ? 1 : 0);
     def("PALTARGET", bits & kPalTarget ? 1 : 0);
+    def("LUT", bits & kLut ? 1 : 0);
     Program p;
     const auto started = std::chrono::steady_clock::now();
     p.id = link(kPrecision + kVertexShader, defs + kFragmentShader, {"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
-    std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u)\n",
+    std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u lut %u)\n",
                  static_cast<unsigned long long>(g_programs.size() + 1), took,
                  p.id ? "" : " FAILED", bits, bits & kTex ? 1u : 0u, (bits >> kTfxShift) & 3u, bits & kPalette ? 1u : 0u, bits & kRemap ? 1u : 0u,
                  bits & kPalTarget ? 1u : 0u, bits & kFetch ? 1u : 0u,
-                 (bits >> kDateShift) & 3u, (bits >> kAtstShift) & 7u, (bits >> kWrapSShift) & 3u, (bits >> kWrapTShift) & 3u);
+                 (bits >> kDateShift) & 3u, (bits >> kAtstShift) & 7u, (bits >> kWrapSShift) & 3u, (bits >> kWrapTShift) & 3u, bits & kLut ? 1u : 0u);
     if (p.id) {
         glUseProgram(p.id);
         glUniform1i(glGetUniformLocation(p.id, "u_tex"), 0);
@@ -1651,6 +1661,8 @@ void make_remap_table() {
 
 bool indexed(std::uint32_t psm) { return psm == PSMT8 || psm == PSMT8H || psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH; }
 
+float palette_row(const std::uint32_t *row);
+
 float palette_row(const Setup &s) {
     const RenderDoing doing("draw setup: palette rows");
     std::uint32_t row[256] = {};
@@ -1660,9 +1672,15 @@ float palette_row(const Setup &s) {
         const std::uint32_t e = four ? g_state.clut[((s.csa & 15u) * 16u + i) & 511u] : g_state.clut[i];
         row[i] = wide ? e : expand16(e, s.ta0, s.ta1, s.aem);
     }
-    const std::uint64_t print = fingerprint(reinterpret_cast<const std::uint8_t *>(row), sizeof row);
+    return palette_row(row);
+}
+
+// The row of g_palettes holding these 256 colours (made when none does yet).
+float palette_row(const std::uint32_t *row) {
+    const std::size_t bytes = 256 * sizeof(std::uint32_t);
+    const std::uint64_t print = fingerprint(reinterpret_cast<const std::uint8_t *>(row), bytes);
     const auto it = g_palette_rows.find(print);
-    if (it != g_palette_rows.end() && std::memcmp(&g_palette_data[static_cast<std::size_t>(it->second) * 256], row, sizeof row) == 0)
+    if (it != g_palette_rows.end() && std::memcmp(&g_palette_data[static_cast<std::size_t>(it->second) * 256], row, bytes) == 0)
         return (static_cast<float>(it->second) + 0.5f) / kPaletteRows;
     if (!g_palettes) {
         glGenTextures(1, &g_palettes);
@@ -1677,12 +1695,12 @@ float palette_row(const Setup &s) {
         g_palette_next = 0;
     }
     const std::uint32_t r = g_palette_next++;
-    std::memcpy(&g_palette_data[static_cast<std::size_t>(r) * 256], row, sizeof row);
+    std::memcpy(&g_palette_data[static_cast<std::size_t>(r) * 256], row, bytes);
     glBindTexture(GL_TEXTURE_2D, g_palettes);
 #ifdef __vita__
     // Straight into the texture memory (rows are 256 texels): glTexSubImage2D would move a
     // texture the GPU still reads to new memory.
-    std::memcpy(static_cast<std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D)) + static_cast<std::size_t>(r) * 256, row, sizeof row);
+    std::memcpy(static_cast<std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D)) + static_cast<std::size_t>(r) * 256, row, bytes);
 #else
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, static_cast<GLint>(r), 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
 #endif
@@ -2123,6 +2141,7 @@ void run(Batch &b) {
     if (!t) return;
     Bound tex;
     if (s.tme && !bind_texture(s, *t, tex)) return;
+    const float lut_row = s.lut ? palette_row(b.lut) : 0.0f;
     if (s.zte && !s.zmsk) {
         const Span z = span_of(s.zbp, s.fbw, s.zpsm, 0, 0, t->w, t->h);
         if (std::none_of(g_depth.begin(), g_depth.end(), [&](const Span &d) { return d.first == z.first && d.end == z.end; })) g_depth.push_back(z);
@@ -2168,7 +2187,7 @@ void run(Batch &b) {
     std::uint32_t common = 0;
     if (s.tme) {
         common |= kTex | (s.tfx << kTfxShift) | (s.tcc ? kTcc : 0u) | (tex.rgb24 ? kRgb24 : 0u) | (s.bilinear ? 0u : kNearest) | (tex.palette ? kPalette : 0u) |
-                  (tex.remap ? kRemap : 0u) | (tex.pal_tex ? kPalTarget : 0u);
+                  (tex.remap ? kRemap : 0u) | (tex.pal_tex ? kPalTarget : 0u) | (s.lut ? kLut : 0u);
         common |= static_cast<std::uint32_t>(wrap_mode(s.wms, tex.direct || tex.remap)) << kWrapSShift;
         common |= static_cast<std::uint32_t>(wrap_mode(s.wmt, tex.direct || tex.remap)) << kWrapTShift;
     }
@@ -2285,7 +2304,7 @@ void run(Batch &b) {
         if (fetch) ++g_count.fetch;
     }
     if (s.tme) {
-        if (tex.palette) {
+        if (tex.palette || s.lut) {
             glActiveTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_2D, tex.pal_tex ? tex.pal_tex : g_palettes);
             if (tex.pal_tex) texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
@@ -2341,6 +2360,7 @@ void run(Batch &b) {
         if (s.tme) {
             if (tex.pal_tex) glUniform4f(prog->pc, 0, 0, tex.pc[2], tex.pc[3]);
             else if (tex.palette) glUniform1f(prog->palrow, tex.palette_row);
+            if (s.lut) glUniform1f(prog->palrow, lut_row);
             if (tex.remap) glUniform4f(prog->rp, tex.rp[0], tex.rp[1], tex.rp[2], 0);
             glUniform4f(prog->st, st_x, st_y, tex.norm_w, tex.norm_h);
             glUniform4f(prog->off, tex.off_x, tex.off_y, tw, th);
@@ -2393,6 +2413,7 @@ void run(Batch &b) {
         }
     }
     ++g_count.batches;
+    if (s.lut) ++g_count.filter_batches;
 }
 
 void grow(Batch &b, float x, float y) {
@@ -2422,6 +2443,231 @@ GLVertex convert(const Setup &s, const Vertex &p, const Vertex &colour, const Ve
     }
     o.f = static_cast<float>(zq.f);
     return o;
+}
+
+// ---------------------------------------------------------------- race colour filter
+// Each race frame GT4 puts its 640 x 224 picture through a colour curve, one 64 x 32 page
+// ("block") at a time, 70 blocks (docs/PORT_NOTES.md, "Changes for test 29"):
+//  - 3 passes of 16 sprites read the page as a PSMT8 texture (each byte of a pixel an index),
+//    look the bytes up in one CLUT and draw red, then blue, then green of every pixel into a
+//    temporary 64 x 32 page (FBMSK keeps its alpha);
+//  - 8 sprites of 8 x 32 then bring that page back over the picture: each loads 256 of its
+//    pixels as a CLUT and draws them through an index texture that undoes the shuffle.
+// Worked through for every pixel (GS layouts, sprite coordinates, the index texture), the
+// block ends up with red, green and blue each looked up in that CLUT: out.r = clut[in.r].r
+// and so on, alpha untouched. 11 GS draws a block (some 1,500 GL batches and 140 target
+// switches a frame) become one sprite of a lookup, and a frame's blocks share one GL draw.
+// The draws are recognised sprite by sprite; the replacing sprite goes out with the last.
+// PS2_NO_FILTER_HLE=1 turns this off.
+struct Filter {
+    int step = 0;  // the next sprite: 0-15 pass 1, 16-31 pass 2, 32-47 pass 3, 48-55 the strips
+    std::uint32_t temp = 0, page = 0;  // the temporary page (FBP), the picture's page (TBP)
+    std::uint32_t lut[256] = {};       // the passes' CLUT
+} g_filter;
+
+constexpr std::uint32_t kStripClut[8] = {0, 4, 16, 20, 8, 12, 24, 28};  // blocks of the temporary page each strip loads its CLUT from
+constexpr std::uint32_t kStripIndices = 36;                            // block of the strips' 8 x 32 index texture
+
+bool filter_off() {  // read at the first call: on the Vita, options.txt sets the environment after static init
+    static const bool v = std::getenv("PS2_NO_FILTER_HLE") != nullptr;
+    return v;
+}
+
+struct Rect {
+    std::uint32_t x0, y0, x1, y1, u0, v0, u1, v1;
+};
+
+// Sprite i of pass p (0-2), in the temporary page and the PSMT8 view of the picture's page.
+Rect pass_sprite(int p, int i) {
+    static const std::uint32_t du[3] = {0, 8, 4}, dv[3] = {0, 0, 2};
+    const std::uint32_t x0 = 8u * static_cast<std::uint32_t>(i % 8), y0 = 16u * static_cast<std::uint32_t>(i / 8);
+    const std::uint32_t u0 = 16u * static_cast<std::uint32_t>(i % 8 / 2) + 64u * static_cast<std::uint32_t>(i / 8) + du[p];
+    const std::uint32_t v0 = static_cast<std::uint32_t>(i % 2) + dv[p];
+    return {x0, y0, x0 + 8, y0 + 16, u0, v0, u0 + 8, v0 + 64};
+}
+
+// The index texture under which the strips put every pixel's looked-up channels back on that
+// pixel, worked out from the GS layouts as the GS would draw the passes and strips (texel
+// floor(u0 + x - x0), floor(v0 + 4 (y - y0)); pass 3's region repeat clears bit 3 of u).
+// Empty if no single texture does that.
+const std::vector<std::uint8_t> &strip_indices() {
+    static std::vector<std::uint8_t> table;
+    static bool made = false;
+    if (made) return table;
+    made = true;
+    static const int kChannel[3] = {0, 2, 1};  // pass 1 draws red, pass 2 blue, pass 3 green
+    std::vector<std::uint32_t> read(64 * 32 * 3, ~0u);  // per temporary pixel and channel: the picture byte it holds (offset in the page)
+    for (int p = 0; p < 3; ++p)
+        for (int i = 0; i < 16; ++i) {
+            const Rect r = pass_sprite(p, i);
+            for (std::uint32_t y = r.y0; y < r.y1; ++y)
+                for (std::uint32_t x = r.x0; x < r.x1; ++x) {
+                    std::uint32_t u = r.u0 + (x - r.x0), v = r.v0 + 4 * (y - r.y0);
+                    if (p == 2) u &= 0x3F7u;
+                    read[(y * 64 + x) * 3 + static_cast<std::uint32_t>(kChannel[p])] = address8(0, 2, u & 127u, v & 63u) & (kPage - 1);
+                }
+        }
+    std::vector<std::int32_t> holder(kPage / 4, -1);  // temporary pixel holding each picture word's bytes 0-2
+    for (std::uint32_t q = 0; q < 64 * 32; ++q) {
+        const std::uint32_t *c = &read[q * 3];
+        if (c[0] % 4 == 0 && c[1] == c[0] + 1 && c[2] == c[0] + 2) holder[c[0] / 4] = static_cast<std::int32_t>(q);
+    }
+    std::vector<std::int32_t> entry(64 * 32, -1);  // per temporary pixel: strip j's CLUT entry there, j * 256 + entry
+    for (std::uint32_t j = 0; j < 8; ++j)
+        for (std::uint32_t e = 0; e < 256; ++e) {
+            const std::uint32_t k = (e & ~0x18u) | ((e & 0x08u) << 1) | ((e & 0x10u) >> 1);  // CSM1 order
+            const std::uint32_t word = (address32(kStripClut[j], 1, k % 16, k / 16) & (kPage - 1)) / 4;
+            for (std::uint32_t q = 0; q < 64 * 32; ++q)
+                if ((address32(0, 1, q % 64, q / 64) & (kPage - 1)) / 4 == word) entry[q] = static_cast<std::int32_t>(j * 256 + e);
+        }
+    std::vector<std::uint8_t> t(256);
+    for (std::uint32_t j = 0; j < 8; ++j)
+        for (std::uint32_t v = 0; v < 32; ++v)
+            for (std::uint32_t u = 0; u < 8; ++u) {
+                const std::int32_t q = holder[(address32(0, 1, 8 * j + u, v) & (kPage - 1)) / 4];
+                if (q < 0 || entry[static_cast<std::size_t>(q)] < 0 || static_cast<std::uint32_t>(entry[static_cast<std::size_t>(q)]) / 256 != j) return table;
+                const std::uint8_t e = static_cast<std::uint8_t>(entry[static_cast<std::size_t>(q)] & 255);
+                if (j && t[v * 8 + u] != e) return table;
+                t[v * 8 + u] = e;
+            }
+    table = t;
+    return table;
+}
+
+bool no_depth_effect(const Setup &s) { return !s.zte || (s.ztst == 1 && s.zmsk); }
+
+bool pass_shaped(const Setup &s) {
+    return s.kind == 2 && s.tme && s.fst && !s.fge && s.tpsm == PSMT8 && s.tbw == 2 && s.tw == 7 && s.th == 6 && s.cpsm == PSMCT32 && !s.csa && s.tfx == 0 &&
+           !s.bilinear && !s.gpu_clut && s.fpsm == PSMCT32 && s.fbmsk == 0xFF000000u && s.tbp % 32 == 0 && !s.ate && !s.date && no_depth_effect(s) &&
+           s.wmt == 0;
+}
+
+bool pass_is(const Setup &s, int p) {
+    if (p == 0) return !s.abe && s.wms == 0;
+    const bool add = s.abe && s.a == 0 && s.b == 2 && s.c == 2 && s.d == 1 && s.fix == 128 && !s.pabe;
+    return add && (p == 1 ? s.wms == 0 : s.wms == 3 && s.minu == 0x3F7u && s.maxu == 0);
+}
+
+bool strip_shaped(const Setup &s) {
+    return s.kind == 2 && s.tme && s.fst && !s.fge && s.tpsm == PSMT8 && s.tbw == 1 && s.tw == 3 && s.th == 5 && s.cpsm == PSMCT32 && !s.csa && s.tfx == 1 &&
+           !s.bilinear && !s.abe && !s.ate && !s.date && no_depth_effect(s) && (s.fpsm == PSMCT24 || s.fpsm == PSMCT32) && s.fbmsk == 0xFF000000u &&
+           s.wms == 0 && s.wmt == 0 && s.fbw != 0;
+}
+
+bool filter_shaped(const State &st, const Setup &s) { return !filter_off() && (st.prim & 7u) == 6 && (pass_shaped(s) || strip_shaped(s)); }
+
+// The sprite's corners as whole pixels and texels; false when it is not on whole ones.
+bool sprite_rect(const Vertex *v, Rect &r) {
+    const auto whole = [](double a, std::uint32_t &out) {
+        if (a < 0 || std::fmod(a, 16.0) != 0) return false;
+        out = static_cast<std::uint32_t>(a / 16);
+        return true;
+    };
+    return whole(v[0].x - g_ofx, r.x0) && whole(v[0].y - g_ofy, r.y0) && whole(v[1].x - g_ofx, r.x1) && whole(v[1].y - g_ofy, r.y1) && whole(v[0].u, r.u0) &&
+           whole(v[0].v, r.v0) && whole(v[1].u, r.u1) && whole(v[1].v, r.v1);
+}
+
+bool same_rect(const Rect &a, const Rect &b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+// Whether the sprite is step k of the block g_filter holds (step 0: of a new block).
+bool filter_step(const State &st, const Setup &s, const Vertex *v, int k) {
+    Rect r;
+    if (!sprite_rect(v, r)) return false;
+    if (k < 48) {
+        const int p = k / 16;
+        static const std::uint8_t kColour[3][3] = {{128, 0, 0}, {0, 0, 128}, {0, 128, 0}};
+        if (!pass_shaped(s) || !pass_is(s, p) || v[1].r != kColour[p][0] || v[1].g != kColour[p][1] || v[1].b != kColour[p][2]) return false;
+        if (k && (s.fbp != g_filter.temp || s.tbp != g_filter.page)) return false;
+        return same_rect(r, pass_sprite(p, k % 16));
+    }
+    const std::uint32_t j = static_cast<std::uint32_t>(k - 48);
+    const std::uint64_t attr = (st.prmodecont & 1u) ? st.prim : (st.prim & 7u) | (st.prmode & ~7ull);
+    const std::uint32_t cbp = static_cast<std::uint32_t>(st.ctx[(attr >> 9) & 1u].tex0 >> 37) & 0x3FFFu;
+    if (!strip_shaped(s) || s.tbp != g_filter.temp + kStripIndices || cbp != g_filter.temp + kStripClut[j]) return false;
+    if (g_filter.page < s.fbp || (g_filter.page - s.fbp) % 32) return false;
+    const std::uint32_t n = (g_filter.page - s.fbp) / 32, px = n % s.fbw * 64, py = n / s.fbw * 32;
+    return same_rect(r, {px + 8 * j, py, px + 8 * j + 8, py + 32, 0, 0, 8, 32});
+}
+
+// The block's replacement: its 64 x 32 pixels drawn from themselves through the lookup, into
+// the batch other blocks of the frame join (the texture is a copy of the picture made when
+// the batch goes out; anything else drawn or written there sends the batch out first).
+void filter_emit(const Setup &strip) {
+    Setup l{};
+    l.kind = 2;
+    l.tme = l.fst = 1;
+    l.fbp = strip.fbp, l.fbw = strip.fbw, l.fpsm = strip.fpsm, l.fbmsk = strip.fbmsk;
+    l.colclamp = strip.colclamp;
+    l.scax0 = strip.scax0, l.scax1 = strip.scax1, l.scay0 = strip.scay0, l.scay1 = strip.scay1;
+    l.tbp = strip.fbp, l.tbw = strip.fbw, l.tpsm = strip.fpsm, l.tw = 10, l.th = 10, l.tfx = 1;
+    // Only the picture's pixels are read (clamped to the scissor): the texture spans no more pages.
+    l.wms = l.wmt = 2;
+    l.maxu = std::min<std::uint32_t>(strip.scax1, std::min<std::uint32_t>(strip.fbw * 64, 1024) - 1);
+    l.maxv = std::min<std::uint32_t>(strip.scay1, 1023);
+    l.lut = static_cast<std::uint32_t>(fingerprint(reinterpret_cast<const std::uint8_t *>(g_filter.lut), sizeof g_filter.lut)) | 1u;
+    Batch &b = g_batch;
+    if (b.open && (std::memcmp(&b.s, &l, sizeof l) != 0 || std::memcmp(b.lut, g_filter.lut, sizeof b.lut) != 0)) flush();
+    if (!b.open) {
+        b.open = true;
+        b.s = l;
+        std::memcpy(b.lut, g_filter.lut, sizeof b.lut);
+        b.minx = b.miny = 1e9f;
+        b.maxx = b.maxy = -1e9f;
+    }
+    const std::uint32_t n = (g_filter.page - strip.fbp) / 32;
+    const float x0 = static_cast<float>(n % strip.fbw * 64), y0 = static_cast<float>(n / strip.fbw * 32);
+    const auto corner = [&](float x, float y) {
+        GLVertex o{};
+        o.x = x + 0.5f, o.y = y + 0.5f;
+        o.r = o.g = o.b = o.a = 0x80;
+        o.s = x, o.t = y, o.q = 1.0f;
+        return o;
+    };
+    const GLVertex a = corner(x0, y0), c = corner(x0 + 64, y0 + 32), x1y0 = corner(x0 + 64, y0), x0y1 = corner(x0, y0 + 32);
+    const GLVertex quad[6] = {a, x1y0, x0y1, x1y0, c, x0y1};
+    b.v.insert(b.v.end(), quad, quad + 6);
+    grow(b, a.x, a.y);
+    grow(b, c.x, c.y);
+    ++g_count.filter_blocks;
+}
+
+// True when the draw belongs to the race colour filter and has been taken care of.
+bool filter_draw(const State &st, const Vertex *v) {
+    if (!filter_shaped(st, g_setup)) return false;
+    const Setup &s = g_setup;
+    if (g_filter.step && !filter_step(st, s, v, g_filter.step)) {
+        // Not observed: the block's sprites so far are lost (the warning says so in the log).
+        ++g_count.filter_abandoned;
+        warn("race colour filter: a block's draws broke off (that block is left unfiltered)");
+        g_filter.step = 0;
+    }
+    if (!g_filter.step) {
+        if (!filter_step(st, s, v, 0)) return false;
+        // The strips' index texture must be the one that puts pixels back where they were.
+        const std::vector<std::uint8_t> &want = strip_indices();
+        if (want.empty()) return false;
+        for (std::uint32_t y = 0; y < 32; ++y)
+            for (std::uint32_t x = 0; x < 8; ++x)
+                if ((read_pixel(PSMT8, s.fbp + kStripIndices, 1, x, y) & 255u) != want[y * 8 + x]) return false;
+        g_filter.temp = s.fbp;
+        g_filter.page = s.tbp;
+        std::memcpy(g_filter.lut, g_state.clut, sizeof g_filter.lut);
+    }
+    ++g_count.filter_dropped;
+    if (++g_filter.step == 56) {
+        g_filter.step = 0;
+        filter_emit(s);
+    }
+    return true;
+}
+
+// An open batch that leaves bytes [first, end) alone: one of strips reading kept CLUTs or of
+// filter blocks (their colours do not come from g_state.clut), drawing nowhere in them.
+bool batch_spares(std::uint32_t first, std::uint32_t end) {
+    const Batch &b = g_batch;
+    return b.open && (b.s.gpu_clut || b.s.lut) &&
+           !span_of(b.s.fbp, b.s.fbw, b.s.fpsm, 0, 0, std::max<std::uint32_t>(b.s.fbw, 1) * 64, static_cast<std::uint32_t>(std::max(0.0f, std::ceil(b.maxy))) + 1)
+                .hits(first, end);
 }
 
 }  // namespace
@@ -2558,7 +2804,8 @@ void update_setup(const State &st) {
     if (g_setup_generation == g_generation) return;
     g_generation = g_setup_generation;
     const Setup s = make_setup(st);
-    if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0) flush();
+    // The race colour filter's draws do not end a batch (filter_draw takes them, or draw() ends it).
+    if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0 && !filter_shaped(st, s)) flush();
     g_setup = s;
 }
 
@@ -2566,7 +2813,9 @@ void draw(const State &st, const Vertex *v, int count) {
     if (!ensure()) return;
     update_setup(st);
     if (!g_valid) return;
+    if (filter_draw(st, v)) return;
     Batch &b = g_batch;
+    if (b.open && std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) flush();
     if (!b.open) {
         b.open = true;
         b.s = g_setup;
@@ -2630,7 +2879,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
     if (!g_ready) return;
     if (why != kWhyWrite && end - first < kMemorySize) trace("CPU reads bytes %X-%X (%s)", first, end, kWhyName[why]);
     if (end - first < kMemorySize) check_depth({first, end}, "the CPU reads or writes a Z buffer (depth is kept on the GPU only)");
-    flush();
+    if (!g_batch.s.lut || !batch_spares(first, end)) flush();  // a filter batch stays open over the CLUT loads between its blocks
     apply_written();
     for (auto &t : g_targets)
         if (t->dirty && t->span.hits(first, end)) {
@@ -2702,13 +2951,9 @@ bool clut_on_gpu(std::uint32_t cbp) {
     const std::uint32_t first = cbp * 256u, end = first + 1024u;
     if (end > kMemorySize) return false;
     // Draws so far must be in GL before its pixels are looked for. A batch of strips reading
-    // kept CLUTs stays open (the next strip joins it) unless it draws where this CLUT lies:
-    // what GT4 drew into the CLUT's target went out when that batch began.
-    const Batch &b = g_batch;
-    const bool strips = b.open && b.s.gpu_clut &&
-                        !span_of(b.s.fbp, b.s.fbw, b.s.fpsm, 0, 0, std::max<std::uint32_t>(b.s.fbw, 1) * 64,
-                                 static_cast<std::uint32_t>(std::max(0.0f, std::ceil(b.maxy))) + 1).hits(first, end);
-    if (!strips) flush();
+    // kept CLUTs (or of filter blocks) stays open (the next one joins it) unless it draws where
+    // this CLUT lies: what GT4 drew into the CLUT's target went out when that batch began.
+    if (!batch_spares(first, end)) flush();
     apply_written();
     Target *found = nullptr;
     for (auto &tp : g_targets) {
@@ -3072,6 +3317,19 @@ void stats() {
         lost_shown = g_count.gpu_clut_lost;
         std::copy(std::begin(g_clut_ram), std::end(g_clut_ram), g_clut_ram_shown);
         std::copy(std::begin(g_clut_refused), std::end(g_clut_refused), g_clut_refused_shown);
+    }
+    {
+        static Counters shown{};
+        const Counters &n = g_count;
+        if (n.filter_dropped != shown.filter_dropped || filter_off())
+            std::fprintf(stderr,
+                         "[hw] race colour filter since last%s: %llu blocks of 64 x 32 drawn as one colour lookup each, in %llu GL draws "
+                         "(%llu GS sprites left out; %llu blocks broke off and stayed unfiltered)%s\n",
+                         filter_off() ? " (off: PS2_NO_FILTER_HLE)" : "", static_cast<unsigned long long>(n.filter_blocks - shown.filter_blocks),
+                         static_cast<unsigned long long>(n.filter_batches - shown.filter_batches), static_cast<unsigned long long>(n.filter_dropped - shown.filter_dropped),
+                         static_cast<unsigned long long>(n.filter_abandoned - shown.filter_abandoned),
+                         strip_indices().empty() ? "; the strips' index texture could not be worked out, so nothing is replaced" : "");
+        shown = n;
     }
     if (!g_overlaps.empty()) {
         std::sort(g_overlaps.begin(), g_overlaps.end(), [](const Overlap &a, const Overlap &b) { return a.n > b.n; });

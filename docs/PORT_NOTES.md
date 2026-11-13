@@ -1257,6 +1257,56 @@ and 14112). Log, per 30 s of the race:
   pass. Not run on the PC or on hardware. Risks: the new shader attribute on vitaGL, and
   wrong strip colours if an origin is wrong.
 
+### Hardware test 27 (2026-11-13)
+
+- Strip batching worked: race batches fell from about 19,600 to 2,381 per 30 s, and the race
+  reached up to 2.5 fps. But the race colours broke on the Vita (owner's screenshots: striped,
+  wrong-coloured blocks).
+- The same code run with PC GL drew correct frames, so vitaGL mishandles the new vertex
+  attribute `a_pc` (location 3). Lesson: on vitaGL, reuse existing vertex slots; do not add
+  attributes.
+
+### Changes for test 28 (2026-11-13; PC race replay identical to before; eboot 98732853...)
+
+- The kept CLUT's first pixel now rides in the fog slot (GLVertex::f, `a_tex.w`) as
+  x / 8 + y / 8 * 256, and pal_colour decodes it. That works because a draw reading a kept
+  CLUT never has fog (make_setup), and clut_on_gpu only keeps CLUTs at multiples of 8 with
+  y / 8 < 256. `a_pc` is gone. The PC race frames are pixel-identical to test 26's.
+- Capture tooling (PS2_CAPTURE with PS2_CAPTURE_VERTS=1):
+  - draws.tsv also lists each draw's vertices (`v` lines) and every CLUT load (`clut` lines);
+  - gsmem_start.bin and gsmem_end.bin hold GS memory at the start and end of the capture.
+
+### Changes for test 29 (2026-11-13): the race colour filter as one lookup
+
+- **What GT4 does.** Each race frame, GT4 puts its 640 x 224 picture through a colour curve,
+  one 64 x 32 page ("block") at a time, 70 blocks. Each block takes 11 GS draws:
+  - 3 passes of 16 sprites read the page as a PSMT8 texture (each byte of a pixel is an
+    index), look each byte up in one CLUT, and draw red, then blue, then green into a
+    temporary page (FBMSK keeps alpha; passes 2 and 3 add);
+  - then 8 sprites of 8 x 32 each load 256 pixels of the temporary page as a CLUT and draw
+    them back over the picture through an 8 x 32 index texture that undoes the shuffle.
+
+  On the Vita that was about 1,500 GL batches and 140 target switches per frame.
+- **How it was worked out.** From a capture of one race frame (`re_block.py` / `sim_filter.py`
+  in the session scratch, not in the repo), the GS layouts and the draws' exact sprite
+  coordinates were followed for every pixel. All 2,048 pixels of a block come back to
+  themselves with each channel looked up: out.r = clut[in.r].r, out.g = clut[in.g].g,
+  out.b = clut[in.b].b, alpha untouched. All 70 blocks of the frame use the same sprites;
+  only the page differs. Nothing else reads the temporary page.
+- **What the port does now** (hw.cpp `filter_draw`):
+  - it recognises the 56 sprites of a block one by one (formats, blend, colours, exact
+    coordinates, CLUT blocks), and leaves them out;
+  - at the block's first sprite it checks the strips' index texture in GS memory. The texture
+    must equal the one that restores every pixel, which is worked out at run time from the GS
+    layouts (strip_indices), so no game data is in the code;
+  - with the last sprite it draws the block as one sprite into the picture. The sprite reads a
+    copy of the picture and looks up each channel in the passes' CLUT (shader bit kLut, a
+    palette row); the frame's blocks share one GL draw;
+  - CPU CLUT loads between blocks no longer close that batch (batch_spares), unless they read
+    where it draws;
+  - if a block's sprites break off, it stays unfiltered and the log says so.
+- Off: PS2_NO_FILTER_HLE=1. Log line: "[hw] race colour filter since last: N blocks …".
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the
