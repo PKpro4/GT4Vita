@@ -462,7 +462,7 @@ struct Setup {
     std::uint32_t wms, wmt, minu, maxu, minv, maxv;
     std::uint32_t ta0, ta1, aem, fogcol, clut;
     // The uid of the target holding its kept CLUTs, or 0. Each vertex carries where its CLUT
-    // lies there (Batch::pc), so draws reading different CLUTs of one target share a batch
+    // lies there (GLVertex::f, see pal_colour), so draws reading different CLUTs of one target share a batch
     // (test 27: GT4 draws a race's 8-pixel strips each with its own CLUT, 8 to a 64 x 32 block).
     std::uint32_t gpu_clut;
 };
@@ -477,7 +477,6 @@ struct Batch {
     bool open = false;
     Setup s{};
     std::vector<GLVertex> v;
-    std::vector<float> pc;  // with s.gpu_clut: per vertex, the first pixel of its CLUT in that target
     float minx = 0, miny = 0, maxx = 0, maxy = 0;
 } g_batch;
 
@@ -577,7 +576,7 @@ Setup make_setup(const State &st) {
             if (g_gpu_clut.on) {
                 const Target &ct = *g_gpu_clut.t;
                 if (ct.bp == s.fbp && ct.bw == s.fbw && ct.psm == storage(s.fpsm)) materialize_clut(kClutSameTarget);  // GL cannot read the target it draws into
-                else if (s.tpsm == PSMT8 && s.cpsm == PSMCT32 && (!s.bilinear || (s.wms != 3 && s.wmt != 3))) s.gpu_clut = ct.uid;
+                else if (s.tpsm == PSMT8 && s.cpsm == PSMCT32 && !s.fge && (!s.bilinear || (s.wms != 3 && s.wmt != 3))) s.gpu_clut = ct.uid;
                 else materialize_clut(kClutFormat);
             }
             s.clut = s.gpu_clut ? s.gpu_clut : clut_hash(s.tpsm, s.csa);
@@ -631,16 +630,9 @@ attribute vec4 a_tex;
 uniform vec4 u_xform;
 varying vec4 v_color;
 varying vec4 v_tex;
-#if PALTARGET
-attribute vec2 a_pc;
-varying vec2 v_pc;
-#endif
 void main() {
     v_color = a_color;
     v_tex = a_tex;
-#if PALTARGET
-    v_pc = a_pc;
-#endif
     gl_Position = vec4(a_pos.x * u_xform.x - 1.0, a_pos.y * u_xform.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);
     gl_PointSize = 1.0;
 }
@@ -714,11 +706,14 @@ vec2 pal_tap(vec2 p) { return p; }
 #if PALETTE && PALTARGET
 // u_pal is the target holding the CLUT: 16 x 16 pixels from u_pc.xy, entries 8-15 and 16-23
 // of every 32 in each other's place (CSM1, as gs.cpp load_clut reads them).
+// The CLUT's first pixel comes per vertex (one batch reads many CLUTs) in the fog slot, as
+// x / 8 + y / 8 * 256: a vertex attribute of its own read wrong on the Vita (test 27).
 uniform vec4 u_pc;  // zw: 1 / the target texture's size
-varying vec2 v_pc;  // the CLUT's first pixel (per vertex: one batch reads many CLUTs)
 vec4 pal_colour(float i) {
+    float pc_k = floor(v_tex.w + 0.5);
+    vec2 pc_o = vec2(pmod(pc_k, 256.0), floor(pc_k / 256.0)) * 8.0;
     float pc_j = i + 8.0 * (pmod(floor(i / 8.0), 2.0) - pmod(floor(i / 16.0), 2.0));
-    return texture2D(u_pal, (v_pc + vec2(pmod(pc_j, 16.0), floor(pc_j / 16.0)) + 0.5) * u_pc.zw);
+    return texture2D(u_pal, (pc_o + vec2(pmod(pc_j, 16.0), floor(pc_j / 16.0)) + 0.5) * u_pc.zw);
 }
 #elif PALETTE
 vec4 pal_colour(float i) { return texture2D(u_pal, vec2((i + 0.5) / 256.0, u_palrow)); }
@@ -929,8 +924,7 @@ const Program *program(std::uint32_t bits) {
     def("PALTARGET", bits & kPalTarget ? 1 : 0);
     Program p;
     const auto started = std::chrono::steady_clock::now();
-    const std::string vdefs = kPrecision + "#define PALTARGET " + std::string(bits & kPalTarget ? "1" : "0") + "\n";
-    p.id = link(vdefs + kVertexShader, defs + kFragmentShader, {"a_pos", "a_color", "a_tex", "a_pc"});
+    p.id = link(kPrecision + kVertexShader, defs + kFragmentShader, {"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
     std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u)\n",
@@ -2314,10 +2308,6 @@ void run(Batch &b) {
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
-    if (tex.pal_tex) {
-        glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 8, b.pc.data());
-        glEnableVertexAttribArray(3);
-    }
     const GLenum mode = s.kind == 0 ? GL_POINTS : s.kind == 1 ? GL_LINES : GL_TRIANGLES;
 
     const float tw = static_cast<float>(1u << s.tw), th = static_cast<float>(1u << s.th);
@@ -2390,7 +2380,6 @@ void run(Batch &b) {
     }
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    if (tex.pal_tex) glDisableVertexAttribArray(3);
     g_us.gl += platform::clock_us() - gl_start;
     g_render_doing.store(doing_before, std::memory_order_relaxed);
     {
@@ -2560,7 +2549,6 @@ void flush() {
         }
     }
     g_batch.v.clear();
-    g_batch.pc.clear();
 }
 
 void update_setup(const State &st) {
@@ -2629,10 +2617,12 @@ void draw(const State &st, const Vertex *v, int count) {
         break;
     }
     if (s.gpu_clut) {
-        // update_setup made sure the kept CLUT is in s.gpu_clut's target.
-        const float ox = static_cast<float>(g_gpu_clut.ox), oy = static_cast<float>(g_gpu_clut.oy);
-        if (b.pc.size() < 2 || b.pc[b.pc.size() - 2] != ox || b.pc.back() != oy) ++g_count.gpu_clut_draws;
-        for (std::size_t i = had; i < b.v.size(); ++i) b.pc.push_back(ox), b.pc.push_back(oy);
+        // update_setup made sure the kept CLUT is in s.gpu_clut's target; make_setup that the
+        // draw has no fog, so the fog slot carries where the CLUT lies (clut_on_gpu: x and y
+        // are multiples of 8).
+        const float k = static_cast<float>(g_gpu_clut.ox / 8 + g_gpu_clut.oy / 8 * 256);
+        if (had == 0 || b.v[had - 1].f != k) ++g_count.gpu_clut_draws;
+        for (std::size_t i = had; i < b.v.size(); ++i) b.v[i].f = k;
     }
 }
 
@@ -2732,7 +2722,7 @@ bool clut_on_gpu(std::uint32_t cbp) {
     }
     if (!found) return false;  // RAM has it: loading it costs no wait
     std::uint32_t ox, oy;
-    if (!clut_place(*found, cbp, ox, oy)) {
+    if (!clut_place(*found, cbp, ox, oy) || ox % 8 || oy % 8 || oy / 8 >= 256) {
         ++g_clut_refused[kRefusedPlace];
         return false;
     }
@@ -2911,7 +2901,6 @@ void reset() {
     g_gpu_clut.on = false;  // GS memory was cleared or replaced (a save state loads g_state.clut itself)
     g_batch.open = false;
     g_batch.v.clear();
-    g_batch.pc.clear();
     g_written.clear();
     g_depth.clear();
     std::fill(std::begin(g_cpu_page), std::end(g_cpu_page), std::uint8_t{0});

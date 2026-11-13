@@ -33,6 +33,7 @@ std::uint32_t g_setup_generation = 0;
 
 void serve_state(const void *payload);
 
+namespace capture { void clut(std::uint64_t tex0); }  // PS2_CAPTURE_VERTS
 namespace {
 
 alignas(64) std::uint8_t g_memory[kMemorySize];
@@ -443,6 +444,7 @@ void load_clut(std::uint64_t tex0) {
         const std::uint32_t slot = eight ? i : ((csa & 15u) * 16u + i) & 255u;
         g_state.clut[slot] = c;
     }
+    capture::clut(tex0);
 }
 
 }
@@ -704,6 +706,13 @@ bool active() {
             return false;
         }
         std::fprintf(g_log, "draw\tprims\tfirst\tctx\tprim\tframe\tzbuf\ttex0\ttex1\tclamp\talpha\ttest\tbox\ttexels\n");
+        if (std::getenv("PS2_CAPTURE_VERTS")) {  // GS memory as the captured frames start
+            hw::before_read(0, kMemorySize);
+            if (std::FILE *m = std::fopen((g_dir + "/gsmem_start.bin").c_str(), "wb")) {
+                std::fwrite(g_memory, 1, kMemorySize, m);
+                std::fclose(m);
+            }
+        }
     }
     return true;
 }
@@ -747,6 +756,12 @@ void flush() {
                  static_cast<unsigned long long>(b.tex0), static_cast<unsigned long long>(b.tex1), static_cast<unsigned long long>(b.clamp),
                  static_cast<unsigned long long>(b.alpha), static_cast<unsigned long long>(b.test), b.x0, b.y0, b.x1, b.y1, b.u0, b.v0, b.u1, b.v1);
     if (g_every) dump_target(b.frame, g_target_rows, "after draw");
+}
+
+// PS2_CAPTURE_VERTS=1: every vertex (after its draw's row is open) and every CLUT load.
+bool verts() {
+    static const bool v = std::getenv("PS2_CAPTURE_VERTS") != nullptr;
+    return v;
 }
 
 void switch_target(std::uint64_t frame) {
@@ -798,12 +813,21 @@ void prim(const State &s, int needed) {
             u = v.s / q * tw;
             w = v.t / q * th;
         }
+        if (verts()) std::fprintf(g_log, "v\t%.2f\t%.2f\t%.3f\t%.3f\t%02X%02X%02X%02X\n", px, py, u, w, v.r, v.g, v.b, v.a);
         b.u0 = std::min(b.u0, u);
         b.v0 = std::min(b.v0, w);
         b.u1 = std::max(b.u1, u);
         b.v1 = std::max(b.v1, w);
         g_target_rows = std::max(g_target_rows, static_cast<int>(py) + 1);
     }
+}
+
+void clut(std::uint64_t tex0) {
+    if (!verts() || !active()) return;
+    flush();
+    std::fprintf(g_log, "clut\t%016llX", static_cast<unsigned long long>(tex0));
+    for (int i = 0; i < 256; ++i) std::fprintf(g_log, "%s%08X", i ? " " : "\t", g_state.clut[i]);
+    std::fprintf(g_log, "\n");
 }
 
 void transfer(const State &s, std::uint64_t dir) {
@@ -826,6 +850,11 @@ void vblank() {
     } else if (was) {
         flush();
         if (g_target != ~0ull) dump_target(g_target, g_target_rows, "end of capture");
+        if (std::getenv("PS2_CAPTURE_VERTS"))
+            if (std::FILE *m = std::fopen((g_dir + "/gsmem_end.bin").c_str(), "wb")) {
+                std::fwrite(g_memory, 1, kMemorySize, m);
+                std::fclose(m);
+            }
         std::fclose(g_log);
         g_log = nullptr;
         g_done = true;
