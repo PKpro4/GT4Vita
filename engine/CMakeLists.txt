@@ -177,10 +177,22 @@ if(PS2_GENERATED)
         include("${VITASDK}/share/vita.cmake" REQUIRED)
         set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
         vita_create_self(eboot.bin ps2run)
-        vita_create_vpk(GT4Vita.vpk GT4V00001 eboot.bin VERSION 00.05 NAME "GT4Vita"
-            FILE host/vita/sce_sys/icon0.png sce_sys/icon0.png
-                 host/vita/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
-                 host/vita/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+        # The owner's own bubble art (games/gt4/livearea, gitignored, personal use only) when
+        # present, else the placeholders in host/vita/sce_sys.
+        set(PS2_ART "${CMAKE_CURRENT_SOURCE_DIR}/games/gt4/livearea")
+        if(EXISTS "${PS2_ART}/icon0.png" AND EXISTS "${PS2_ART}/bg.png" AND EXISTS "${PS2_ART}/startup.png")
+            set(PS2_ICON "${PS2_ART}/icon0.png")
+            set(PS2_BG "${PS2_ART}/bg.png")
+            set(PS2_STARTUP "${PS2_ART}/startup.png")
+        else()
+            set(PS2_ICON host/vita/sce_sys/icon0.png)
+            set(PS2_BG host/vita/sce_sys/livearea/contents/bg.png)
+            set(PS2_STARTUP host/vita/sce_sys/livearea/contents/startup.png)
+        endif()
+        vita_create_vpk(GT4Vita.vpk GT4V00001 eboot.bin VERSION 00.05 NAME "Gran Turismo 4"
+            FILE ${PS2_ICON} sce_sys/icon0.png
+                 ${PS2_BG} sce_sys/livearea/contents/bg.png
+                 ${PS2_STARTUP} sce_sys/livearea/contents/startup.png
                  host/vita/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml)
     endif()
 endif()
