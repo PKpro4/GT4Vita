@@ -1354,6 +1354,40 @@ and 14112). Log, per 30 s of the race:
     decode path byte for byte.
 - Vita eboot 0606d7b2…; pthread check: pthread_cancel/once/cond_*/key_create all linked (T).
 
+### Hardware test 30 (2026-11-13): eboot 0606d7b2… (owner: picture fine)
+
+- No crash, no warnings. Race only about 45 frames at its start (1.3–1.5 fps, with a 12.7 s
+  shader-building frame): render-thread work per 30 s fell from 31 s to 21 s (CLUT loads
+  9.1 → 5.1 s, decodes 7.6 → 3.9 s, uploads 6.9 → 3.7 s, GPU waits 7.1 → 4.7 s), and the
+  render thread now waits for work about 25% of the time; the emulation thread is idle 75%.
+  No sampler lines covered the race: they came every 15,000 sleeps of "2 ms", minutes apart.
+- One of the two Z24 reads per frame still decodes (21 x tbp 2240 640 x 448, 0.8 s).
+- Movie menus about 6 fps, emulation-bound: game code 61% (the movie library at
+  0x563000–0x569FFF about 37%, of which about 10% inside the natives: the sampler shows
+  their return points 0x568A9C/ACC/AF4), IPU 25–29% (BDEC 10%, CSC 6%, IDCT 4%), IOP 7%.
+- Car screens 1–2 fps, render-bound: GPU copies about 9 s per 30 s for 3,720 batches that
+  write one alpha bit each (FBMSK 7F/BF/DF/EF/F7/FBFFFFFF, 6 passes of a mesh, tbp 14144
+  PSMT4, into bp 12224/14464 bw 5). vitaGL has no framebuffer fetch, so each needs a copy.
+  "CLUT loads" there (14 s) mostly times draws that a CLUT load sends out (flush inside).
+
+### Changes for test 31 (2026-11-14)
+
+- Sampler lines ([ee], [gs] render thread, [vu] VU1 thread) every 30 s by the clock, with
+  the seconds and fps of the interval.
+- IPU CSC (`convert`) without the lookup table and the keyed branch, chroma expanded per
+  row: GCC 15 vectorises the pixel loop for NEON. Differential test against the old code
+  (800,000 random and extreme macroblocks, thresholds 0 and random, RGB32 and RGB16; GCC and
+  clang): identical; two mutations caught.
+- Vita: `-fschedule-insns -fgcse` back on for the runtime and the frontend (D7 turned them
+  off for every file; the generated units keep them off, so no 2-hour rebuild).
+- PC: `tools/regress.sh` (GS none, 7,200 frames, 75 hash checkpoints incl. the opening
+  movie, menus and race start) identical to the test-30 build.
+- Menus at 30 fps (owner's goal): not reachable this way. Movie menus spend about 2/3 of the
+  emulation thread in the movie decoder (game code + IPU) and 1/3 in other game code and
+  the IOP; even a free decoder would give about 17 fps. The next big step there is a native
+  decoder for the whole movie frame (reverse-engineering mpegif 0x54C240–0x54FFD4 and the
+  macroblock loop).
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

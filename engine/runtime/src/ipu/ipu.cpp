@@ -437,49 +437,47 @@ void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset,
     std::memcpy(raw + 320, blocks[5], 128);
 }
 
-constexpr auto kLuma = [] {  // 149 * max(0, Y - 16) for every Y
-    std::array<int, 256> t{};
-    for (int v = 0; v < 256; ++v) t[v] = 149 * std::max(0, v - 16);
-    return t;
-}();
-
+// One macroblock (16 x 16 Y, then 8 x 8 Cb and Cr) to RGBA32 or RGBA16, as the IPU's CSC does.
+// Shaped for the vectoriser (test 31): whole rows of 16, no table, and the alpha thresholds
+// applied to every pixel (both 0, as when nothing is keyed, can never match: alpha 0x80).
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
 void convert(const std::uint8_t *raw, bool rgb16) {
-    int rc[64], gc[64], bc[64];  // the chroma terms, once per 2x2 pixels
-    for (int i = 0; i < 64; ++i) {
-        const int cb = raw[256 + i] - 128, cr = raw[320 + i] - 128;
-        rc[i] = 204 * cr + 64;
-        gc[i] = -50 * cb - 104 * cr + 64;
-        bc[i] = 258 * cb + 64;
-    }
-    const std::size_t at = g_out.size();
-    g_out.resize(at + (rgb16 ? 512 : 1024));
-    std::uint8_t *dst = g_out.data() + at;
-    const bool keyed = g_th0 || g_th1;  // both zero: every pixel gets alpha 0x80
+    const int th0 = g_th0, th1 = g_th1;
+    std::uint32_t px[256];
     for (int y = 0; y < 16; ++y) {
-        const std::uint8_t *row = raw + y * 16;
-        const int *rr = rc + (y >> 1) * 8, *gr = gc + (y >> 1) * 8, *br = bc + (y >> 1) * 8;
+        const std::uint8_t *row = raw + y * 16, *cb = raw + 256 + (y >> 1) * 8, *cr = raw + 320 + (y >> 1) * 8;
+        int rc[16], gc[16], bc[16];  // the chroma terms, each for 2 pixels
+        for (int i = 0; i < 8; ++i) {
+            const int u = cb[i] - 128, v = cr[i] - 128;
+            rc[2 * i] = rc[2 * i + 1] = 204 * v + 64;
+            gc[2 * i] = gc[2 * i + 1] = -50 * u - 104 * v + 64;
+            bc[2 * i] = bc[2 * i + 1] = 258 * u + 64;
+        }
+        std::uint32_t *out = px + y * 16;
         for (int x = 0; x < 16; ++x) {
-            const int lum = kLuma[row[x]];
-            const int r = std::clamp((lum + rr[x >> 1]) >> 7, 0, 255);
-            const int g = std::clamp((lum + gr[x >> 1]) >> 7, 0, 255);
-            const int b = std::clamp((lum + br[x >> 1]) >> 7, 0, 255);
-            int a = 0x80;
-            if (keyed) {
-                if (r < g_th0 && g < g_th0 && b < g_th0) a = 0;
-                else if (r < g_th1 && g < g_th1 && b < g_th1) a = 0x40;
-            }
-            if (rgb16) {
-                const std::uint16_t p = static_cast<std::uint16_t>((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | (a & 0x80 ? 0x8000 : 0));
-                std::memcpy(dst, &p, 2);
-                dst += 2;
-            } else {
-                const std::uint32_t p = static_cast<std::uint32_t>(r) | static_cast<std::uint32_t>(g) << 8 | static_cast<std::uint32_t>(b) << 16 |
-                                        static_cast<std::uint32_t>(a) << 24;
-                std::memcpy(dst, &p, 4);  // bytes R, G, B, A
-                dst += 4;
-            }
+            const int lum = 149 * std::max(0, row[x] - 16);
+            const int r = std::min(std::max((lum + rc[x]) >> 7, 0), 255);
+            const int g = std::min(std::max((lum + gc[x]) >> 7, 0), 255);
+            const int b = std::min(std::max((lum + bc[x]) >> 7, 0), 255);
+            const int a = (r < th0 && g < th0 && b < th0) ? 0 : (r < th1 && g < th1 && b < th1) ? 0x40 : 0x80;
+            out[x] = static_cast<std::uint32_t>(r) | static_cast<std::uint32_t>(g) << 8 | static_cast<std::uint32_t>(b) << 16 | static_cast<std::uint32_t>(a) << 24;
         }
     }
+    const std::size_t at = g_out.size();
+    if (!rgb16) {
+        const auto *bytes = reinterpret_cast<const std::uint8_t *>(px);  // bytes R, G, B, A (little-endian hosts)
+        g_out.insert(g_out.end(), bytes, bytes + 1024);
+        return;
+    }
+    std::uint16_t half[256];
+    for (int i = 0; i < 256; ++i) {
+        const std::uint32_t p = px[i];
+        half[i] = static_cast<std::uint16_t>(((p & 0xFFu) >> 3) | (((p >> 8) & 0xFFu) >> 3) << 5 | (((p >> 16) & 0xFFu) >> 3) << 10 | ((p >> 31) << 15));
+    }
+    g_out.resize(at + 512);
+    std::memcpy(g_out.data() + at, half, 512);
 }
 
 void emit_raw16(const std::int16_t *raw) {

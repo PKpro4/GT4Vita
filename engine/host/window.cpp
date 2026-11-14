@@ -506,7 +506,10 @@ void sample_emulation() {
     std::unordered_map<const char *, std::uint32_t> waits, render, render_waits, vu, vu_waits, ipu_parts;
     std::uint64_t samples = 0, paced = 0, ipu = 0, iop = 0, spu = 0, idle = 0, game = 0, render_free = 0, vu_free = 0;
     std::uint64_t last = ps2::frame_count();
-    for (int tick = 1;; ++tick) {
+    // By the clock, not by sleeps: a 2 ms sleep lasts longer on the Vita, and in a race the
+    // lines came minutes apart (test 30).
+    std::uint64_t printed = static_cast<std::uint64_t>(sceKernelGetSystemTimeWide());
+    for (;;) {
         sceKernelDelayThread(2000);
         ++samples;
         if (const char *what = ps2::render_waits_on()) ++render_waits[what];
@@ -531,7 +534,10 @@ void sample_emulation() {
             ++game;
             ++pcs[__atomic_load_n(&ps2::g_cpu.pc, __ATOMIC_RELAXED)];
         }
-        if (tick % 15000) continue;  // about 30 s
+        const std::uint64_t now = static_cast<std::uint64_t>(sceKernelGetSystemTimeWide());
+        if (now - printed < 30000000u) continue;
+        const double seconds = static_cast<double>(now - printed) / 1e6;
+        printed = now;
         const std::uint64_t frames = ps2::frame_count() - last;
         last = ps2::frame_count();
         const double k = 100.0 / static_cast<double>(samples);
@@ -545,7 +551,8 @@ void sample_emulation() {
             std::snprintf(part, sizeof part, ", waits on %s %.0f%%", w.first, w.second * k);
             line += part;
         }
-        std::fprintf(stderr, "[ee] emulation thread over %llu frames: %s\n", static_cast<unsigned long long>(frames), line.c_str());
+        std::fprintf(stderr, "[ee] emulation thread over %llu frames (%.0f s, %.1f fps): %s\n", static_cast<unsigned long long>(frames), seconds,
+                     static_cast<double>(frames) / seconds, line.c_str());
         std::vector<std::pair<std::uint32_t, std::uint32_t>> v(pcs.begin(), pcs.end());
         std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
         line.clear();

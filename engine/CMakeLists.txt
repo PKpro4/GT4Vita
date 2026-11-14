@@ -66,6 +66,11 @@ if(NOT EMSCRIPTEN)
     target_link_libraries(ps2runtime PUBLIC Threads::Threads)
 endif()
 target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
+if(VITA)
+    # tools/build.sh turns off instruction scheduling and GCSE for the generated units (half
+    # of GCC's time there, D7); the runtime's own loops (IPU, GS renderer, VU) get them back.
+    target_compile_options(ps2runtime PRIVATE -fschedule-insns -fgcse)
+endif()
 
 # Hardware GS renderer (PS2_GS=hw, GT4Vita D8): GLES2 through Mesa EGL on Linux, vitaGL on
 # the Vita. The Vita needs vitaGL built with STORE_DEPTH_STENCIL=1 (tools/build_vitagl.sh):
@@ -162,6 +167,7 @@ if(PS2_GENERATED)
         # The Vita app: the SDL2 frontend plus host/vita.cpp (log, options file, paths under
         # ux0:data/gt4vita), packed as a VPK. ATTRIBUTE2=12 asks for the extended memory budget.
         target_sources(ps2run PRIVATE host/vita.cpp)
+        target_compile_options(ps2run PRIVATE -fschedule-insns -fgcse)  # as ps2runtime
         # libgcc and libstdc++ reach pthread through weak references, which a static link leaves
         # at 0 unless something else pulls those functions in. They decide whether threads
         # exist by pthread_cancel: without it thread_local is one copy shared by all threads
