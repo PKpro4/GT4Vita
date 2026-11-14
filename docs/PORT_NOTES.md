@@ -1307,6 +1307,53 @@ and 14112). Log, per 30 s of the race:
   - if a block's sprites break off, it stays unfiltered and the log says so.
 - Off: PS2_NO_FILTER_HLE=1. Log line: "[hw] race colour filter since last: N blocks …".
 
+### Hardware test 29 (2026-11-13): eboot e1fa4ca5… (race colour filter as one lookup)
+
+- No crash. Race about 1.8 fps (test 25: 1.5, test 26: 0.9–1.4). No new screenshots (the three
+  on the card are the test-27 ones, same hashes).
+- The filter replacement worked: 4,200 blocks per 30 s in 60 GL draws, 0 blocks broke off.
+- Still render-bound (GS and VU1 threads never idle, emulation idle 75%). Per 30 s of race:
+  CLUT loads 9.1 s, texture decodes 7.6 s, GPU waits 7.1 s, uploads 6.9 s, downloads 1.7 s,
+  GL draw calls only 1.2 s.
+  - CLUT loads: the strips' 8 CLUT loads per filter block still ran on the CPU (the temporary
+    page is no longer drawn, so they read stale pixels for strips that are left out).
+  - Decodes: tbp 0 and tbp 2240 read as PSMZ24 640 x 448 (2.3 s, plus a download each);
+    PSMT8H 640 x 224 reads of the picture's alpha.
+  - Uploads: the Z buffer area (bp 12224/12544, 640 x 224) comes back from RAM whole every
+    frame, because GT4 streams textures into it during the frame.
+
+### Changes for test 30 (2026-11-13)
+
+- **What GT4 does with the Z buffer** (capture of race frame 5100, draws 289–292): after the
+  3D scene it copies the previous picture (bp 0) into the Z buffer's memory (bp 12544) as
+  PSMZ24 to PSMZ24, 32-pixel strips, Z test always, Z writes off; then copies the new scene
+  (bp 6720) over the picture as CT24 and blends it. Between frames the same memory holds
+  textures (PSMT4/PSMT8 uploads), so it is not a depth buffer all the time.
+- **Z-format textures sampled in place** (hw.cpp bind_texture, shader bit kZSwap): the GS keeps
+  Z block (x, y) of a page where the colour formats keep block (x ^ 4, y ^ 2) (checked for all
+  32 blocks of kBlock32/kBlockZ32), so texel u, v of a PSMZ32/Z24 texture is pixel
+  u ^ 32, v ^ 16 of a CT32 target (and the reverse). Unfiltered draws only. Saves the frame's
+  download (and GPU wait) and the 640 x 448 decode.
+- **PSMT8H indices sampled in place** (shader bit kAlphaIdx): the index is the alpha byte of the
+  CT32 pixel at the same place. Filtered draws too: each of the 4 taps is wrapped or clamped in
+  the shader as the texture's own texels.
+- **Strip CLUT loads skipped** (filter_skips_clut, called from gs.cpp load_clut): only the load
+  for the strip filter_draw expects next (cbp = temporary page + kStripClut[j]).
+- Not done: the remaining "below" download (the 640 x 448 region also covers the other field's
+  target; whether the draw's last row touches it depends on GL edge rules, so it stays).
+- Off switches: PS2_NO_IN_PLACE=1 (both in-place reads), PS2_NO_CLUT_SKIP=1.
+- Log: "[hw] textures sampled in place since last …", "strip CLUT loads skipped" in the
+  filter line, shader lines show "zswap" and "alpha index".
+- PC checks (race replay, PS2_GS=hw):
+  - every frame 4900–5300 against the test-29 build: 401 frames identical (in that run the
+    per-frame dumps keep RAM current, so the Z swap itself is not taken there);
+  - frames every 25: identical to the test-29 build with 482 Z swaps and 57 PSMT8H reads in place;
+  - PS2_FRAME_GSMEM=1 (new: GS memory hashed in 16 pieces at each dumped frame, after bringing
+    GL's pixels to RAM), PS2_NO_IN_PLACE on against off: all 212 checkpoints identical
+    (461 Z swaps, 56 PSMT8H reads), so the Z-buffer copy and the alpha lookups match the
+    decode path byte for byte.
+- Vita eboot 0606d7b2…; pthread check: pthread_cancel/once/cond_*/key_create all linked (T).
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

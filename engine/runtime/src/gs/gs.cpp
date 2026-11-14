@@ -407,7 +407,7 @@ void load_clut(std::uint64_t tex0) {
     if (hw::on()) {
         // GT4 races load most CLUTs right after drawing them on the GPU: those stay there,
         // and the CPU does not wait for the GPU to finish (docs/PORT_NOTES.md, test 25).
-        if (eight && !csm && cpsm == PSMCT32 && hw::clut_on_gpu(cbp)) return;
+        if (eight && !csm && cpsm == PSMCT32 && (hw::filter_skips_clut(cbp) || hw::clut_on_gpu(cbp))) return;
         hw::before_clut_load(eight && !csm);
         std::uint32_t first, end;
         const std::uint32_t cformat = cpsm == 0 ? PSMCT32 : cpsm;

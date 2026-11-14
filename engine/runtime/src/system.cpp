@@ -110,6 +110,20 @@ void dump_frame() {
         std::fwrite(px, 1, 3, f);
     }
     std::fclose(f);
+    // PS2_FRAME_GSMEM=1: also GS memory as GL has it, hashed in 16 pieces of 256 KB, so two
+    // renderer paths can be compared where the picture does not show a difference.
+    static const bool gsmem = std::getenv("PS2_FRAME_GSMEM") != nullptr;
+    if (!gsmem) return;
+    gs::hw::before_read(0, gs::kMemorySize);
+    std::string line;
+    for (std::size_t c = 0; c < 16; ++c) {
+        std::uint64_t h = 0xCBF29CE484222325ull;
+        for (std::size_t i = c * (gs::kMemorySize / 16); i < (c + 1) * (gs::kMemorySize / 16); ++i) h = (h ^ gs::memory()[i]) * 0x100000001B3ull;
+        char part[24];
+        std::snprintf(part, sizeof part, " %016llx", static_cast<unsigned long long>(h));
+        line += part;
+    }
+    std::fprintf(stderr, "[gsmem] frame %llu%s\n", static_cast<unsigned long long>(g_frames), line.c_str());
 }
 
 // PS2_HASH_EVERY=n prints hashes of EE, IOP and SPU2 RAM, GS memory and VU data memory every n frames,

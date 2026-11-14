@@ -36,6 +36,9 @@ void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::ui
 // when it stays on the GPU (palette draws read it from the target GL drew it in, and
 // g_state.clut gets it only when something on the CPU needs it); false: load it as usual.
 bool clut_on_gpu(std::uint32_t cbp);
+// True for a CLUT load (256 32-bit entries, CSM1, from cbp) that only feeds a race colour
+// filter strip the port leaves out (filter_draw): it is not done.
+bool filter_skips_clut(std::uint32_t cbp);
 // A CLUT load on the CPU comes next; `whole` when it replaces entries 0-255.
 void before_clut_load(bool whole);
 // g_state.clut is made complete (for a save state).
@@ -63,6 +66,7 @@ enum ReadWhy { kReadTransfer, kReadClut, kReadDisplay, kReadAll };
 inline void before_read(std::uint32_t, std::uint32_t, int = kReadAll) {}
 inline void before_write(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
 inline bool clut_on_gpu(std::uint32_t) { return false; }
+inline bool filter_skips_clut(std::uint32_t) { return false; }
 inline void before_clut_load(bool) {}
 inline void clut_to_ram() {}
 inline void range(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t &first,

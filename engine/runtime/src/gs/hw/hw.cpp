@@ -80,6 +80,8 @@ struct Counters {
     std::uint64_t gpu_cluts, gpu_clut_draws;  // CLUTs kept on the GPU, palette draws reading one
     std::uint64_t gpu_clut_batches, gpu_clut_lost;  // GL draws those went out as; batches whose CLUT target was gone
     std::uint64_t filter_blocks, filter_dropped, filter_abandoned, filter_batches;  // race colour filter: blocks drawn as one lookup, GS sprites left out, blocks given up, GL draws
+    std::uint64_t filter_cluts;  // race colour filter: strip CLUT loads not done (filter_skips_clut)
+    std::uint64_t zswap, alpha_index;  // draws sampling a target in place: Z/colour swapped, PSMT8H alpha indices
 } g_count{};
 
 void warn(const char *what) {
@@ -273,6 +275,12 @@ bool clut_hits(int x0, int y0, int x1, int y1) {
 }
 // PS2_NO_GPU_CLUT=1 loads every CLUT on the CPU, as before test 25. Read at the first call:
 // on the Vita, options.txt sets the environment after static init.
+// PS2_NO_IN_PLACE=1: Z-format and PSMT8H textures are downloaded and decoded again (before test 30).
+bool no_in_place() {
+    static const bool v = std::getenv("PS2_NO_IN_PLACE") != nullptr;
+    return v;
+}
+
 bool gpu_cluts_off() {
     static const bool v = std::getenv("PS2_NO_GPU_CLUT") != nullptr;
     return v;
@@ -626,6 +634,8 @@ enum : std::uint32_t {
     kRemap = 1u << 24,              // with kPalette: PSMT8 indices read from the 32-bit target GL drew them in
     kPalTarget = 1u << 25,          // with kPalette: the CLUT is read from the target GL drew it in (u_pal, u_pc)
     kLut = 1u << 26,                // red, green and blue each looked up in a palette row (u_pal, u_palrow): filter_draw
+    kZSwap = 1u << 27,              // a Z-format texture sampled in a colour target or the reverse (bind_texture)
+    kAlphaIdx = 1u << 28,           // with kPalette: PSMT8H indices, the alpha of the 32-bit target sampled in place
 };
 
 const char *kVertexShader = R"(
@@ -704,6 +714,13 @@ float pal_index(vec2 texel) {
 }
 // A filter tap: GL's wrap does not apply to texels found this way.
 vec2 pal_tap(vec2 p) { return vec2(wrap(p.x, u_wrap.x, u_wrap.z, u_off.z, WRAPS), wrap(p.y, u_wrap.y, u_wrap.w, u_off.w, WRAPT)); }
+#elif PALETTE && ALPHAIDX
+float pal_index(vec2 texel) { return floor(texture2D(u_tex, texel * u_st.zw).a * 255.0 + 0.5); }
+// A filter tap in the target: wrapped (or clamped to the region) as the texture's own texels.
+vec2 pal_tap(vec2 p) {
+    vec2 q = p - u_off.xy;
+    return vec2(wrap(q.x, u_wrap.x, u_wrap.z, u_off.z, WRAPS), wrap(q.y, u_wrap.y, u_wrap.w, u_off.w, WRAPT)) + u_off.xy;
+}
 #elif PALETTE
 float pal_index(vec2 texel) { return floor(texture2D(u_tex, texel * u_st.zw).r * 255.0 + 0.5); }
 vec2 pal_tap(vec2 p) { return p; }
@@ -733,6 +750,11 @@ void main() {
 #endif
     uv.x = wrap(uv.x, u_wrap.x, u_wrap.z, u_off.z, WRAPS);
     uv.y = wrap(uv.y, u_wrap.y, u_wrap.w, u_off.w, WRAPT);
+#if ZSWAP
+    // Within each 64 x 32 page the GS keeps Z-format block (x, y) where the colour formats keep
+    // block (x ^ 32, y ^ 16): texel u, v of the one is pixel u ^ 32, v ^ 16 of the other.
+    uv += vec2(pmod(floor(uv.x / 32.0), 2.0) < 0.5 ? 32.0 : -32.0, pmod(floor(uv.y / 16.0), 2.0) < 0.5 ? 16.0 : -16.0);
+#endif
 #if PALETTE && NEAREST
     vec4 tx = floor(pal_colour(pal_index(uv + u_off.xy)) * 255.0 + 0.5);
 #elif PALETTE
@@ -932,16 +954,19 @@ const Program *program(std::uint32_t bits) {
     def("REMAP", bits & kRemap ? 1 : 0);
     def("PALTARGET", bits & kPalTarget ? 1 : 0);
     def("LUT", bits & kLut ? 1 : 0);
+    def("ZSWAP", bits & kZSwap ? 1 : 0);
+    def("ALPHAIDX", bits & kAlphaIdx ? 1 : 0);
     Program p;
     const auto started = std::chrono::steady_clock::now();
     p.id = link(kPrecision + kVertexShader, defs + kFragmentShader, {"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
-    std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u lut %u)\n",
+    std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u lut %u zswap %u alpha index %u)\n",
                  static_cast<unsigned long long>(g_programs.size() + 1), took,
                  p.id ? "" : " FAILED", bits, bits & kTex ? 1u : 0u, (bits >> kTfxShift) & 3u, bits & kPalette ? 1u : 0u, bits & kRemap ? 1u : 0u,
                  bits & kPalTarget ? 1u : 0u, bits & kFetch ? 1u : 0u,
-                 (bits >> kDateShift) & 3u, (bits >> kAtstShift) & 7u, (bits >> kWrapSShift) & 3u, (bits >> kWrapTShift) & 3u, bits & kLut ? 1u : 0u);
+                 (bits >> kDateShift) & 3u, (bits >> kAtstShift) & 7u, (bits >> kWrapSShift) & 3u, (bits >> kWrapTShift) & 3u, bits & kLut ? 1u : 0u, bits & kZSwap ? 1u : 0u,
+                 bits & kAlphaIdx ? 1u : 0u);
     if (p.id) {
         glUseProgram(p.id);
         glUniform1i(glGetUniformLocation(p.id, "u_tex"), 0);
@@ -1553,6 +1578,7 @@ struct Bound {
     GLuint tex = 0;
     float norm_w = 1, norm_h = 1, off_x = 0, off_y = 0;
     bool direct = false, rgb24 = false, palette = false, remap = false;
+    bool zswap = false, alpha_index = false;  // kZSwap, kAlphaIdx (with direct)
     float palette_row = 0;  // u_palrow
     float rp[3] = {};       // u_rp, for remap
     GLuint pal_tex = 0;     // the target holding a kept CLUT (kPalTarget), else g_palettes is used
@@ -1870,10 +1896,18 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         const Pages pages = pages_in(t, span.first, span.end);
         if (!dirty_in(t, pages)) continue;
         const std::uint32_t skip = t.bw ? (s.tbp >= t.bp ? (s.tbp - t.bp) / 32 / t.bw : 0) : 0;
-        const bool same = storage(s.tpsm) == t.psm && !is16(t.psm) && s.tbw == t.bw && s.tbp >= t.bp && (s.tbp - t.bp) % (32 * t.bw) == 0 &&
-                          skip * 32 < t.h;
+        // Sampled in place also: a Z-format texture read from a colour target or the reverse,
+        // unfiltered (GT4 copies each race frame into its Z buffer as PSMZ24, test 29: a
+        // download and a 640 x 448 decode a frame), and PSMT8H indices (the target's alpha).
+        const bool zswap_kind = (storage(s.tpsm) == PSMZ32 && t.psm == PSMCT32) || (storage(s.tpsm) == PSMCT32 && t.psm == PSMZ32);
+        const bool alpha_kind = palette && s.tpsm == PSMT8H && t.psm == PSMCT32;
+        const bool zswap = zswap_kind && !s.bilinear && !no_in_place(), alpha_index = alpha_kind && !no_in_place();
+        const bool same = (storage(s.tpsm) == t.psm || zswap || alpha_index) && !is16(t.psm) && s.tbw == t.bw && s.tbp >= t.bp &&
+                          (s.tbp - t.bp) % (32 * t.bw) == 0 && skip * 32 < t.h;
         if (same && !direct) {
             direct = &t;
+            out.zswap = zswap;
+            out.alpha_index = alpha_index;
             continue;
         }
         // GT4 draws PSMT8 textures into 32-bit targets (about 140 a race frame): the shader
@@ -1884,9 +1918,10 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             continue;
         }
         // Why GL's pixels could not be sampled where they are, for the stats line.
-        int why = storage(s.tpsm) != t.psm ? 0 : is16(t.psm) ? 1 : s.tbw != t.bw ? 2 : s.tbp < t.bp ? 3 : (s.tbp - t.bp) % (32 * t.bw) ? 4 : !same ? 5 : 6;
+        int why = storage(s.tpsm) != t.psm && !zswap && !alpha_index ? 0 : is16(t.psm) ? 1 : s.tbw != t.bw ? 2 : s.tbp < t.bp ? 3 : (s.tbp - t.bp) % (32 * t.bw) ? 4 : !same ? 5 : 6;
         if (s.tpsm == PSMT8 && t.psm == PSMCT32)
             why = !palette ? 7 : s.tbp < t.bp ? 9 : (s.tbp - t.bp) % 32 ? 10 : (span.first < t.span.first || span.end > t.span.end) ? 11 : 12;
+        if (zswap_kind && s.bilinear) why = 8;
         ++g_texture_why[why][s.tpsm & 63];
         download(t, kWhyTexture, pages);
     }
@@ -1896,6 +1931,11 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         upload_needed(t);
         out.direct = true;
         out.rgb24 = s.tpsm == PSMCT24 || s.tpsm == PSMZ24;
+        if (out.zswap) ++g_count.zswap;
+        if (out.alpha_index) {
+            use_palette(s, into, out);
+            ++g_count.alpha_index;
+        }
         out.norm_w = 1.0f / static_cast<float>(t.w);
         out.norm_h = 1.0f / static_cast<float>(t.ah);
         out.off_y = static_cast<float>((s.tbp - t.bp) / 32 / t.bw * 32);
@@ -2187,7 +2227,8 @@ void run(Batch &b) {
     std::uint32_t common = 0;
     if (s.tme) {
         common |= kTex | (s.tfx << kTfxShift) | (s.tcc ? kTcc : 0u) | (tex.rgb24 ? kRgb24 : 0u) | (s.bilinear ? 0u : kNearest) | (tex.palette ? kPalette : 0u) |
-                  (tex.remap ? kRemap : 0u) | (tex.pal_tex ? kPalTarget : 0u) | (s.lut ? kLut : 0u);
+                  (tex.remap ? kRemap : 0u) | (tex.pal_tex ? kPalTarget : 0u) | (s.lut ? kLut : 0u) | (tex.zswap ? kZSwap : 0u) |
+                  (tex.alpha_index ? kAlphaIdx : 0u);
         common |= static_cast<std::uint32_t>(wrap_mode(s.wms, tex.direct || tex.remap)) << kWrapSShift;
         common |= static_cast<std::uint32_t>(wrap_mode(s.wmt, tex.direct || tex.remap)) << kWrapTShift;
     }
@@ -2986,6 +3027,17 @@ bool clut_on_gpu(std::uint32_t cbp) {
     return true;
 }
 
+// Each filter block's 8 strips load their CLUTs from the temporary page, which the port no
+// longer draws into: those loads read stale pixels, for strips that are left out. In test 29
+// they were 33,600 CPU CLUT loads per 30 s of race, 9 s of the render thread. Only the load
+// for the strip filter_step expects next is skipped. PS2_NO_CLUT_SKIP=1 does them all.
+bool filter_skips_clut(std::uint32_t cbp) {
+    static const bool off = std::getenv("PS2_NO_CLUT_SKIP") != nullptr;
+    if (off || !g_ready || g_broken || filter_off() || g_filter.step < 48 || cbp != g_filter.temp + kStripClut[g_filter.step - 48]) return false;
+    ++g_count.filter_cluts;
+    return true;
+}
+
 void before_clut_load(bool whole) {
     if (!g_gpu_clut.on) return;
     if (!whole) {
@@ -3235,7 +3287,7 @@ void stats() {
     }
     {
         static const char *const kWhyNot[13] = {"other format", "16-bit", "other width", "below", "mid-row", "past the end", "?",
-                                                "PSMT8 filtered region repeat", "", "PSMT8 below", "PSMT8 mid-page", "PSMT8 past the target",
+                                                "PSMT8 filtered region repeat", "Z/colour swap, filtered", "PSMT8 below", "PSMT8 mid-page", "PSMT8 past the target",
                                                 "PSMT8 second target"};
         std::string tex;
         for (int i = 0; i < 13; ++i)
@@ -3247,6 +3299,11 @@ void stats() {
                     g_texture_why[i][f] = 0;
                 }
         if (!tex.empty()) std::fprintf(stderr, "[hw] texture downloads since last, why not sampled in place: %s\n", tex.c_str());
+        static std::uint64_t zswap_shown = 0, alpha_shown = 0;
+        if (g_count.zswap != zswap_shown || g_count.alpha_index != alpha_shown)
+            std::fprintf(stderr, "[hw] textures sampled in place since last (no download, no decode): Z-format from colour or the reverse %llu, PSMT8H indices from alpha %llu\n",
+                         static_cast<unsigned long long>(g_count.zswap - zswap_shown), static_cast<unsigned long long>(g_count.alpha_index - alpha_shown));
+        zswap_shown = g_count.zswap, alpha_shown = g_count.alpha_index;
     }
     if (!g_fetch_why.empty()) {
         std::vector<std::pair<std::uint32_t, std::uint64_t>> v(g_fetch_why.begin(), g_fetch_why.end());
@@ -3324,11 +3381,11 @@ void stats() {
         if (n.filter_dropped != shown.filter_dropped || filter_off())
             std::fprintf(stderr,
                          "[hw] race colour filter since last%s: %llu blocks of 64 x 32 drawn as one colour lookup each, in %llu GL draws "
-                         "(%llu GS sprites left out; %llu blocks broke off and stayed unfiltered)%s\n",
+                         "(%llu GS sprites left out; %llu blocks broke off and stayed unfiltered; %llu strip CLUT loads skipped)%s\n",
                          filter_off() ? " (off: PS2_NO_FILTER_HLE)" : "", static_cast<unsigned long long>(n.filter_blocks - shown.filter_blocks),
                          static_cast<unsigned long long>(n.filter_batches - shown.filter_batches), static_cast<unsigned long long>(n.filter_dropped - shown.filter_dropped),
                          static_cast<unsigned long long>(n.filter_abandoned - shown.filter_abandoned),
-                         strip_indices().empty() ? "; the strips' index texture could not be worked out, so nothing is replaced" : "");
+                         static_cast<unsigned long long>(n.filter_cluts - shown.filter_cluts), strip_indices().empty() ? "; the strips' index texture could not be worked out, so nothing is replaced" : "");
         shown = n;
     }
     if (!g_overlaps.empty()) {
