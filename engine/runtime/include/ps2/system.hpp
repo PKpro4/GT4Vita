@@ -95,6 +95,8 @@ void halt(const std::string &reason);
 bool save_state(const std::string &path);
 bool load_state(const std::string &path);
 bool load_state(const std::uint8_t *data, std::size_t size);
+std::vector<std::uint8_t> snapshot_state();
+void restore_state(const std::vector<std::uint8_t> &data);
 bool halted();
 const std::string &halt_reason();
 std::uint64_t frame_count();

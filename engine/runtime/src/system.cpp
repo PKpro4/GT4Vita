@@ -403,6 +403,19 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
     }
 }
 
+// The whole machine as bytes, and back (PS2_NATIVE_SHADOW: natives.cpp compares a native with
+// the translated function it replaces, both run from the same state).
+std::vector<std::uint8_t> snapshot_state() {
+    state::Writer w;
+    machine_state(w);
+    return std::move(w.out);
+}
+
+void restore_state(const std::vector<std::uint8_t> &data) {
+    state::Reader r(data.data(), data.size());
+    machine_state(r);
+}
+
 bool load_state(const std::string &path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {

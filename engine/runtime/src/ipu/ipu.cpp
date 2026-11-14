@@ -838,6 +838,8 @@ void read_fifo(std::uint8_t *qword) {
 
 void dma_started(int) { step(); }
 
+std::size_t buffered_bits() { return g_starved ? 0 : available(); }
+
 void report() {
     static const char *const kName[16] = {"BCLR", "IDEC", "BDEC", "VDEC", "FDEC", "SETIQ", "SETVQ", "CSC", "PACK", "SETTH", "A", "B", "C", "D", "E", "F"};
     std::string line;

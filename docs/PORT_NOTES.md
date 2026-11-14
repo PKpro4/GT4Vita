@@ -1388,6 +1388,46 @@ and 14112). Log, per 30 s of the race:
   decoder for the whole movie frame (reverse-engineering mpegif 0x54C240–0x54FFD4 and the
   macroblock loop).
 
+### Hardware test 31 (2026-11-14)
+
+- Movie menus 7.0–7.6 fps by the new 30 s sampler lines (test 30: about 6): game code
+  53–69%, IPU 24–37%, IOP 4–9%. The race reached 2.1–3.1 fps where test 30 showed 1.0–1.5
+  (render-bound: uploads of the Z area bp 12224 6–7 s, GPU waits 6–7 s, the Z24 "below"
+  download and decode 1.6 s per 30 s). Car screens 1–2 fps, the VU1 thread waiting on the
+  render thread.
+- CSC still 26–27 us per macroblock on the Vita (test 30: 24): the vectorised conversion
+  did not change it, so the time is elsewhere in the command (input, output).
+- The sampler's "last guest PC" is set only when a function returns, so 0x00568A9C (5%)
+  and 0x005642DC (4%) in the menus were mostly the luma and residual natives themselves:
+  about 13 us per luma prediction (byte loops with a branch per pixel at -O2).
+
+### Changes for test 32 (2026-11-14)
+
+- Movie natives (`runtime/src/natives.cpp`): luma/chroma prediction rewritten with GCC
+  vector types (one variant per half-pixel/average case; NEON on the Vita, no byte loops),
+  residual add as a branch-free loop (vectorised). Same results and budget: harness of
+  test 24 (both compilers) 0 mismatches; rounding, clamp, wrap and average mutations caught.
+- New exact natives (same registers, stack stores, MMIO accesses and budget as the
+  translated code): the 384-byte macroblock copies 0x00569848/0x00569EB8 (harness: 40,000
+  cases, budget equal, mutations caught) and libmpeg's IPU bit reader: get/show/flush
+  bits, show 24, byte align, macroblock_type, motion_code, dmvector, macroblock address
+  increment and the start-code search (0x00562D20, 0x00563158–0x00563298, 0x00563868,
+  0x005684E0–0x005686AC). The guest waits on IPU_CTRL around every command; the natives
+  run only while the IPU is idle with at least 128 input bits buffered (`ipu::buffered_bits`),
+  so no command can starve, and inside their loops they call preempt where the translated
+  loops do and hand over to the translated code at the round's return point when input
+  runs short.
+- `PS2_NATIVE_SHADOW=n` (PC check): every n-th call of each exact native saves the whole
+  machine, runs the native, restores, runs the translated function and compares the two
+  machine states byte for byte (`snapshot_state`/`restore_state` in system.cpp).
+- PC checks: `tools/regress.sh` 7,200 frames, all 75 checkpoints (EE/IOP/SPU2 RAM, GS, VU,
+  card) identical to test 31. Shadow runs through the opening movie and the menus (every 97th call: 14,086
+  compared; every 7th call of each native: 5,846 by the time of the copy): all identical,
+  none differed, none handed over. PC run time of movie + menus (2,400 frames) 111.4/111.9 s
+  → 110.0/110.9 s; the PC spends little in the movie, the Vita (about 40% there) should
+  show more.
+- Vita eboot 90d1d379…; pthread check passed.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

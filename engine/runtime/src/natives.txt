@@ -5,3 +5,15 @@
 568b40  # libmpeg: luma motion compensation, 16x16
 5692c0  # libmpeg: chroma motion compensation, 8x8
 569938  # libmpeg: gathers the reference macroblocks a prediction reads into its window
+569848  # libmpeg: copies a macroblock of the picture into the prediction buffer
+569eb8  # libmpeg: copies the prediction buffer back into the picture
+563158  # libmpeg bit reader (IPU), see natives.cpp
+563198  # libmpeg bit reader (IPU), see natives.cpp
+563200  # libmpeg bit reader (IPU), see natives.cpp
+563258  # libmpeg bit reader (IPU), see natives.cpp
+562d20  # libmpeg bit reader (IPU), see natives.cpp
+5684e0  # libmpeg bit reader (IPU), see natives.cpp
+568610  # libmpeg bit reader (IPU), see natives.cpp
+568660  # libmpeg bit reader (IPU), see natives.cpp
+563868  # libmpeg bit reader (IPU), see natives.cpp
+568568  # libmpeg bit reader (IPU), see natives.cpp
