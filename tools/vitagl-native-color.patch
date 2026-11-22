@@ -1,0 +1,41 @@
+diff --git a/source/shaders/glsl_translator_hdr.h b/source/shaders/glsl_translator_hdr.h
+index 2d57939..c9af25c 100644
+--- a/source/shaders/glsl_translator_hdr.h
++++ b/source/shaders/glsl_translator_hdr.h
+@@ -188,6 +188,8 @@ inline float4 vgl_mod(float4 x, float4 y) { return x - y * floor(x / y); }
+ 	varying in x : TEXCOORD##y##_CENTROID
+ #ifdef VGL_IS_VERTEX_SHADER
+ varying out float4 gl_Position : POSITION;
++#elif defined(VGL_NATIVE_OUT)
++varying out VGL_NATIVE_OUT gl_FragColor : COLOR;
+ #else
+ varying out float4 gl_FragColor : COLOR;
+ #endif
+diff --git a/source/utils/glsl_utils.c b/source/utils/glsl_utils.c
+index a9e8aca..103d06d 100644
+--- a/source/utils/glsl_utils.c
++++ b/source/utils/glsl_utils.c
+@@ -1311,6 +1311,14 @@ void glsl_translator_process(shader *s) {
+ #endif
+ 	if (s->type == GL_VERTEX_SHADER)
+ 		size += strlen("#define VGL_IS_VERTEX_SHADER\n");
++	// GT4Vita: a fragment shader whose entry is __nativecolor (programmable blending, it reads
++	// FRAGCOLOR) must declare its COLOR output __regformat; "VGL_OUT_UCHAR4" in its source picks
++	// unsigned char4, otherwise half4.
++	const char *native_out = NULL;
++	if (s->type != GL_VERTEX_SHADER && strstr(s->source, "__nativecolor"))
++		native_out = strstr(s->source, "VGL_OUT_UCHAR4") ? "#define VGL_NATIVE_OUT __regformat unsigned char4\n" : "#define VGL_NATIVE_OUT __regformat half4\n";
++	if (native_out)
++		size += strlen(native_out);
+ 	
+ 	char *input = vglMalloc(source_size);
+ 	vgl_fast_memcpy(input, s->source, source_size - 1);
+@@ -1429,6 +1437,8 @@ void glsl_translator_process(shader *s) {
+ 			strcat(s->source, "varying in float2 gl_PointCoord : SPRITECOORD;\n");
+ 		if (hasColor)
+ 			strcat(s->source, "varying in float4 gl_Color : COLOR;\n");
++		if (native_out)
++			strcat(s->source, native_out);
+ 	}
+ 	strcat(s->source, glsl_hdr);
+ 	if (glsl_precision_low)

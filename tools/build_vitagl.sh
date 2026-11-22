@@ -8,7 +8,10 @@
 #                          sceClibPrintf, which host/vita.cpp sends to log.txt.
 # and tools/vitagl-link-guard.patch: glLinkProgram leaves a program unlinked when a shader
 # did not compile (vitaGL compiles at link time and would crash in SceGxm), so the
-# renderer skips those draws and logs it instead.
+# renderer skips those draws and logs it instead;
+# and tools/vitagl-native-color.patch: a fragment shader with a __nativecolor entry (it reads
+# the frame through FRAGCOLOR) gets its COLOR output declared __regformat, as the Cg compiler
+# requires.
 # VITAGL_SRC=<git url or local clone> overrides where it is cloned from.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,6 +21,7 @@ commit=e1473ffa06246ca283a923cc4b92b0fbc80ec897
 git -C "$dir" checkout -q -- .
 git -C "$dir" checkout -q "$commit"
 git -C "$dir" apply "$here/tools/vitagl-link-guard.patch"
+git -C "$dir" apply "$here/tools/vitagl-native-color.patch"
 export VITASDK=/usr/local/vitasdk-hardfp  # the hardfp SDK, whatever the shell has set (as tools/build.sh)
 export PATH=$VITASDK/bin:$PATH
 make -C "$dir" clean > /dev/null
