@@ -387,6 +387,31 @@ bool fresh_covers(const Target &t, std::uint32_t first, std::uint32_t end) {
     return any;
 }
 
+// The same for the pixels x0..x0 + w, y0..y0 + h of a buffer (a texture's region), block by
+// block: spans are whole pages, and a small texture GT4 just sent lies in a few blocks.
+bool fresh_covers(const Target &t, std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x0, std::uint32_t y0, std::uint32_t w,
+                  std::uint32_t h) {
+    if (!g_fresh_pages || !w || !h) return false;
+    std::uint32_t bx = 8, by = 8;  // block size in pixels
+    switch (psm) {
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: bx = 16; break;
+    case PSMT8: bx = by = 16; break;
+    case PSMT4: bx = 32, by = 16; break;
+    default: break;
+    }
+    if (((w + bx - 1) / bx + 1) * ((h + by - 1) / by + 1) > 256) return false;
+    bool any = false;
+    for (std::uint32_t y = y0 - y0 % by; y < y0 + h; y += by)
+        for (std::uint32_t x = x0 - x0 % bx; x < x0 + w; x += bx) {
+            const std::uint32_t a = pixel_address(psm, bp, bw, x, y), p = a / kPage;
+            std::uint32_t r, c;
+            if (p >= kPages || !page_dirty(t, p, r, c)) continue;
+            if (!(g_fresh[p] >> ((a % kPage) / 256) & 1)) return false;
+            any = true;
+        }
+    return any;
+}
+
 // Any fresh block among [first, end) on t's drawn pages (GL's copy of those bytes is old).
 bool fresh_in(const Target &t, std::uint32_t first, std::uint32_t end) {
     if (!g_fresh_pages || first >= end) return false;
@@ -2266,7 +2291,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     if (direct || remap) g_count.texdown_skipped += others.size();
     else
         for (const auto &o : others) {
-            if (fresh_covers(*o.first, span.first, span.end)) {
+            if (fresh_covers(*o.first, s.tbp, s.tbw, s.tpsm, x0, y0, kw, kh)) {
                 ++g_count.fresh_reads;
                 continue;
             }
