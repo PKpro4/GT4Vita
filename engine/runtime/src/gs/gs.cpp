@@ -83,6 +83,9 @@ unsigned frameskip() {
     return n;
 }
 bool g_skip_frame = false;  // the frame being drawn now is not shown
+// Per frame buffer (FBP, 2048-word units): its last draw was skipped. The game may show a
+// buffer one frame after drawing it, so what is presented is decided by the buffer shown.
+bool g_fb_stale[512];
 std::uint64_t g_frames_seen = 0, g_frames_skipped = 0;
 
 bool trace_display() {
@@ -885,6 +888,10 @@ void kick(bool draw) {
     if (s.count < needed) return;
     if (draw) {
         if (hw::on()) {
+            if (frameskip()) {
+                const std::uint64_t p = (s.prmodecont & 1u) ? s.prim : ((s.prim & 7u) | (s.prmode & ~7ull));
+                g_fb_stale[s.ctx[(p >> 9) & 1u].frame & 0x1FFu] = g_skip_frame;
+            }
             if (draws() && !g_skip_frame) {
                 if (hw::draw_on_cpu(s, s.queue, needed)) {
                     const RenderDoing doing("CPU raster draws");
@@ -1451,7 +1458,7 @@ void render_times() {
     std::copy(std::begin(g_render_us), std::end(g_render_us), std::begin(g_render_us_shown));
     std::copy(std::begin(g_part_us), std::end(g_part_us), std::begin(g_part_us_shown));
     if (frameskip())
-        std::fprintf(stderr, "[gs] frame skipping (PS2_FRAMESKIP=%u): %llu of %llu frames not drawn so far\n", frameskip(),
+        std::fprintf(stderr, "[gs] frame skipping (PS2_FRAMESKIP=%u): %llu presents held, %llu frames so far\n", frameskip(),
                      static_cast<unsigned long long>(g_frames_skipped), static_cast<unsigned long long>(g_frames_seen));
     std::string line;
     for (int f = 0; f < 64; ++f) {
@@ -1490,27 +1497,29 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         case queue::kPresent: {
             DisplayRegs regs;
             std::memcpy(&regs, payload, sizeof regs);
-            // A frame ends when the game flips to another display buffer: the buffer now shown
-            // was drawn since the last flip. Skip whole frames, and while a skipped one would
-            // be shown, keep the last picture drawn on the screen.
+            // A frame ends when the game flips to another display buffer (DISPFB changes);
+            // every (n + 1)th frame is drawn. A present is shown only when the buffer it shows
+            // was drawn; otherwise the screen keeps the last picture shown.
             static std::uint64_t shown_fb[2] = {~0ull, ~0ull};
-            static bool showing_stale = false;
-            static unsigned since_flip = 0;
+            static unsigned since_flip = 0, held = 0;
             bool shown = true;
             if (hw::on() && frameskip()) {
                 if (regs.dispfb[0] != shown_fb[0] || regs.dispfb[1] != shown_fb[1]) {
                     shown_fb[0] = regs.dispfb[0];
                     shown_fb[1] = regs.dispfb[1];
-                    showing_stale = g_skip_frame;
                     ++g_frames_seen;
                     g_skip_frame = g_frames_seen % (frameskip() + 1u) != 0;
-                    if (showing_stale) ++g_frames_skipped;
                     since_flip = 0;
                 } else if (++since_flip >= 3) {
-                    // No flip for a while (a single buffer, a still screen): draw everything.
-                    g_skip_frame = showing_stale = false;
+                    g_skip_frame = false;  // no flip for a while (a single buffer, a still screen)
                 }
-                shown = !showing_stale;
+                const int circuit = (regs.pmode & 2u) ? 1 : 0;
+                shown = !g_fb_stale[regs.dispfb[circuit] & 0x1FFu] || held >= 6;  // never hold longer than 6 vblanks
+                if (shown) held = 0;
+                else {
+                    ++held;
+                    ++g_frames_skipped;
+                }
             }
             if (shown) on_present(regs);
             presented = true;

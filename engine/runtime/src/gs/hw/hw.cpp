@@ -949,8 +949,16 @@ struct Fetch {
     bool on = false;
     std::string head;  // before everything (an #extension) or declarations
     std::string read;  // the pixel as vec4 0..1
+    std::string entry;  // put before the fragment shader's "void main()" (Vita: __nativecolor)
     bool blend = false;  // also in draws that blend (DATE draws: they only read alpha)
 } g_fetch;
+
+std::string with_entry(std::string fs, const std::string &entry) {
+    if (entry.empty()) return fs;
+    const auto at = fs.find("void main()");
+    if (at != std::string::npos) fs.insert(at, entry);
+    return fs;
+}
 
 const Program *program(std::uint32_t bits) {
     const auto it = g_programs.find(bits);
@@ -983,7 +991,7 @@ const Program *program(std::uint32_t bits) {
     def("ALPHAIDX", bits & kAlphaIdx ? 1 : 0);
     Program p;
     const auto started = std::chrono::steady_clock::now();
-    p.id = link(kPrecision + kVertexShader, defs + kFragmentShader, {"a_pos", "a_color", "a_tex"});
+    p.id = link(kPrecision + kVertexShader, with_entry(defs + kFragmentShader, fb_fetch ? g_fetch.entry : std::string()), {"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
     std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u lut %u zswap %u alpha index %u)\n",
@@ -1030,18 +1038,20 @@ void fetch_probe() {
         return;
     }
     struct Variant {
-        const char *name, *head, *raw;
+        const char *name, *head, *raw, *entry;
     };
     static const Variant kVariants[] = {
 #ifdef __vita__
         // vitaGL rewrites every line holding the word "varying" (it adds its own semantic);
         // its header defines vgl as varying, so "vgl in" reaches the Cg compiler as written.
-        {"Cg vgl in __regformat unsigned char4 : FRAGCOLOR", "vgl in __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
-        {"Cg vgl in float4 : FRAGCOLOR", "vgl in float4 vgl_fb : FRAGCOLOR;\n", "vgl_fb"},
-        {"Cg vgl in half4 : FRAGCOLOR", "vgl in half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
-        {"Cg vgl in __regformat half4 : FRAGCOLOR", "vgl in __regformat half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
+        // The compiler wants the entry function declared __nativecolor to read FRAGCOLOR
+        // (test 36 log); the output may then have to be in the surface's own format.
+        {"Cg __nativecolor, vgl in __regformat unsigned char4 : FRAGCOLOR", "vgl in __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)", "__nativecolor "},
+        {"Cg __nativecolor, vgl in float4 : FRAGCOLOR", "vgl in float4 vgl_fb : FRAGCOLOR;\n", "vgl_fb", "__nativecolor "},
+        {"Cg __nativecolor, vgl in half4 : FRAGCOLOR", "vgl in half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)", "__nativecolor "},
+        {"Cg __nativecolor, vgl in __regformat half4 : FRAGCOLOR", "vgl in __regformat half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)", "__nativecolor "},
 #else
-        {"GL_EXT_shader_framebuffer_fetch", "#extension GL_EXT_shader_framebuffer_fetch : require\n", "gl_LastFragData[0]"},
+        {"GL_EXT_shader_framebuffer_fetch", "#extension GL_EXT_shader_framebuffer_fetch : require\n", "gl_LastFragData[0]", ""},
 #endif
     };
     const char *vs = "attribute vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
@@ -1075,7 +1085,7 @@ void fetch_probe() {
         // The head only in the fragment shader: only it may read the frame.
         const auto build_fs = [&](const std::string &expr) {
             return link(std::string(kPrecision) + vs,
-                        std::string(v.head) + kPrecision + "uniform vec4 u_k;\nvoid main() { gl_FragColor = (" + expr + ") * u_k.x + vec4(u_k.y); }\n",
+                        with_entry(std::string(v.head) + kPrecision + "uniform vec4 u_k;\nvoid main() { gl_FragColor = (" + expr + ") * u_k.x + vec4(u_k.y); }\n", v.entry),
                         {"a_pos"});
         };
         GLuint prog = build_fs(v.raw);
@@ -1123,11 +1133,12 @@ void fetch_probe() {
         g_fetch.on = true;
         g_fetch.head = v.head;
         g_fetch.read = read;
+        g_fetch.entry = v.entry;
         // With blending on (DATE draws): a pixel whose alpha is 128 or more is left alone,
         // the others get 1 added (GL_ONE, GL_ONE).
         const GLuint date = link(std::string(kPrecision) + vs,
-                                 std::string(v.head) + kPrecision + "uniform vec4 u_k;\nvoid main() {\n    if ((" + read +
-                                     ").a * 255.0 >= 127.5) discard;\n    gl_FragColor = vec4(u_k.x);\n}\n",
+                                 with_entry(std::string(v.head) + kPrecision + "uniform vec4 u_k;\nvoid main() {\n    if ((" + read +
+                                     ").a * 255.0 >= 127.5) discard;\n    gl_FragColor = vec4(u_k.x);\n}\n", v.entry),
                                  {"a_pos"});
         std::uint8_t low[4] = {}, high[4] = {};
         if (date) {
