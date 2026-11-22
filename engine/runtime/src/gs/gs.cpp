@@ -71,6 +71,20 @@ bool draws() {
     return shown_at % every == 0 || shown_at % every == every - 1;
 }
 
+// PS2_FRAMESKIP=n (GPU renderer): of every n + 1 frames the game shows, n are not drawn and
+// not presented (the screen keeps the last one drawn); transfers, CLUT loads and the rest
+// still happen. Render thread only. Effects that read older frames or the EE reading back
+// a skipped frame see what was drawn before.
+unsigned frameskip() {
+    static const unsigned n = [] {
+        const char *e = std::getenv("PS2_FRAMESKIP");
+        return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
+    return n;
+}
+bool g_skip_frame = false;  // the frame being drawn now is not shown
+std::uint64_t g_frames_seen = 0, g_frames_skipped = 0;
+
 bool trace_display() {
     static const bool enabled = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
     return enabled;
@@ -871,7 +885,7 @@ void kick(bool draw) {
     if (s.count < needed) return;
     if (draw) {
         if (hw::on()) {
-            if (draws()) {
+            if (draws() && !g_skip_frame) {
                 if (hw::draw_on_cpu(s, s.queue, needed)) {
                     const RenderDoing doing("CPU raster draws");
                     raster::draw(s, s.queue, needed);
@@ -1436,6 +1450,9 @@ void render_times() {
                  (g_render_us[2] - g_render_us_shown[2]) / 1e3, (g_render_us[3] - g_render_us_shown[3]) / 1e3);
     std::copy(std::begin(g_render_us), std::end(g_render_us), std::begin(g_render_us_shown));
     std::copy(std::begin(g_part_us), std::end(g_part_us), std::begin(g_part_us_shown));
+    if (frameskip())
+        std::fprintf(stderr, "[gs] frame skipping (PS2_FRAMESKIP=%u): %llu of %llu frames not drawn so far\n", frameskip(),
+                     static_cast<unsigned long long>(g_frames_skipped), static_cast<unsigned long long>(g_frames_seen));
     std::string line;
     for (int f = 0; f < 64; ++f) {
         if (!g_image_bytes[f]) continue;
@@ -1455,7 +1472,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
     const std::uint64_t start = platform::clock_us();
     for (std::uint32_t n = 1; queue::render().peek(h, payload); ++n) {
         if (!(n & 7u) && static_cast<double>(platform::clock_us() - start) / 1000.0 > budget_ms) return Rendered::busy;
-        bool presented = false;
+        bool presented = false, skipped = false;
         const std::uint64_t began = platform::clock_us();
         const RenderDoing doing(h.type == queue::kGif ? "GIF packets" : h.type == queue::kPresent ? "present" :
                                 h.type == queue::kDownload || h.type == queue::kDownloadAsync ? "downloads for the EE" : "other jobs");
@@ -1473,8 +1490,31 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         case queue::kPresent: {
             DisplayRegs regs;
             std::memcpy(&regs, payload, sizeof regs);
-            on_present(regs);
+            // A frame ends when the game flips to another display buffer: the buffer now shown
+            // was drawn since the last flip. Skip whole frames, and while a skipped one would
+            // be shown, keep the last picture drawn on the screen.
+            static std::uint64_t shown_fb[2] = {~0ull, ~0ull};
+            static bool showing_stale = false;
+            static unsigned since_flip = 0;
+            bool shown = true;
+            if (hw::on() && frameskip()) {
+                if (regs.dispfb[0] != shown_fb[0] || regs.dispfb[1] != shown_fb[1]) {
+                    shown_fb[0] = regs.dispfb[0];
+                    shown_fb[1] = regs.dispfb[1];
+                    showing_stale = g_skip_frame;
+                    ++g_frames_seen;
+                    g_skip_frame = g_frames_seen % (frameskip() + 1u) != 0;
+                    if (showing_stale) ++g_frames_skipped;
+                    since_flip = 0;
+                } else if (++since_flip >= 3) {
+                    // No flip for a while (a single buffer, a still screen): draw everything.
+                    g_skip_frame = showing_stale = false;
+                }
+                shown = !showing_stale;
+            }
+            if (shown) on_present(regs);
             presented = true;
+            skipped = !shown;
             break;
         }
         case queue::kState: serve_state(payload); break;
@@ -1504,7 +1544,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         if (presented) {
             g_presented.fetch_add(1);
             queue::notify(g_presented);
-            return Rendered::presented;
+            if (!skipped) return Rendered::presented;
         }
     }
     return Rendered::idle;

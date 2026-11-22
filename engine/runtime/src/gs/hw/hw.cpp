@@ -926,6 +926,12 @@ GLuint link(const std::string &vs, const std::string &fs, const std::vector<cons
         char log[2048] = {};
         glGetProgramInfoLog(p, sizeof log, nullptr, log);
         std::fprintf(stderr, "[hw] shader link failed: %s\n", log);
+        // vitaGL compiles GLSL when linking: the compiler's errors are in the shaders' logs.
+        for (const GLuint sh : {v, f}) {
+            log[0] = 0;
+            glGetShaderInfoLog(sh, sizeof log, nullptr, log);
+            if (log[0]) std::fprintf(stderr, "[hw]   %s shader: %.600s\n", sh == v ? "vertex" : "fragment", log);
+        }
         return 0;
     }
     return p;
@@ -1028,9 +1034,12 @@ void fetch_probe() {
     };
     static const Variant kVariants[] = {
 #ifdef __vita__
-        {"Cg uniform __regformat : FRAGCOLOR", "uniform __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
-        {"Cg varying in __regformat : FRAGCOLOR", "varying in __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
-        {"Cg uniform __regformat half4 : FRAGCOLOR", "uniform __regformat half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
+        // vitaGL rewrites every line holding the word "varying" (it adds its own semantic);
+        // its header defines vgl as varying, so "vgl in" reaches the Cg compiler as written.
+        {"Cg vgl in __regformat unsigned char4 : FRAGCOLOR", "vgl in __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
+        {"Cg vgl in float4 : FRAGCOLOR", "vgl in float4 vgl_fb : FRAGCOLOR;\n", "vgl_fb"},
+        {"Cg vgl in half4 : FRAGCOLOR", "vgl in half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
+        {"Cg vgl in __regformat half4 : FRAGCOLOR", "vgl in __regformat half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
 #else
         {"GL_EXT_shader_framebuffer_fetch", "#extension GL_EXT_shader_framebuffer_fetch : require\n", "gl_LastFragData[0]"},
 #endif

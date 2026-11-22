@@ -819,6 +819,12 @@ bool decode_slice(Cpu &c, bool &handed) {
     Decoder d{c, {}};
     Frame &f = d.f;
     std::memcpy(&f, g_ram + sp, sizeof f);  // what the guest's locals start as
+    // PS2_MOVIE_SKIP_B=1: B pictures (no other picture is predicted from them) of frame
+    // pictures are not decoded. Each slice is skipped to the next start code (MPEG keeps
+    // 00 00 01 out of slice data) and its row of macroblocks is copied from the forward
+    // reference, the picture shown just before. Only when the whole slice is in reach.
+    static const bool skip_b = std::getenv("PS2_MOVIE_SKIP_B") != nullptr;
+    const bool skip = skip_b && g32(0x00654DA0u) == 3 && g32(0x00654DB8u) == 3 && ipu::input_ready(64u * 1024u, 2);
     // 0x00564558
     next_start_code();
     const std::uint32_t code = show(32);
@@ -828,6 +834,22 @@ bool decode_slice(Cpu &c, bool &handed) {
         return d.done(-1);
     }
     flush(32);
+    if (skip) {
+        const std::int32_t row = static_cast<std::int32_t>(code & 0xFFu) - 1, width = g32(0x00654D80u), height = g32(0x00654D84u);
+        const std::uint32_t to = static_cast<std::uint32_t>(g32(0x00654D7Cu)), from = static_cast<std::uint32_t>(g32(0x00654D74u));
+        if (row < height && to != from)
+            for (std::int32_t x = 0; x < width; ++x) {
+                const std::uint32_t at = static_cast<std::uint32_t>(x * height + row) * 384u;
+                const std::uint8_t *src = host(from + at, 384);
+                std::uint8_t *dst = host(to + at, 384);
+                if (src && dst) std::memcpy(dst, src, 384);
+            }
+        next_start_code();
+        static std::uint64_t skipped = 0;
+        if (!(++skipped & 1023u)) std::fprintf(stderr, "[mpeg] B-picture slices skipped: %llu\n", static_cast<unsigned long long>(skipped));
+        c.budget -= 200 + 30 * width;
+        return d.done(0);
+    }
     w32(0x00654DD8u, static_cast<std::int32_t>(get(5)));
     get(1);
     f.mba_inc = mb_address();
