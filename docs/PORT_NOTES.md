@@ -1659,6 +1659,12 @@ GitHub releases. No `ld.lld` installed (not needed for the GCC path). GCC 16.2.1
 lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`, no
 `/usr/bin/time` (use zsh `TIMEFMT` with `%M` for peak memory).
 
+### Hardware test 33 (log of 2026-11-22)
+
+- Movie menus ran at 7.1–9.0 fps (test 32: 6.5–8.9). The EE was still the limit: game code
+  63–67%, IPU 8–20%, IOP 12–19%.
+- CSC took about 17 us per macroblock (test 32: 26 us); BDEC 21–28 us.
+
 ### Changes for test 34 (2026-11-22)
 
 - **Native movie slice decoder** (0x00563F98, natives.cpp `decode_slice`).
