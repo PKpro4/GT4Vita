@@ -1758,3 +1758,19 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
   are printed now: vitaGL compiles GLSL when linking.
 - Both switches are on in the owner's options.txt.
 
+### Hardware test 36 (2026-11-22)
+
+- Black screen after the vitaGL logo, but the game ran: menus at 4–5 fps, 2,048 B slices
+  skipped, 273 of 549 frames not drawn.
+- Cause: GT4 shows a buffer the frame after it is drawn. Deciding by the frame that had just
+  ended presented exactly the buffers whose draws were skipped, which were never drawn.
+- Fetch: the Cg compiler said "using 'FRAGCOLOR' requires the entry function to be declared
+  as '__nativecolor'".
+
+### Changes for test 37 (2026-11-22; not run on the PC)
+
+- Frame skip: each draw marks its frame buffer (FBP) as skipped or drawn. A present is shown
+  only when the buffer DISPFB shows was drawn, and never held more than 6 vblanks.
+  With double buffering and n = 1, one buffer is always drawn and shown, and the other never.
+- Vita fetch variants put `__nativecolor ` before `void main()` (`Fetch::entry`, `with_entry`).
+
