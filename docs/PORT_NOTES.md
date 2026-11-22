@@ -1774,3 +1774,34 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
   With double buffering and n = 1, one buffer is always drawn and shown, and the other never.
 - Vita fetch variants put `__nativecolor ` before `void main()` (`Fetch::entry`, `with_entry`).
 
+### Hardware test 37 (2026-11-22)
+
+- **Picture:** back on screen.
+- **Frame skip:** it is not faster and breaks the race.
+  - The race showed large purple, red and green rectangles: GT4's colour-curve passes need
+    the draws of every frame.
+  - The showroom stayed at about 1 fps, and the race at 0.6–1.1 fps.
+  - The render thread spent 10.5 s of 30 on CLUT loads (test 35: about 1%), and target
+    copies and GL draws remained.
+  - Skipping at the GS level drops only the draws; the transfers, CLUT loads and readbacks
+    stay, and they got slower.
+  - It is off in the owner's options from test 38.
+- **Movie B skip:** no visible problem. The menus ran at 9–16 fps (test 34: 7.9–10.9),
+  with IPU 6–22% of the emulation thread.
+- **Fetch:** the Cg compiler: "if __nativecolor is used, the 'COLOR' output must be declared
+  with the additional '__regformat' specifier", and "'FRAGCOLOR' varyings must be declared
+  with the additional '__regformat' specifier".
+
+### Changes for test 38 (2026-11-22; not run on the PC)
+
+- **tools/vitagl-native-color.patch** (applied by tools/build_vitagl.sh): a fragment shader
+  containing `__nativecolor` gets `VGL_NATIVE_OUT` defined before vitaGL's header. Its
+  gl_FragColor is then `__regformat half4`, or `__regformat unsigned char4` when
+  "VGL_OUT_UCHAR4" is in the source.
+- **Fetch variants** (`Fetch::conv`, `with_entry`):
+  - half4 written as is;
+  - unsigned char4 written as round(x × 255);
+  - half4 written as round(x × 255).
+  - With a conversion, main becomes vgl_body writing a static vgl_color, and a new
+    __nativecolor main converts it.
+
