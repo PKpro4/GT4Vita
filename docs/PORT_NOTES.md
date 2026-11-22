@@ -1428,6 +1428,35 @@ and 14112). Log, per 30 s of the race:
   show more.
 - Vita eboot 90d1d379…; pthread check passed.
 
+
+### Hardware test 32 (log of 2026-11-21)
+
+- Movie menus ran at 6.5–8.9 fps (test 31: 7.0–7.6). The EE was still the limit (emulation
+  thread 0% idle): game code 59–68%, IPU 13–23%, IOP 9–18%.
+- All the natives were taken; a few bit reads were declined (19–229 per 30 s), and no shadow
+  differences were logged.
+- IPU per macroblock on the Vita: CSC 26–27 us, BDEC 21–39 us.
+- Game code outside the movie decoder: 0x004ABA50 starts a DMA channel (the emulator walks
+  the chain in that store) and 0x004AB548 is the VIF1 handler, about 10% together. 0x00491FC0
+  draws one text glyph (5%).
+- The ISO was gone from the PC (the owner deleted it). PC runs now read the split image on
+  the Vita card: `engine/games/gt4/disc.iso.0/.1/.2` are symlinks to
+  `/run/media/paul/3435-786B/data/gt4vita/gt4.iso.N` (only while the card is mounted).
+
+### Changes for test 33 (2026-11-22)
+
+- **IPU CSC in 16-bit NEON lanes.**
+  - In the test-31 build GCC had vectorised only parts of `convert`; the pixel loop stayed
+    scalar, about 25 instructions a pixel.
+  - Now explicit GCC vector types work on 8 pixels at a time: about 9.5 instructions a pixel,
+    all NEON.
+  - The arithmetic is rewritten exactly: with Y' = max(Y − 16, 0), 149 Y' + k = 2 (74 Y' + k/2)
+    + Y', so the value is ((74 Y' + k/2) + (Y' >> 1)) >> 6, which fits 16 bits. Blue gets
+    16512 added in unsigned lanes.
+  - Checked: identical to the old code for all 2^24 (Y, Cb, Cr) values and 400,000 random
+    macroblocks, on clang and GCC; a mutated constant is caught.
+  - PC menu run to frame 1000: all 40 frames identical to the test-30 build.
+
 ### Upstream check (2026-11-11, owner asked)
 
 - ps2-web-recomp `76554ba` (2 commits): GT3 support (i.Link registers, SIF reads from the

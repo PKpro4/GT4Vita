@@ -438,36 +438,52 @@ void decode_macroblock(std::int16_t *raw, bool intra, bool field, bool dc_reset,
 }
 
 // One macroblock (16 x 16 Y, then 8 x 8 Cb and Cr) to RGBA32 or RGBA16, as the IPU's CSC does.
-// Shaped for the vectoriser (test 31): whole rows of 16, no table, and the alpha thresholds
-// applied to every pixel (both 0, as when nothing is keyed, can never match: alpha 0x80).
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("O3")))
-#endif
+// Eight pixels at a time in 16-bit vector lanes (NEON on the Vita, where GCC had left the
+// pixel loop scalar, about 25 instructions a pixel, in test 31). With Y' = max(Y - 16, 0),
+// red is clamp((149 Y' + 204 V + 64) >> 7) and so on; 149 Y' + k = 2 (74 Y' + k / 2) + Y'
+// for even k, so the same value is ((74 Y' + k / 2) + (Y' >> 1)) >> 6, which fits 16 bits
+// (blue with 16512 added, in unsigned lanes). The alpha thresholds apply to every pixel
+// (both 0, as when nothing is keyed, can never match: alpha 0x80).
+using V8s = std::int16_t __attribute__((vector_size(16)));
+using V8u = std::uint16_t __attribute__((vector_size(16)));
+using V8b = std::uint8_t __attribute__((vector_size(8)));
+using V4b = std::uint8_t __attribute__((vector_size(4)));
+inline V8s clamp8(V8s a) {
+    const V8s zero = {}, top = V8s{} + 255;
+    a &= ~(a < zero);
+    const V8s over = a > top;
+    return (a & ~over) | (top & over);
+}
+inline V8s pairs(const std::uint8_t *p) {  // 4 bytes, each for 2 pixels, less 128
+    V4b c;
+    std::memcpy(&c, p, 4);
+    return __builtin_convertvector(__builtin_shufflevector(c, c, 0, 0, 1, 1, 2, 2, 3, 3), V8s) - 128;
+}
 void convert(const std::uint8_t *raw, bool rgb16) {
-    const int th0 = g_th0, th1 = g_th1;
+    const V8s th0 = V8s{} + static_cast<std::int16_t>(g_th0), th1 = V8s{} + static_cast<std::int16_t>(g_th1);
     std::uint32_t px[256];
     for (int y = 0; y < 16; ++y) {
         const std::uint8_t *row = raw + y * 16, *cb = raw + 256 + (y >> 1) * 8, *cr = raw + 320 + (y >> 1) * 8;
-        int rc[16], gc[16], bc[16];  // the chroma terms, each for 2 pixels
-        for (int i = 0; i < 8; ++i) {
-            const int u = cb[i] - 128, v = cr[i] - 128;
-            rc[2 * i] = rc[2 * i + 1] = 204 * v + 64;
-            gc[2 * i] = gc[2 * i + 1] = -50 * u - 104 * v + 64;
-            bc[2 * i] = bc[2 * i + 1] = 258 * u + 64;
-        }
-        std::uint32_t *out = px + y * 16;
-        for (int x = 0; x < 16; ++x) {
-            const int lum = 149 * std::max(0, row[x] - 16);
-            const int r = std::min(std::max((lum + rc[x]) >> 7, 0), 255);
-            const int g = std::min(std::max((lum + gc[x]) >> 7, 0), 255);
-            const int b = std::min(std::max((lum + bc[x]) >> 7, 0), 255);
-            const int a = (r < th0 && g < th0 && b < th0) ? 0 : (r < th1 && g < th1 && b < th1) ? 0x40 : 0x80;
-            out[x] = static_cast<std::uint32_t>(r) | static_cast<std::uint32_t>(g) << 8 | static_cast<std::uint32_t>(b) << 16 | static_cast<std::uint32_t>(a) << 24;
+        for (int h = 0; h < 2; ++h) {
+            V8b yb;
+            std::memcpy(&yb, row + 8 * h, 8);
+            V8s l = __builtin_convertvector(yb, V8s) - 16;
+            l &= ~(l < V8s{});
+            const V8s u = pairs(cb + 4 * h), v = pairs(cr + 4 * h), base = 74 * l + 32 + (l >> 1);
+            const V8s r = clamp8((base + 102 * v) >> 6);
+            const V8s g = clamp8((base - 25 * u - 52 * v) >> 6);
+            const V8s b = clamp8(reinterpret_cast<V8s>((reinterpret_cast<V8u>(base) + 129 * reinterpret_cast<V8u>(u) + 16512) >> 6) - 258);
+            const V8s m0 = (r < th0) & (g < th0) & (b < th0), m1 = (r < th1) & (g < th1) & (b < th1);
+            const V8s a = ~m0 & ((m1 & 0x40) | (~m1 & 0x80));
+            const V8u rg = reinterpret_cast<V8u>(r) | reinterpret_cast<V8u>(g) << 8, ba = reinterpret_cast<V8u>(b) | reinterpret_cast<V8u>(a) << 8;
+            const V8u lo = __builtin_shufflevector(rg, ba, 0, 8, 1, 9, 2, 10, 3, 11), hi = __builtin_shufflevector(rg, ba, 4, 12, 5, 13, 6, 14, 7, 15);
+            std::memcpy(px + y * 16 + 8 * h, &lo, 16);  // R, G, B, A bytes per pixel (little-endian hosts)
+            std::memcpy(px + y * 16 + 8 * h + 4, &hi, 16);
         }
     }
     const std::size_t at = g_out.size();
     if (!rgb16) {
-        const auto *bytes = reinterpret_cast<const std::uint8_t *>(px);  // bytes R, G, B, A (little-endian hosts)
+        const auto *bytes = reinterpret_cast<const std::uint8_t *>(px);
         g_out.insert(g_out.end(), bytes, bytes + 1024);
         return;
     }
