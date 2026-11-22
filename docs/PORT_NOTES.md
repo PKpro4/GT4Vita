@@ -1727,3 +1727,34 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
 - The laptop lost power during a link: ninja kept a truncated 8 MB ps2run as up to date.
   After a crash, delete the outputs and the objects written since.
 
+### Hardware test 35 (2026-11-22)
+
+- Framebuffer fetch: all three Vita variants failed to link (empty program log) and the
+  copies stayed. vitaGL's GLSL patcher rewrites every line holding "varying" and adds its
+  own semantic; the uniform forms are not Cg inputs.
+- Showroom 2 fps in the owner's screenshot (test 34: 1). Race 1–1.9 fps. The emulation
+  thread waited 39% on the render thread to present; the render thread spent 30% on image
+  transfers and 30% on GPU waits. In one 30 s window the EE waited 73% on GS downloads while
+  the render thread spent 69% in GL draw calls.
+
+### Changes for test 36 (2026-11-22; not run on the PC, by the owner's rule)
+
+- **PS2_FRAMESKIP=n** (gs.cpp): of every n + 1 frames, n are not drawn or presented.
+  - A frame ends at a display-buffer flip (DISPFB changes). While the buffer shown is
+    one whose drawing was skipped, the last drawn picture stays on the screen.
+  - With no flip for 3 vblanks, everything is drawn again.
+  - Transfers, CLUT loads and downloads still run. Draws in skipped frames are dropped, so
+    effects that read older frames, and EE readbacks, see older pictures.
+  - Logged with the render-thread lines.
+- **PS2_MOVIE_SKIP_B=1** (natives.cpp `decode_slice`): slices of B frame pictures are not
+  decoded.
+  - The skip happens only when the whole slice is in reach (64 KB or two start codes).
+  - The bitstream goes on to the next start code, and the slice's row of macroblocks is
+    copied from the forward reference (0x654D74 → 0x654D7C), so a skipped B repeats the
+    picture before it.
+  - Logged as "[mpeg] B-picture slices skipped".
+- **Vita fetch** is retried as `vgl in ... : FRAGCOLOR` (the header defines vgl as varying,
+  so the patcher leaves it alone) in four types. On a link failure the shaders' compiler logs
+  are printed now: vitaGL compiles GLSL when linking.
+- Both switches are on in the owner's options.txt.
+
