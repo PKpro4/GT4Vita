@@ -1704,3 +1704,26 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
   - The owner's overlay showed the CPU cores at 20–55%: the showroom is limited by graphics,
     not by the CPU.
 
+### Changes for test 35 (2026-11-22)
+
+- **Framebuffer fetch instead of target copies** (hw.cpp `Fetch`, `fetch_probe`).
+  - Draws that read the pixel they write (partial FBMSK, blends done in the shader, PABE)
+    read it in the fragment shader instead of from a copy of the target. On the Vita each
+    copy makes vitaGL switch render targets and wait for the GPU. DATE draws (GL blending,
+    reading only alpha) do too when the blending check passes.
+  - At start, fetch_probe tries the ways to read the frame on an 8 x 8 target:
+    - the Vita's programmable blending: a Cg input with the FRAGCOLOR semantic, which
+      vitaGL's macro translation of GLSL passes through; three spellings are tried;
+    - GL_EXT_shader_framebuffer_fetch on Mesa.
+  - The probe works out the component order and scale of the read. A variant is used only
+    when the probe gets back the clear colour exactly, and when two draws that each add 10
+    add 20 (in-scene reads work). The DATE check also tests discarding by alpha with
+    GL_ONE/GL_ONE blending. Each result is logged.
+  - When nothing passes, the copies stay as before. PS2_NO_FB_FETCH=1 turns it off.
+- **PC race replay to frame 5300** (Mesa, which passes both checks):
+  - target copies 184,848 → 3,833 (the rest sample their own target as a texture);
+  - all 17 frames identical to the test-34 build;
+  - with PS2_NO_FB_FETCH=1, also identical and 184,848 copies.
+- The laptop lost power during a link: ninja kept a truncated 8 MB ps2run as up to date.
+  After a crash, delete the outputs and the objects written since.
+

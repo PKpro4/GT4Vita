@@ -809,7 +809,10 @@ void main() {
 #elif ATST == 6
     if (!(c.a != u_ref.x)) discard;
 #endif
-#if DATE || FETCH
+#if FBFETCH
+    vec4 d = floor(FB_READ * 255.0 + 0.5);  // the frame as it is (framebuffer fetch), see fetch_probe
+    if (u_dstn.z > 0.5) d.a = 128.0;
+#elif DATE || FETCH
     vec4 d = floor(texture2D(u_dst, (floor(gl_FragCoord.xy) + 0.5) * u_dstn.xy) * 255.0 + 0.5);
     if (u_dstn.z > 0.5) d.a = 128.0;
 #endif
@@ -930,10 +933,26 @@ GLuint link(const std::string &vs, const std::string &fs, const std::vector<cons
 
 const std::string kPrecision = "#ifdef GL_ES\nprecision highp float;\n#endif\n";
 
+// Framebuffer fetch: fragment shaders that read the pixel they write, instead of a copy of
+// the target (copy_for_reads), which on the Vita makes vitaGL switch render targets and wait
+// for the GPU. GLES2 has no standard way; the variant that works is found by fetch_probe at
+// start: GL_EXT_shader_framebuffer_fetch (Mesa), or the Vita's programmable blending (a Cg
+// input with the FRAGCOLOR semantic, which vitaGL's GLSL translation passes through).
+// PS2_NO_FB_FETCH=1 keeps the copies.
+struct Fetch {
+    bool on = false;
+    std::string head;  // before everything (an #extension) or declarations
+    std::string read;  // the pixel as vec4 0..1
+    bool blend = false;  // also in draws that blend (DATE draws: they only read alpha)
+} g_fetch;
+
 const Program *program(std::uint32_t bits) {
     const auto it = g_programs.find(bits);
     if (it != g_programs.end()) return it->second.id ? &it->second : nullptr;
-    std::string defs = kPrecision;
+    const bool fb_fetch = g_fetch.on && ((bits & kFetch) || (g_fetch.blend && ((bits >> kDateShift) & 3u)));
+    std::string defs = (fb_fetch ? g_fetch.head : std::string()) + kPrecision;
+    if (fb_fetch) defs += "#define FBFETCH 1\n#define FB_READ (" + g_fetch.read + ")\n";
+    else defs += "#define FBFETCH 0\n";
     const auto def = [&](const char *name, std::uint32_t value) { defs += "#define " + std::string(name) + " " + std::to_string(value) + "\n"; };
     def("TEX", bits & kTex ? 1 : 0);
     def("TFX", (bits >> kTfxShift) & 3u);
@@ -993,6 +1012,136 @@ const Program *program(std::uint32_t bits) {
     return stored.id ? &stored : nullptr;
 }
 
+// Tries the ways to read the frame in a fragment shader (Fetch) on an 8 x 8 target: a draw
+// that outputs what it reads must give back the clear colour (any component order and scale
+// of the raw read is found and undone), and two draws that each add 10 must add 20 (the
+// second reads what the first wrote). The first variant that passes is used.
+void texture_params(GLenum filter, GLenum wrap_s, GLenum wrap_t);
+
+void fetch_probe() {
+    if (std::getenv("PS2_NO_FB_FETCH")) {
+        std::fprintf(stderr, "[hw] framebuffer fetch: off (PS2_NO_FB_FETCH)\n");
+        return;
+    }
+    struct Variant {
+        const char *name, *head, *raw;
+    };
+    static const Variant kVariants[] = {
+#ifdef __vita__
+        {"Cg uniform __regformat : FRAGCOLOR", "uniform __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
+        {"Cg varying in __regformat : FRAGCOLOR", "varying in __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
+        {"Cg uniform __regformat half4 : FRAGCOLOR", "uniform __regformat half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)"},
+#else
+        {"GL_EXT_shader_framebuffer_fetch", "#extension GL_EXT_shader_framebuffer_fetch : require\n", "gl_LastFragData[0]"},
+#endif
+    };
+    const char *vs = "attribute vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glViewport(0, 0, 8, 8);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    static const float quad[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    const auto run = [&](GLuint prog, const std::uint8_t clear[4], int draws, float scale, float add, std::uint8_t out[4]) {
+        glClearColor(clear[0] / 255.0f, clear[1] / 255.0f, clear[2] / 255.0f, clear[3] / 255.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(prog);
+        glUniform4f(glGetUniformLocation(prog, "u_k"), scale, add, 0, 0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, quad);
+        glEnableVertexAttribArray(0);
+        glDisableVertexAttribArray(1);
+        glDisableVertexAttribArray(2);
+        for (int i = 0; i < draws; ++i) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glReadPixels(3, 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    };
+    for (const Variant &v : kVariants) {
+        // The head only in the fragment shader: only it may read the frame.
+        const auto build_fs = [&](const std::string &expr) {
+            return link(std::string(kPrecision) + vs,
+                        std::string(v.head) + kPrecision + "uniform vec4 u_k;\nvoid main() { gl_FragColor = (" + expr + ") * u_k.x + vec4(u_k.y); }\n",
+                        {"a_pos"});
+        };
+        GLuint prog = build_fs(v.raw);
+        if (!prog) {
+            std::fprintf(stderr, "[hw] framebuffer fetch: %s does not build\n", v.name);
+            continue;
+        }
+        static const std::uint8_t kClear[4] = {60, 120, 180, 240};
+        std::uint8_t got[4];
+        float scale = 0;
+        int order[4] = {-1, -1, -1, -1};
+        for (const float sc : {1.0f, 1.0f / 255.0f}) {
+            run(prog, kClear, 1, sc, 0, got);
+            int found = 0;
+            for (int j = 0; j < 4; ++j)
+                for (int k = 0; k < 4; ++k)
+                    if (got[k] == kClear[j]) order[j] = k, ++found;
+            if (found == 4) {
+                scale = sc;
+                break;
+            }
+        }
+        glDeleteProgram(prog);
+        if (!scale) {
+            std::fprintf(stderr, "[hw] framebuffer fetch: %s reads %u %u %u %u for 60 120 180 240\n", v.name, got[0], got[1], got[2], got[3]);
+            continue;
+        }
+        static const char kXyzw[] = "xyzw";
+        std::string swizzle;
+        for (int j = 0; j < 4; ++j) swizzle += kXyzw[order[j]];
+        char read[160];
+        std::snprintf(read, sizeof read, "(%s).%s * %.9f", v.raw, swizzle.c_str(), static_cast<double>(scale));
+        prog = build_fs(read);
+        static const std::uint8_t kEdge[4] = {0, 255, 1, 128};
+        std::uint8_t twice[4] = {}, edge[4] = {};
+        if (prog) {
+            run(prog, kClear, 2, 1.0f, 10.0f / 255.0f, twice);
+            run(prog, kEdge, 1, 1.0f, 0.0f, edge);
+            glDeleteProgram(prog);
+        }
+        const bool ok = prog && twice[0] == 80 && twice[1] == 140 && twice[2] == 200 && twice[3] == 255 && std::memcmp(edge, kEdge, 4) == 0;
+        std::fprintf(stderr, "[hw] framebuffer fetch: %s, read as %s: draw twice +10 gives %u %u %u %u, edge values %u %u %u %u: %s\n", v.name, read, twice[0],
+                     twice[1], twice[2], twice[3], edge[0], edge[1], edge[2], edge[3], ok ? "used" : "not used");
+        if (!ok) continue;
+        g_fetch.on = true;
+        g_fetch.head = v.head;
+        g_fetch.read = read;
+        // With blending on (DATE draws): a pixel whose alpha is 128 or more is left alone,
+        // the others get 1 added (GL_ONE, GL_ONE).
+        const GLuint date = link(std::string(kPrecision) + vs,
+                                 std::string(v.head) + kPrecision + "uniform vec4 u_k;\nvoid main() {\n    if ((" + read +
+                                     ").a * 255.0 >= 127.5) discard;\n    gl_FragColor = vec4(u_k.x);\n}\n",
+                                 {"a_pos"});
+        std::uint8_t low[4] = {}, high[4] = {};
+        if (date) {
+            static const std::uint8_t kLow[4] = {60, 120, 180, 100}, kHigh[4] = {60, 120, 180, 240};
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE);
+            glBlendEquation(GL_FUNC_ADD);
+            run(date, kLow, 2, 1.0f / 255.0f, 0, low);
+            run(date, kHigh, 1, 1.0f / 255.0f, 0, high);
+            glDisable(GL_BLEND);
+            glDeleteProgram(date);
+        }
+        g_fetch.blend = date && low[0] == 62 && low[1] == 122 && low[2] == 182 && low[3] == 102 && high[0] == 60 && high[3] == 240;
+        std::fprintf(stderr, "[hw] framebuffer fetch with blending: alpha 100 twice gives %u %u %u %u, alpha 240 gives %u %u %u %u: %s\n", low[0], low[1], low[2],
+                     low[3], high[0], high[1], high[2], high[3], g_fetch.blend ? "used for DATE" : "not used (DATE draws copy)");
+        break;
+    }
+    if (!g_fetch.on) std::fprintf(stderr, "[hw] framebuffer fetch: none works; draws that read their frame use copies\n");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
 // ---------------------------------------------------------------- context
 
 #ifndef __vita__
@@ -1039,6 +1188,7 @@ bool ensure() {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     std::fprintf(stderr, "[hw] GLES2 renderer: %s / %s\n", reinterpret_cast<const char *>(glGetString(GL_RENDERER)),
                  reinterpret_cast<const char *>(glGetString(GL_VERSION)));
+    fetch_probe();
     g_ready = true;
     return true;
 }
@@ -2324,7 +2474,8 @@ void run(Batch &b) {
     const int dx0 = std::max(sx0, static_cast<int>(std::floor(b.minx))), dx1 = std::min(sx1, last(b.maxx));
     const int dy0 = std::max(sy0, static_cast<int>(std::floor(b.miny))), dy1 = std::min(sy1, last(b.maxy));
     if (g_gpu_clut.on && g_gpu_clut.t == t && dx0 <= dx1 && dy0 <= dy1 && clut_hits(dx0, dy0, dx1 + 1, dy1 + 1)) materialize_clut(kClutDrawnOver);
-    if (fetch || date)
+    const bool copy = (fetch && !g_fetch.on) || (date && !fetch && !g_fetch.blend);  // what the shader reads: a copy, or the frame itself
+    if (copy)
         copy_for_reads(*t, std::max(sx0, static_cast<int>(std::floor(b.minx))), std::max(sy0, static_cast<int>(std::floor(b.miny))),
                        std::min(sx1, static_cast<int>(std::ceil(b.maxx))) + 1, std::min(sy1, static_cast<int>(std::ceil(b.maxy))) + 1, sx0, sy0, sx1 + 1,
                        sy1 + 1);
@@ -2338,12 +2489,12 @@ void run(Batch &b) {
     glEnable(GL_SCISSOR_TEST);
     glScissor(sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1);
 
-    if (fetch || date) {
+    if (copy) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, g_scratch[0]);
         glActiveTexture(GL_TEXTURE0);
-        if (fetch) ++g_count.fetch;
     }
+    if (fetch) ++g_count.fetch;
     if (s.tme) {
         if (tex.palette || s.lut) {
             glActiveTexture(GL_TEXTURE2);
