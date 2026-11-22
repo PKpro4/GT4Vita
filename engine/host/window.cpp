@@ -423,6 +423,10 @@ void on_vblank() {
 }
 
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
+    // PS2_MUTE=1: no sound out (the SPU2 still mixes, so the game runs as it would). Read at
+    // the first call: on the Vita, options.txt sets the environment after static init.
+    static const bool mute = std::getenv("PS2_MUTE") != nullptr;
+    if (mute) return;
     if (SDL_GetQueuedAudioSize(g_audio) > 500 * kAudioBytesPerMs) return;
     SDL_QueueAudio(g_audio, samples, static_cast<Uint32>(frames * 4));
 }

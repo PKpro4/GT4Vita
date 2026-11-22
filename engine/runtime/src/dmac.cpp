@@ -383,6 +383,39 @@ bool ipu_pull(std::uint8_t *qword) {
     return true;
 }
 
+std::size_t ipu_peek(std::uint8_t *out, std::size_t max) {
+    Channel c = g_ch[4];  // the walk of ipu_pull on a copy
+    if (!(c.chcr & 0x100u)) return 0;
+    const bool chain = ((c.chcr >> 2) & 3u) == 1;
+    std::size_t n = 0;
+    for (int tags = 0; n + 16 <= max && tags < 64; ++tags) {
+        while (c.qwc && n + 16 <= max) {
+            std::memcpy(out + n, source(c.madr), 16);
+            c.madr += 16;
+            --c.qwc;
+            n += 16;
+        }
+        if (c.qwc || !chain || c.tag_end) break;
+        std::uint64_t tag;
+        std::memcpy(&tag, source(c.tadr), 8);
+        const std::uint32_t qwc = static_cast<std::uint32_t>(tag) & 0xFFFFu;
+        const std::uint32_t id = static_cast<std::uint32_t>(tag >> 28) & 7u;
+        const std::uint32_t addr = (static_cast<std::uint32_t>(tag >> 32) & 0x7FFFFFF0u) | (static_cast<std::uint32_t>(tag >> 63) << 31);
+        std::uint32_t data = c.tadr + 16;
+        switch (id) {
+        case 0: data = addr; c.tadr += 16; c.tag_end = true; break;
+        case 1: c.tadr = data + qwc * 16; break;
+        case 2: c.tadr = addr; break;
+        case 3: case 4: data = addr; c.tadr += 16; break;
+        default: c.tag_end = true; break;
+        }
+        if ((c.chcr & 0x80u) && ((tag >> 31) & 1u)) c.tag_end = true;
+        c.madr = data;
+        c.qwc = qwc;
+    }
+    return n;
+}
+
 bool ipu_push(const std::uint8_t *qword) {
     Channel &c = g_ch[3];
     if (!(c.chcr & 0x100u) || !c.qwc) return false;

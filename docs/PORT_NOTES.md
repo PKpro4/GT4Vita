@@ -1658,3 +1658,31 @@ SDL2 2.32 and SDL3 3.4 dev files, Vulkan. ps2-web-recomp downloads wgpu-native v
 GitHub releases. No `ld.lld` installed (not needed for the GCC path). GCC 16.2.1 is the host g++;
 lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`, no
 `/usr/bin/time` (use zsh `TIMEFMT` with `%M` for peak memory).
+
+### Changes for test 34 (2026-11-22)
+
+- **Native movie slice decoder** (0x00563F98, natives.cpp `decode_slice`).
+  - It covers the whole slice loop of libmpeg (gt4-decomp func_00563F98, an mpeg2decode
+    slice()) and its callees: slice header, macroblock address, modes (0x00564368, read
+    from the disassembly), quantiser, motion vectors (0x005686B0/0x005687A0/0x005688C8),
+    BDEC request (0x00568248, read from the disassembly), prediction (0x00568940/0x00568A38)
+    and residual add.
+  - The IPU registers are called directly, in the guest's order; DMA channel 3 is set up
+    with the same stores; the pixel work goes to the existing natives, and to the
+    translated code if one of them declines.
+  - A macroblock starts only when 2 KB of input, or the input up to the next start code, is
+    in reach without the game's help (`ipu::input_ready`, `dmac::ipu_peek`). Otherwise, or
+    when preempt asks, the translated loop goes on from 0x00564314 with the guest's frame
+    and registers.
+  - The budget charged per slice is now about the guest's. Temporaries are not kept.
+  - PS2_NO_SLICE=1 turns it off.
+- **Checks:**
+  - Shadow (PS2_NATIVE_SHADOW=3 PS2_SHADOW_ONLY=563f98, comparing without the budget,
+    temporaries and the dead stack): 1,943 slices, 0 different.
+  - The native ran 10,718 slices to frame 2400; 62 were declined at entry and 225 handed
+    over mid-way.
+  - Menu frames to 1000 identical to the test-30 build.
+  - PC menu run to 2400: 182 s → 177 s.
+- **PS2_MUTE=1** (options.txt): no sound output. The SPU2 still mixes, so the game runs the
+  same.
+

@@ -67,6 +67,7 @@ const char kDefaultOptions[] =
     "# rasterizer (add PS2_DRAW_EVERY=60 to draw one frame per emulated second);\n"
     "# PS2_GS=none draws nothing (fastest, black screen).\n"
     "PS2_GS=hw\n"
+    "# PS2_MUTE=1 turns the sound off (the game runs the same).\n"
     "# GT4_ISO=ux0:data/gt4vita/gt4.iso\n";
 
 // Earlier defaults. An untouched copy on the card is replaced by the current defaults; an

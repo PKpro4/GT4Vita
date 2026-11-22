@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <utility>
 #include <vector>
 
@@ -33,8 +34,9 @@ std::uint8_t *host(std::uint32_t a, std::uint32_t n) {
 
 bool overlap(const std::uint8_t *a, std::size_t an, const std::uint8_t *b, std::size_t bn) { return a < b + bn && b < a + an; }
 
-enum Native { kResidual, kLuma, kChroma, kGather, kMbCopy, kBits, kStartCode, kMbAddress, kNativeCount };
-const char *const kNativeName[kNativeCount] = {"residual add", "luma prediction", "chroma prediction", "reference gather", "macroblock copy", "bit reads (IPU)", "start code searches", "macroblock addresses"};
+enum Native { kResidual, kLuma, kChroma, kGather, kMbCopy, kBits, kStartCode, kMbAddress, kSlice, kSliceHanded, kNativeCount };
+const char *const kNativeName[kNativeCount] = {"residual add", "luma prediction", "chroma prediction", "reference gather", "macroblock copy", "bit reads (IPU)", "start code searches", "macroblock addresses", "movie slices",
+                                               "movie slices handed over mid-way"};
 std::atomic<std::uint64_t> g_taken[kNativeCount], g_declined[kNativeCount];
 
 // The inner loops, without branches per byte so that GCC vectorises them (NEON on the Vita).
@@ -549,6 +551,361 @@ bool mb_address(Cpu &c) {
     return true;
 }
 
+// 0x00563F98, libmpeg's slice decoder, whole: the loop of gt4-decomp's func_00563F98 (an
+// mpeg2decode slice(): macroblock address, modes, quantiser, motion vectors, an IPU BDEC into
+// the scratchpad at 0x70000780, prediction, residual add) and the functions it calls, in C++.
+// The IPU and the DMA see the same register accesses in the same order as from the guest code
+// (the IPU's registers are called directly; the waits are their idle paths, as the bit-reader
+// natives' are) and the pixel work is the natives above. A macroblock is started only when the
+// input it can read is in reach without the game's help (ipu::input_ready), so no command can
+// starve; otherwise, and when preempt asks, the translated loop goes on between macroblocks
+// (from 0x00564314, with the guest's frame and registers as they are there). Not exact in the
+// budget (about what the guest counts) and in temporaries (dead at the return), so the shadow
+// check compares it without those (shadow_slice). PS2_NO_SLICE=1 turns it off.
+namespace slice {
+
+constexpr std::uint32_t kCmd = 0x10002000u, kCtrl = 0x10002010u, kBp = 0x10002020u;
+constexpr std::uint32_t kRequest = 0x00654DC8u, kBlocks = 0x70000780u, kResume = 0x00564314u;
+// More than any macroblock's bits (4608 at most in MPEG-2 main profile) with its address and
+// stuffing, and less than the input the game usually has queued.
+constexpr std::size_t kMacroblockBytes = 2048;
+
+std::int32_t g32(std::uint32_t a) {
+    std::int32_t v;
+    std::memcpy(&v, g_ram + a, 4);
+    return v;
+}
+void w32(std::uint32_t a, std::int32_t v) { std::memcpy(g_ram + a, &v, 4); }
+
+// The bit reader (0x00563158-0x00563298, 0x00562D20, 0x00563868, 0x005684E0-0x00568660).
+std::uint32_t show(unsigned n) {
+    ipu::write32(kCmd, 0x40000000u);
+    return ipu::read32(kCmd) >> ((32u - n) & 31u);
+}
+void flush(unsigned n) { ipu::write32(kCmd, 0x40000000u | (n & 127u)); }
+std::uint32_t get(unsigned n) {
+    const std::uint32_t v = show(n);
+    flush(n);
+    return v;
+}
+std::int32_t vdec_signed(std::uint32_t cmd) {
+    ipu::write32(kCmd, cmd);
+    return static_cast<std::int16_t>(ipu::read32(kCmd) & 0xFFFFu);
+}
+void next_start_code() {
+    const std::uint32_t bp = ipu::read32(kBp) & 127u;
+    flush(((bp + 7u) & 248u) - bp);
+    for (;;) {
+        ipu::write32(kCmd, 0x40000000u);
+        if ((ipu::read32(kCmd) >> 8) == 1u) break;
+        ipu::write32(kCmd, 0x40000008u);
+    }
+}
+std::int32_t mb_address() {
+    std::int32_t inc = 0;
+    std::uint32_t v;
+    for (;;) {
+        v = show(11);
+        if (static_cast<std::int32_t>(v) >= 24) break;
+        if (v != 15u) inc += 33;
+        flush(11);
+    }
+    if (v >= 1024u) {
+        flush(1);
+        return inc + 1;
+    }
+    ipu::write32(kCmd, 0x30000000u);
+    return inc + static_cast<std::int32_t>(ipu::read32(kCmd) & 0xFFFFu);
+}
+std::uint32_t mb_type(std::int32_t picture_type) {
+    ipu::write32(kCtrl, (ipu::read32(kCtrl) & 0xF8FFFFFFu) | ((static_cast<std::uint32_t>(picture_type) << 24) & 0x07000000u));
+    ipu::write32(kCmd, 0x34000000u);
+    return ipu::read32(kCmd) & 0xFFFFu;
+}
+
+// The frame of 0x00563F98 (sp - 0xD0): MacroblockState at 0 (full 0x00, mv_format 0x04,
+// mv_count 0x08, motion_type 0x0C, stwtype 0x10, dmv on/x/y 0x14-0x1C, PMV[2][2][2] 0x30,
+// motion_vertical_field_select[2][2] 0x50), MBA 0x60, MBAinc 0x64, macroblock_type 0x68,
+// dct_type 0x6C, the block pointer 0x70; the saved registers from 0x80.
+struct Frame {
+    std::int32_t full, mv_format, mv_count, motion_type, stwtype, dmv, dmv_x, dmv_y, unknown20[4];
+    std::int32_t pmv[2][2][2], select[2][2];
+    std::int32_t mba, mba_inc, type, dct_type, blocks, unknown74[3];
+};
+static_assert(sizeof(Frame) == 0x80);
+
+struct Decoder {
+    Cpu &c;
+    Frame f;
+
+    // A guest function by its native, or the translated code when that declines.
+    void call(std::uint32_t pc, bool (*native)(Cpu &)) {
+        if (native(c)) return;
+        const std::uint64_t ra = c.r[31].d[0];
+        c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);
+        c.pc = pc;
+        while (c.pc != kHandlerReturn) {
+            c.pc &= ~kUnwind;
+            dispatch(c, 0, 0);
+        }
+        c.r[31].d[0] = ra;
+    }
+    void args(std::initializer_list<std::int32_t> v) {
+        int r = 4;
+        for (const std::int32_t x : v) c.r[r++].sd[0] = x;
+    }
+
+    // 0x005688C8
+    static void reconstruct(std::int32_t &mv, std::int32_t f_code, std::int32_t code, std::int32_t residual) {
+        const std::int32_t limit = 16 << f_code;
+        if (code > 0) {
+            mv += ((code - 1) << f_code) + residual + 1;
+            if (mv >= limit) mv -= limit * 2;
+        } else if (code < 0) {
+            mv = mv - ((~code << f_code) + residual) - 1;
+            if (mv < -limit) mv += limit * 2;
+        }
+    }
+    // 0x005687A0
+    void vector(std::int32_t *mv, std::int32_t fh, std::int32_t fv) {
+        const bool full = f.full != 0;
+        std::int32_t code = vdec_signed(0x38000000u);
+        reconstruct(mv[0], fh, code, fh && code ? static_cast<std::int32_t>(get(static_cast<unsigned>(fh))) : 0);
+        if (f.dmv) f.dmv_x = vdec_signed(0x3C000000u);
+        code = vdec_signed(0x38000000u);
+        const std::int32_t residual = fv && code ? static_cast<std::int32_t>(get(static_cast<unsigned>(fv))) : 0;
+        if (full) mv[1] >>= 1;
+        reconstruct(mv[1], fv, code, residual);
+        if (full) mv[1] <<= 1;
+        if (f.dmv) f.dmv_y = vdec_signed(0x3C000000u);
+    }
+    // 0x005686B0
+    void vectors(int s, std::int32_t fh, std::int32_t fv) {
+        if (f.mv_count == 1) {
+            vector(f.pmv[0][s], fh, fv);
+            f.pmv[1][s][0] = f.pmv[0][s][0];
+            f.pmv[1][s][1] = f.pmv[0][s][1];
+        } else {
+            f.select[0][s] = static_cast<std::int32_t>(get(1));
+            vector(f.pmv[0][s], fh, fv);
+            f.select[1][s] = static_cast<std::int32_t>(get(1));
+            vector(f.pmv[1][s], fh, fv);
+        }
+        c.budget -= 30;
+    }
+    // 0x00564368
+    void modes() {
+        const std::uint32_t type = mb_type(g32(0x00654DA0u));
+        const std::int32_t structure = g32(0x00654DB8u), frame_pred = g32(0x00654DC0u);
+        std::int32_t motion = -39;
+        if (type & 12u) motion = structure == 3 && frame_pred ? 2 : static_cast<std::int32_t>(get(2));
+        std::int32_t count, format = 0;
+        if (structure == 3) {
+            count = motion == 1 ? 2 : 1;
+            format = motion == 2;
+        } else {
+            count = motion == 2 ? 2 : 1;
+        }
+        const std::int32_t dmv = motion == 3, full = !format && structure == 3;
+        const std::int32_t dct = structure == 3 && !frame_pred && (type & 3u) ? static_cast<std::int32_t>(get(1)) : 0;
+        f.type = static_cast<std::int32_t>(type);
+        f.dct_type = dct;
+        f.motion_type = motion;
+        f.mv_count = count;
+        f.mv_format = format;
+        f.full = full;
+        f.dmv = dmv;
+        c.budget -= 110;
+    }
+    // 0x00568248: 1 when the IPU saw a start code after the macroblock, 3 on an error, 2 when
+    // there was nothing to decode.
+    int bdec() {
+        const std::int32_t type = g32(kRequest + 4u);
+        const bool intra = type & 1;
+        if (!intra && !(type & 2)) return 2;
+        std::uint32_t ctrl = (static_cast<std::uint32_t>(g32(kRequest + 8u)) << 24) & 0x07000000u;
+        if (g32(kRequest + 0x14u)) ctrl |= 0x100000u;
+        ctrl |= (static_cast<std::uint32_t>(g32(kRequest + 0x18u)) << 16) & 0x30000u;
+        if (g32(kRequest + 0x1Cu)) ctrl |= 0x200000u;
+        if (g32(kRequest + 0x20u)) ctrl |= 0x400000u;
+        ipu::write32(kCtrl, ctrl);
+        std::uint32_t cmd = intra ? 0x28000000u : 0x20000000u;
+        if (g32(kRequest + 0x24u)) cmd |= 0x4000000u;
+        cmd |= (static_cast<std::uint32_t>(g32(kRequest + 0x10u)) << 16) & 0x1F0000u;
+        if (g32(kRequest + 0xCu)) cmd |= 0x2000000u;
+        st32(0x1000B010u, (static_cast<std::uint32_t>(g32(kRequest)) & 0x0FFFFFFFu) | 0x80000000u);
+        st32(0x1000B020u, 0x30u);
+        const std::uint32_t enabled = ld32(0x1000F520u);  // between DI and EI (0x005B72A8, 0x005B72F8)
+        st32(0x1000F590u, enabled | 0x10000u);
+        st32(0x1000B000u, ld32(0x1000B000u) | 0x100u);
+        st32(0x1000F590u, enabled & ~0x10000u);
+        c.cop0[12] |= 0x10000u;
+        ipu::write32(kCmd, cmd);
+        const std::uint32_t after = ipu::read32(kCtrl);
+        if (after & 0x80000000u) starved();
+        c.budget -= 95;
+        if (after & 0x8000u) return 1;
+        return after & 0x4000u ? 3 : 0;
+    }
+    static void starved() {
+        static bool told = false;
+        if (!told) std::fprintf(stderr, "[native] movie slice: the IPU starved in a BDEC (input_ready said it could not)\n");
+        told = true;
+    }
+    // 0x00568A38
+    void predict_from(std::int32_t ref, std::int32_t x, std::int32_t y, std::int32_t mvx, std::int32_t mvy, std::int32_t avg) {
+        const std::int32_t window = g32(0x00655348u), buffer = g32(0x0065534Cu);
+        args({window, ref, x, y, mvx, mvy});
+        call(0x00569938u, gather);
+        args({buffer, window, x, y, mvx, mvy, avg});
+        call(0x00568B40u, [](Cpu &x) { return predict(x, 16, 32); });
+        args({buffer + 0x100, window + 0x400, x >> 1, y >> 1, mvx >> 1, mvy >> 1, avg});
+        call(0x005692C0u, [](Cpu &x) { return predict(x, 8, 16); });
+        args({buffer + 0x140, window + 0x500, x >> 1, y >> 1, mvx >> 1, mvy >> 1, avg});
+        call(0x005692C0u, [](Cpu &x) { return predict(x, 8, 16); });
+        c.budget -= 60;
+    }
+    // 0x00568940
+    void prediction(std::int32_t type, std::int32_t bx, std::int32_t by) {
+        const std::int32_t x = bx * 16, y = by * 16;
+        args({g32(0x0065534Cu), g32(0x00654D7Cu), x, y});
+        call(0x00569848u, [](Cpu &x) { return mb_copy(x, false); });
+        std::int32_t avg = 0;
+        if ((type & 8) || g32(0x00654DA0u) == 2) {
+            avg = 1;
+            predict_from(g32(0x00654D74u), x, y, f.pmv[0][0][0], f.pmv[0][0][1], 0);
+        }
+        if (type & 4) predict_from(g32(0x00654D70u), x, y, f.pmv[0][1][0], f.pmv[0][1][1], avg);
+        args({g32(0x0065534Cu), g32(0x00654D7Cu), x, y});
+        call(0x00569EB8u, [](Cpu &x) { return mb_copy(x, true); });
+        c.budget -= 40;
+    }
+    void zero_forward() { f.pmv[1][0][1] = f.pmv[1][0][0] = f.pmv[0][0][1] = f.pmv[0][0][0] = 0; }
+
+    // The translated loop goes on from 0x00564314 (after macroblock f.mba).
+    bool hand_over(std::uint32_t sp, std::int32_t bx, std::int32_t by, std::int32_t add, bool unwind) {
+        const std::uint64_t entry_sp = c.r[29].d[0];
+        std::memcpy(g_ram + sp, &f, sizeof f);
+        static constexpr int kSaved[10] = {16, 17, 18, 19, 20, 21, 22, 23, 30, 31};
+        for (int i = 0; i < 10; ++i) std::memcpy(g_ram + sp + 0x80u + 8u * static_cast<unsigned>(i), &c.r[kSaved[i]].d[0], 8);
+        c.r[29].d[0] = entry_sp - 0xD0u;
+        c.r[16].sd[0] = bx;
+        c.r[17].sd[0] = by;
+        c.r[18].sd[0] = add;
+        c.r[19].sd[0] = 0x00654DA8;
+        c.r[20].sd[0] = 1;
+        c.r[21].sd[0] = 3;
+        c.r[22].d[0] = c.r[4].d[0];
+        c.r[23].sd[0] = 0x00650000;
+        c.r[30].sd[0] = static_cast<std::int32_t>(kRequest);
+        return resume_at(c, kResume | (unwind ? kUnwind : 0u));
+    }
+    bool done(std::int32_t v) {
+        c.r[2].sd[0] = v;
+        return true;
+    }
+};
+
+}  // namespace slice
+
+bool decode_slice(Cpu &c, bool &handed) {
+    static const bool off = std::getenv("PS2_NO_SLICE") != nullptr;
+    if (off || !ipu::input_ready(slice::kMacroblockBytes, 2)) return false;
+    using namespace slice;
+    const std::uint32_t sp = c.r[29].w[0] - 0xD0u;
+    if (sp >= kRamSize - 0xD0u || g32(0x00654D80u) <= 0) return false;
+    const std::uint64_t a0 = c.r[4].d[0];
+    const std::int32_t mba_max = static_cast<std::int32_t>(c.r[4].w[0]);
+    Decoder d{c, {}};
+    Frame &f = d.f;
+    std::memcpy(&f, g_ram + sp, sizeof f);  // what the guest's locals start as
+    // 0x00564558
+    next_start_code();
+    const std::uint32_t code = show(32);
+    if (code - 0x101u >= 0xAFu) {
+        flush(32);
+        c.budget -= 120;
+        return d.done(-1);
+    }
+    flush(32);
+    w32(0x00654DD8u, static_cast<std::int32_t>(get(5)));
+    get(1);
+    f.mba_inc = mb_address();
+    f.mba = static_cast<std::int32_t>((code & 0xFFu) - 1u) * g32(0x00654D80u) + f.mba_inc - 1;
+    f.mba_inc = 1;
+    f.blocks = static_cast<std::int32_t>(kBlocks);
+    w32(kRequest + 0x24u, 1);
+    std::memset(f.pmv, 0, sizeof f.pmv);
+    c.budget -= 200;
+    while (f.mba < mba_max) {
+        if (!f.mba_inc) {
+            if (!show(23)) return d.done(0);
+            f.mba_inc = mb_address();
+            c.budget -= 60;
+        }
+        std::uint8_t *blocks = g_spr + (kBlocks & (kScratchpadSize - 1u));
+        if (f.mba_inc == 1) {
+            d.modes();
+            f.stwtype = 0;
+            if (f.type & 0x10) w32(kRequest + 0x10u, static_cast<std::int32_t>(get(5)));
+            if (f.type & 8) d.vectors(0, g32(0x00654DA8u) - 1, g32(0x00654DACu) - 1);
+            if (f.type & 4) d.vectors(1, g32(0x00654DB0u) - 1, g32(0x00654DB4u) - 1);
+            std::memset(blocks, 0, 0x300);
+            const std::int32_t picture = g32(0x00654DA0u);
+            w32(kRequest + 8u, picture);
+            w32(kRequest + 4u, f.type);
+            w32(kRequest + 0xCu, f.dct_type);
+            w32(kRequest, f.blocks);
+            if (d.bdec() == 3) return d.done(0);
+            w32(kRequest + 0x24u, 0);
+            if (picture == 4) flush(1);
+            if (!(f.type & 1)) w32(kRequest + 0x24u, 1);
+            else std::memset(f.pmv, 0, sizeof f.pmv);
+            if (g32(0x00654DA0u) == 2 && !(f.type & 9)) {
+                d.zero_forward();
+                const std::int32_t structure = g32(0x00654DB8u);
+                if (structure == 3) f.motion_type = 2;
+                else {
+                    f.motion_type = 1;
+                    f.select[0][0] = structure == 2;
+                }
+            }
+            c.budget -= 330;  // with the parts' charges, about the guest's count (shadow checks: 91% before)
+        } else {  // a skipped macroblock
+            std::memset(blocks, 0, 0x300);
+            w32(kRequest + 0x24u, 1);
+            const std::int32_t picture = g32(0x00654DA0u);
+            if (picture == 2) d.zero_forward();
+            const std::int32_t structure = g32(0x00654DB8u);
+            if (structure == 3) f.motion_type = 2;
+            else {
+                f.motion_type = 1;
+                f.select[0][0] = f.select[0][1] = structure == 2;
+            }
+            if (picture == 1) f.stwtype = 8;
+            f.type &= ~1;
+            c.budget -= 150;
+        }
+        const std::int32_t width = g32(0x00654D80u), height = g32(0x00654D84u);
+        const std::int32_t bx = f.mba % width, by = f.mba / width, add = !(f.type & 1);
+        if (add) d.prediction(f.type, bx, by);
+        d.args({g32(0x00654D7Cu) + static_cast<std::int32_t>(static_cast<std::uint32_t>(height * bx + by) * 384u), static_cast<std::int32_t>(kBlocks), add});
+        d.call(0x00563E10u, residual);
+        if (f.mba + 1 < mba_max) {  // another round: the checks the translated loop has there
+            const bool unwind = c.budget < 0 && preempt(c);
+            if (unwind || !ipu::input_ready(kMacroblockBytes, 1)) {
+                c.r[4].d[0] = a0;
+                handed = true;
+                return d.hand_over(sp, bx, by, add, unwind);
+            }
+        }
+        ++f.mba;
+        --f.mba_inc;
+        c.budget -= 10;
+    }
+    return d.done(-1);
+}
+
 bool leaf(Cpu &c, void (*body)(Cpu &)) {
     if (!ipu_ready()) return false;
     body(c);
@@ -584,6 +941,12 @@ bool call_native(Cpu &c, std::uint32_t pc) {
     case 0x00568660u: return run(kBits, leaf(c, [](Cpu &x) { g_vdec_signed(x, 0x3C000000u, 0x00568674u, 0x0056868Cu); }));
     case 0x00563868u: return run(kStartCode, next_start_code(c));
     case 0x00568568u: return run(kMbAddress, mb_address(c));
+    case 0x00563F98u: {
+        bool handed = false;
+        const bool taken = decode_slice(c, handed);
+        if (handed) g_taken[kSliceHanded].fetch_add(1, std::memory_order_relaxed);
+        return run(kSlice, taken);
+    }
     default: return false;
     }
 }
@@ -605,6 +968,87 @@ std::uint32_t shadow_every() {
 bool g_in_shadow = false;
 std::uint64_t g_shadow_same = 0, g_shadow_differ = 0, g_shadow_handed = 0;
 
+// The slice decoder's check (0x00563F98): as below, but with the budget out of play (both
+// runs get a large one, so neither calls preempt) and without the CPU's temporaries (r1-r15,
+// r24, r25, HI, LO, SA), its budget and the 2 KB of stack below sp (the frames of the calls,
+// dead after the return).
+std::uint64_t g_slice_budget[2], g_slice_checks = 0;
+
+void mask_slice(std::vector<std::uint8_t> &v, std::uint32_t sp) {
+    constexpr std::size_t kCpu = 8 + 4 + 8;  // magic, version, tag "ee"
+    Cpu cpu;
+    std::memcpy(static_cast<void *>(&cpu), v.data() + kCpu, sizeof cpu);
+    for (int r = 1; r < 26; ++r)
+        if (r < 16 || r > 23) cpu.r[r] = Reg128{};
+    cpu.hi = cpu.lo = Reg128{};
+    cpu.sa = 0;
+    cpu.budget = 0;
+    std::memcpy(v.data() + kCpu, static_cast<const void *>(&cpu), sizeof cpu);
+    const std::uint32_t low = sp >= 0x800u ? sp - 0x800u : 0u;
+    if (sp <= kRamSize) std::memset(v.data() + kCpu + sizeof(Cpu) + low, 0, sp - low);
+}
+
+bool shadow_slice(Cpu &c, std::uint32_t pc) {
+    constexpr std::int32_t kLarge = 1 << 30;
+    const std::int32_t budget = c.budget;
+    const std::uint64_t ra = c.r[31].d[0];
+    const std::uint32_t sp = c.r[29].w[0];
+    c.budget = kLarge;
+    c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);
+    const std::vector<std::uint8_t> before = snapshot_state();
+    const auto back = [&] {
+        c.budget = budget;
+        c.r[31].d[0] = ra;
+    };
+    if (!call_native(c, pc)) {
+        back();
+        return false;
+    }
+    if (c.r[31].w[0] != kHandlerReturn) {
+        restore_state(before);
+        back();
+        ++g_shadow_handed;
+        return call_native(c, pc);
+    }
+    const std::int32_t native_used = kLarge - c.budget;
+    c.pc = kHandlerReturn;
+    std::vector<std::uint8_t> native = snapshot_state();
+    restore_state(before);
+    g_in_shadow = true;
+    c.pc = pc;
+    while (c.pc != kHandlerReturn) {
+        c.pc &= ~kUnwind;
+        dispatch(c, 0, 0);
+    }
+    g_in_shadow = false;
+    const std::int32_t translated_used = kLarge - c.budget;
+    std::vector<std::uint8_t> translated = snapshot_state();
+    mask_slice(native, sp);
+    mask_slice(translated, sp);
+    ++g_slice_checks;
+    g_slice_budget[0] += static_cast<std::uint64_t>(native_used);
+    g_slice_budget[1] += static_cast<std::uint64_t>(translated_used);
+    std::size_t at = 0;
+    const std::size_t n = std::min(native.size(), translated.size());
+    while (at < n && native[at] == translated[at]) ++at;
+    if (at == n && native.size() == translated.size()) ++g_shadow_same;
+    else if (++g_shadow_differ <= 20) {
+        using ull = unsigned long long;
+        constexpr std::size_t kCpu = 8 + 4 + 8;
+        if (at >= kCpu && at < kCpu + sizeof(Cpu))
+            std::fprintf(stderr, "[native] shadow 0x%08X: differs in the CPU at byte %llu (r%llu if < 512): native %02X translated %02X\n", pc,
+                         static_cast<ull>(at - kCpu), static_cast<ull>((at - kCpu) / 16), native[at], translated[at]);
+        else if (at >= kCpu + sizeof(Cpu) && at < kCpu + sizeof(Cpu) + kRamSize)
+            std::fprintf(stderr, "[native] shadow 0x%08X: differs in RAM at 0x%08llX (sp 0x%08X): native %02X translated %02X\n", pc,
+                         static_cast<ull>(at - kCpu - sizeof(Cpu)), sp, native[at], translated[at]);
+        else
+            std::fprintf(stderr, "[native] shadow 0x%08X: differs at state byte %llu of %llu\n", pc, static_cast<ull>(at), static_cast<ull>(n));
+    }
+    c.budget = budget - translated_used;
+    c.r[31].d[0] = ra;
+    return true;
+}
+
 bool shadow(Cpu &c, std::uint32_t pc) {
     // Only the exact natives: the four of test 24 leave temporaries as they were and charge
     // about the guest's budget (their callers reload temporaries; checked by the harness).
@@ -613,7 +1057,14 @@ bool shadow(Cpu &c, std::uint32_t pc) {
     static std::vector<std::pair<std::uint32_t, std::uint64_t>> calls;  // per native, so rare ones are checked too
     auto it = std::find_if(calls.begin(), calls.end(), [pc](const auto &e) { return e.first == pc; });
     if (it == calls.end()) it = calls.insert(calls.end(), {pc, 0});
+    // PS2_SHADOW_ONLY=<hex address>: check that native alone.
+    static const std::uint32_t only = [] {
+        const char *e = std::getenv("PS2_SHADOW_ONLY");
+        return e ? static_cast<std::uint32_t>(std::strtoul(e, nullptr, 16)) : 0u;
+    }();
+    if (only && pc != only) return call_native(c, pc);
     if (!exact || it->second++ % shadow_every()) return call_native(c, pc);
+    if (pc == 0x00563F98u) return shadow_slice(c, pc);
     const std::uint64_t ra = c.r[31].d[0];
     c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);
     const std::vector<std::uint8_t> before = snapshot_state();
@@ -668,7 +1119,7 @@ bool native_call(Cpu &c, std::uint32_t pc) {
 
 void report_natives() {
     static std::uint64_t taken_shown[kNativeCount], declined_shown[kNativeCount];
-    char line[384];
+    char line[640];
     int at = 0;
     for (int i = 0; i < kNativeCount; ++i) {
         const std::uint64_t t = g_taken[i].load(std::memory_order_relaxed), d = g_declined[i].load(std::memory_order_relaxed);
@@ -679,10 +1130,13 @@ void report_natives() {
         if (at >= static_cast<int>(sizeof line) - 96) break;
     }
     if (at) std::fprintf(stderr, "[native] last 30 s: %s%s\n", line, off() ? " (off: PS2_NO_NATIVES)" : "");
-    if (shadow_every())
+    if (shadow_every()) {
         std::fprintf(stderr, "[native] shadow checks so far: %llu same, %llu different, %llu handed over (not compared)\n",
                      static_cast<unsigned long long>(g_shadow_same), static_cast<unsigned long long>(g_shadow_differ), static_cast<unsigned long long>(g_shadow_handed));
-    else if (off()) std::fprintf(stderr, "[native] off (PS2_NO_NATIVES)\n");
+        if (g_slice_checks)
+            std::fprintf(stderr, "[native] slice shadow checks %llu: budget per slice native %llu, translated %llu\n", static_cast<unsigned long long>(g_slice_checks),
+                         static_cast<unsigned long long>(g_slice_budget[0] / g_slice_checks), static_cast<unsigned long long>(g_slice_budget[1] / g_slice_checks));
+    } else if (off()) std::fprintf(stderr, "[native] off (PS2_NO_NATIVES)\n");
 }
 
 }  // namespace ps2

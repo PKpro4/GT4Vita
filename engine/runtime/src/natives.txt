@@ -17,3 +17,4 @@
 568660  # libmpeg bit reader (IPU), see natives.cpp
 563868  # libmpeg bit reader (IPU), see natives.cpp
 568568  # libmpeg bit reader (IPU), see natives.cpp
+563f98  # libmpeg: the whole slice decoder (macroblocks, motion vectors, IPU BDEC, prediction), see natives.cpp

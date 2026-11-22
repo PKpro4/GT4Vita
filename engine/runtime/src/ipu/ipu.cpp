@@ -856,6 +856,22 @@ void dma_started(int) { step(); }
 
 std::size_t buffered_bits() { return g_starved ? 0 : available(); }
 
+bool input_ready(std::size_t bytes, int codes) {
+    if (g_starved || g_busy) return false;
+    const std::size_t from = (g_bit + 7) / 8, have = g_in.size() > from ? g_in.size() - from : 0;
+    if (have >= bytes) return true;
+    static std::vector<std::uint8_t> next;
+    next.resize(bytes + 16);
+    next.resize(dmac::ipu_peek(next.data(), bytes + 16));
+    if (have + next.size() >= bytes) return true;
+    // Too little for 'bytes': enough when the start codes (00 00 01 xx) are in reach.
+    const auto at = [&](std::size_t i) { return i < have ? g_in[from + i] : next[i - have]; };
+    const std::size_t n = have + next.size();
+    for (std::size_t i = 0; i + 4 <= n; ++i)
+        if (!at(i) && !at(i + 1) && at(i + 2) == 1 && --codes == 0) return true;
+    return false;
+}
+
 void report() {
     static const char *const kName[16] = {"BCLR", "IDEC", "BDEC", "VDEC", "FDEC", "SETIQ", "SETVQ", "CSC", "PACK", "SETTH", "A", "B", "C", "D", "E", "F"};
     std::string line;
