@@ -17,6 +17,18 @@ inline std::int32_t simm(std::uint32_t w) { return static_cast<std::int16_t>(w &
 
 std::vector<std::uint8_t> g_probes;
 
+// PS2_IOP_DUMP=<file>: IOP RAM is written there when the program exits (to read its code).
+[[maybe_unused]] const bool g_dump_registered = [] {
+    if (std::getenv("PS2_IOP_DUMP"))
+        std::atexit([] {
+            if (std::FILE *f = std::fopen(std::getenv("PS2_IOP_DUMP"), "wb")) {
+                std::fwrite(g_ram, 1, kRamSize, f);
+                std::fclose(f);
+            }
+        });
+    return true;
+}();
+
 bool load_probes() {
     const char *spec = std::getenv("PS2_IOP_PROBE");
     if (!spec) return false;

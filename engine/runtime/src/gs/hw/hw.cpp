@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <chrono>
 #include <cmath>
@@ -75,7 +76,7 @@ WhyCount g_up_why[kUpCount]{}, g_up_shown[kUpCount]{};
 std::unordered_map<std::string, WhyCount> g_up_by;  // uploads of RAM changes, by target
 
 struct Counters {
-    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped, page_moved, page_own, page_skipped;
+    std::uint64_t batches, passes, prims, downloads, download_px, uploads, upload_px, decodes, decode_px, decode_new, decode_same, decode_small, palettes, palette_draws, remapped, copies, copies_shared, targets, fetch, direct, dropped, page_moved, page_own, page_skipped, texdown_skipped, fresh_blocks, fresh_sent, fresh_reads, fresh_writes;
     std::uint64_t write_skipped, moved_pages, moved_batches;  // pages a CPU write replaced whole (not downloaded); overlap pages copied on the GPU
     std::uint64_t gpu_cluts, gpu_clut_draws;  // CLUTs kept on the GPU, palette draws reading one
     std::uint64_t gpu_clut_batches, gpu_clut_lost;  // GL draws those went out as; batches whose CLUT target was gone
@@ -335,6 +336,67 @@ bool dirty_in(const Target &t, Pages p) {
     return false;
 }
 
+// Blocks (256 bytes) a CPU write replaced whole on pages a target holds drawing on (test 40):
+// RAM has them and GL does not; the page's other blocks stay GL's. Saves reading the page
+// back before the write: in the showroom GT4 sends 6 KB of texture each frame into a page of
+// a 640 x 224 effect buffer (test 39: about 940 downloads in 30 s, 8 s of the render thread),
+// and then reads them as a texture, which RAM now answers. Only 32-bit colour targets that
+// start on a page. g_fresh[page of memory] bit b: block b. PS2_NO_FRESH=1: download as before.
+std::vector<std::uint32_t> g_fresh(kPages);
+std::uint32_t g_fresh_pages = 0;  // pages with any fresh block
+bool no_fresh() {
+    static const bool off = std::getenv("PS2_NO_FRESH") != nullptr;
+    return off;
+}
+// Targets whose pages are 64 x 32 pixels of 4 bytes (the formats fresh blocks are sent to).
+bool fresh_kind(std::uint32_t psm) { return psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24; }
+void clear_fresh(std::uint32_t p) {
+    if (p < kPages && g_fresh[p]) {
+        g_fresh[p] = 0;
+        --g_fresh_pages;
+    }
+}
+
+// Memory page p as a page of t holding GL drawing: its row and column.
+bool page_dirty(const Target &t, std::uint32_t p, std::uint32_t &row, std::uint32_t &col) {
+    if (t.bp % 32 || p < t.bp / 32) return false;
+    const std::uint32_t k = p - t.bp / 32, per_row = pages_per_row(t);
+    row = k / per_row;
+    col = k % per_row;
+    return row < 64 && col < 64 && (t.dirty >> row & 1) && (t.cols[row] >> col & 1);
+}
+
+// The blocks of memory page p among bytes [first, end).
+std::uint32_t block_mask(std::uint32_t p, std::uint32_t first, std::uint32_t end) {
+    const std::uint32_t a = std::max(first, p * kPage), z = std::min(end, (p + 1) * kPage);
+    if (a >= z) return 0;
+    const std::uint32_t b0 = (a - p * kPage) / 256, b1 = (z - 1 - p * kPage) / 256;
+    return (b1 >= 31 ? ~0u : (1u << (b1 + 1)) - 1) & ~((1u << b0) - 1);
+}
+
+// Every byte of [first, end) on t's drawn pages is in fresh blocks: RAM has it, no download.
+bool fresh_covers(const Target &t, std::uint32_t first, std::uint32_t end) {
+    if (!g_fresh_pages || first >= end) return false;
+    bool any = false;
+    for (std::uint32_t p = first / kPage; p <= (end - 1) / kPage && p < kPages; ++p) {
+        std::uint32_t r, c;
+        if (!page_dirty(t, p, r, c)) continue;
+        if (block_mask(p, first, end) & ~g_fresh[p]) return false;
+        any = true;
+    }
+    return any;
+}
+
+// Any fresh block among [first, end) on t's drawn pages (GL's copy of those bytes is old).
+bool fresh_in(const Target &t, std::uint32_t first, std::uint32_t end) {
+    if (!g_fresh_pages || first >= end) return false;
+    for (std::uint32_t p = first / kPage; p <= (end - 1) / kPage && p < kPages; ++p) {
+        std::uint32_t r, c;
+        if (page_dirty(t, p, r, c) && (block_mask(p, first, end) & g_fresh[p])) return true;
+    }
+    return false;
+}
+
 // A draw changed pixels x0..x1, y0..y1 (inclusive) of t in GL.
 void mark_dirty(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) {
     std::uint32_t pw, ph;
@@ -364,6 +426,10 @@ std::unordered_map<std::uint32_t, std::uint64_t> g_fetch_why;
 std::unordered_map<std::uint64_t, std::uint64_t> g_partial_masks;
 std::unordered_map<std::string, std::uint64_t> g_partial_draws;  // what the partial-mask batches draw
 std::unordered_map<std::string, std::uint64_t> g_clut_from;
+std::unordered_map<std::string, std::uint64_t> g_write_from, g_move_from, g_texdown_from;  // ... and why textures download
+const char *const kWhyNotShort[13] = {"format", "16-bit", "width", "below", "mid-row", "past end", "?", "T8 region repeat", "zswap filtered", "T8 below",
+                                      "T8 mid-page", "T8 past target", "T8 second target"};  // why CPU writes download; which targets hand pages over
+char g_write_desc[96];  // the image transfer before_write is handling
 struct DecodeCount {
     std::uint64_t n, us;
 };
@@ -1164,8 +1230,9 @@ void fetch_probe() {
             glDeleteProgram(date);
         }
         g_fetch.blend = date && low[0] == 62 && low[1] == 122 && low[2] == 182 && low[3] == 102 && high[0] == 60 && high[3] == 240;
+        if (std::getenv("PS2_FETCH_NO_BLEND")) g_fetch.blend = false;  // the Vita's case, on the PC
         std::fprintf(stderr, "[hw] framebuffer fetch with blending: alpha 100 twice gives %u %u %u %u, alpha 240 gives %u %u %u %u: %s\n", low[0], low[1], low[2],
-                     low[3], high[0], high[1], high[2], high[3], g_fetch.blend ? "used for DATE" : "not used (DATE draws copy)");
+                     low[3], high[0], high[1], high[2], high[3], g_fetch.blend ? "used for DATE" : "not used (DATE draws blend in the shader)");
         break;
     }
     if (!g_fetch.on) std::fprintf(stderr, "[hw] framebuffer fetch: none works; draws that read their frame use copies\n");
@@ -1299,10 +1366,53 @@ void mark_needed(Target &t, std::uint32_t first, std::uint32_t end) {
     }
 }
 
+// Sends t's fresh blocks to GL (8 x 8 pixels each, from RAM) before GL draws into t or reads it.
+void flush_fresh(Target &t) {
+    if (!g_fresh_pages || !t.dirty || t.bp % 32) return;
+    // Block b of a 32-bit page: its column of blocks (low 4 bits) and row; colour, then Z.
+    static const auto kAt = [] {
+        static const int kBlock32[4][8] = {{0, 1, 4, 5, 16, 17, 20, 21}, {2, 3, 6, 7, 18, 19, 22, 23}, {8, 9, 12, 13, 24, 25, 28, 29}, {10, 11, 14, 15, 26, 27, 30, 31}};
+        static const int kBlockZ32[4][8] = {{24, 25, 28, 29, 8, 9, 12, 13}, {26, 27, 30, 31, 10, 11, 14, 15}, {16, 17, 20, 21, 0, 1, 4, 5}, {18, 19, 22, 23, 2, 3, 6, 7}};
+        std::array<std::array<std::uint8_t, 32>, 2> at{};
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 8; ++x) {
+                at[0][kBlock32[y][x]] = static_cast<std::uint8_t>(y << 4 | x);
+                at[1][kBlockZ32[y][x]] = static_cast<std::uint8_t>(y << 4 | x);
+            }
+        return at;
+    }();
+    const bool zfmt = t.psm == PSMZ32 || t.psm == PSMZ24;
+    const std::uint32_t per_row = pages_per_row(t), first = t.bp / 32;
+    for (std::uint32_t r = 0; r < 64; ++r) {
+        if (!(t.dirty >> r & 1)) continue;
+        for (std::uint32_t c = 0; c < per_row && c < 64; ++c) {
+            const std::uint32_t p = first + r * per_row + c;
+            if (!(t.cols[r] >> c & 1) || p >= kPages || !g_fresh[p]) continue;
+            if (fresh_kind(t.psm))
+                for (std::uint32_t b = 0; b < 32; ++b)
+                    if (g_fresh[p] >> b & 1) {
+                        const std::uint8_t at = kAt[zfmt][b];
+                        const std::uint32_t x = c * 64 + (at & 15u) * 8, y = r * 32 + (at >> 4) * 8;
+                        upload(t, x, y, x + 8, y + 8, kUpChanged);
+                        ++g_count.fresh_sent;
+                    }
+            clear_fresh(p);
+        }
+    }
+}
+
 // Sends GL the pages of t that RAM changed: before GL draws into t or reads it. Many CPU
 // writes cost one GPU wait this way, and only the pages written are sent (the others of a
 // row may hold drawing RAM lacks).
 void upload_needed(Target &t) {
+    flush_fresh(t);
+    if (!t.need) return;
+    // A page GL holds drawing on is never sent whole: RAM changed only its fresh blocks there.
+    for (std::uint32_t r = 0; r < 64; ++r)
+        if ((t.need >> r & 1) && (t.dirty >> r & 1)) {
+            t.need_cols[r] &= ~t.cols[r];
+            if (!t.need_cols[r]) t.need &= ~(1ull << r);
+        }
     if (!t.need) return;
     std::uint32_t pw, ph;
     page_dims(t.psm, pw, ph);
@@ -1358,6 +1468,34 @@ void upload_needed(Target &t) {
 // Hands the dirty pages among `want` to RAM (all of them by default).
 void download(Target &t, int why, Pages want = kAllPages) {
     if (!dirty_in(t, want)) return;
+    // Fresh blocks are newer in RAM than in GL: kept over the download, and the page then goes
+    // to GL whole when it next uses t.
+    std::vector<std::pair<std::uint32_t, std::array<std::uint8_t, 256>>> kept;
+    if (g_fresh_pages && t.bp % 32 == 0) {
+        const std::uint32_t per_row = pages_per_row(t), hi = std::min<std::uint32_t>(want.hi, per_row * 64 - 1);
+        for (std::uint32_t k = want.lo; k <= hi; ++k) {
+            const std::uint32_t p = t.bp / 32 + k;
+            std::uint32_t r, c;
+            if (p >= kPages || !g_fresh[p] || !page_dirty(t, p, r, c)) continue;
+            for (std::uint32_t b = 0; b < 32; ++b)
+                if (g_fresh[p] >> b & 1) {
+                    kept.emplace_back();
+                    kept.back().first = p * kPage + b * 256;
+                    std::memcpy(kept.back().second.data(), memory() + kept.back().first, 256);
+                }
+        }
+    }
+    struct Restore {
+        Target &t;
+        std::vector<std::pair<std::uint32_t, std::array<std::uint8_t, 256>>> &kept;
+        ~Restore() {
+            for (const auto &k : kept) {
+                std::memcpy(memory() + k.first, k.second.data(), 256);
+                clear_fresh(k.first / kPage);
+                mark_needed(t, k.first & ~(kPage - 1), (k.first & ~(kPage - 1)) + kPage);
+            }
+        }
+    } restore{t, kept};
     const Timed timed(g_us.download, "downloads from GL");
     const Timed timed_why(g_why[why].us, "downloads from GL");
     gpu_wait();
@@ -1615,6 +1753,7 @@ void skip_moved_uploads(const Target &o, Target &t, Pages shared) {
 }
 
 void move_pages(Target &o, Target &t, Pages shared) {
+    flush_fresh(o);  // what moves must be what RAM and GL hold together
     const GLuint fbo = target_fbo(t);
     if (!fbo) {  // no render target for t right now: through RAM, as before
         download(o, kWhyOverlap, shared);
@@ -1669,6 +1808,11 @@ void move_pages(Target &o, Target &t, Pages shared) {
     g_gpu_busy = true;
     g_count.moved_pages += moved;
     ++g_count.moved_batches;
+    {
+        char key[256];
+        std::snprintf(key, sizeof key, "bp %u bw %u psm %02X h %u (last %s) into bp %u bw %u psm %02X h %u", o.bp, o.bw, o.psm, o.h, o.drew, t.bp, t.bw, t.psm, t.h);
+        g_move_from[key] += moved;
+    }
     trace("  %u pages of bp %u bw %u psm %02X copied on the GPU into bp %u bw %u (pages %u-%u)", moved, o.bp, o.bw, o.psm, t.bp, t.bw, shared.lo,
           std::min(shared.hi, 9999u));
 }
@@ -2073,6 +2217,12 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     // Filtered, the shader blends four looked-up texels; region repeat stays on the CPU.
     const bool palette = indexed(s.tpsm) && (!s.bilinear || (s.wms != 3 && s.wmt != 3));
     Target *direct = nullptr, *remap = nullptr;
+    // Targets the texture is not sampled from are downloaded only when it is decoded from
+    // RAM: sampled in place (direct or remap), GL reads that target alone, so the others'
+    // pages are not read. GT4's full-screen passes declare a 1024 x 1024 texture over the
+    // 640 x 224 frame, which spans the half-size effect buffers below it (PC showroom run,
+    // 2,300 frames: 3,787 downloads, 272 Mpx).
+    std::vector<std::pair<Target *, Pages>> others;
     for (auto &tp : g_targets) {
         Target &t = *tp;
         const Pages pages = pages_in(t, span.first, span.end);
@@ -2104,9 +2254,24 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         if (s.tpsm == PSMT8 && t.psm == PSMCT32)
             why = !palette ? 7 : s.tbp < t.bp ? 9 : (s.tbp - t.bp) % 32 ? 10 : (span.first < t.span.first || span.end > t.span.end) ? 11 : 12;
         if (zswap_kind && s.bilinear) why = 8;
+        others.push_back({&t, pages});
         ++g_texture_why[why][s.tpsm & 63];
-        download(t, kWhyTexture, pages);
+        {
+            char key[256];
+            std::snprintf(key, sizeof key, "tex tbp %u tbw %u psm %02X %ux%u%s (%s) from bp %u bw %u psm %02X h %u, last %s", s.tbp, s.tbw, s.tpsm, tw, th,
+                          s.bilinear ? " filtered" : "", kWhyNotShort[why], t.bp, t.bw, t.psm, t.h, t.drew);
+            ++g_texdown_from[key];
+        }
     }
+    if (direct || remap) g_count.texdown_skipped += others.size();
+    else
+        for (const auto &o : others) {
+            if (fresh_covers(*o.first, span.first, span.end)) {
+                ++g_count.fresh_reads;
+                continue;
+            }
+            download(*o.first, kWhyTexture, o.second);
+        }
     if (direct || remap) cpu_mark(span.first, span.end, false);  // GL reads these pages: they go to GL again
     if (direct) {
         Target &t = *direct;
@@ -2392,7 +2557,9 @@ void run(Batch &b) {
     if (s.date && ct24 && !s.datm) return;  // CT24 reads alpha 0x80: DATM 0 passes nothing
     const std::uint32_t date = s.date && !(ct24 && s.datm) ? (s.datm ? 2u : 1u) : 0u;
     const Blend blend = s.abe ? map_blend(s, ct24) : Blend{};
-    const bool fetch = partial || blend.fetch || (s.abe && s.pabe);
+    // With framebuffer fetch but no GL blending over it (the Vita: a __nativecolor shader
+    // skips the blend unit), DATE draws blend in the shader too instead of reading a copy.
+    const bool fetch = partial || blend.fetch || (s.abe && s.pabe) || (date && g_fetch.on && !g_fetch.blend);
     if (fetch || date)
         ++g_fetch_why[(partial ? 0x1000u : 0u) | (blend.fetch ? 0x2000u : 0u) | ((s.abe && s.pabe) ? 0x4000u : 0u) | (date ? 0x8000u : 0u) |
                       (s.abe ? (s.a << 6 | s.b << 4 | s.c << 2 | s.d) : 0xFFu) | (blend.fetch && s.c == 1 && ct24 ? 0x100u : 0u)];
@@ -2600,8 +2767,10 @@ void run(Batch &b) {
             sel(s.abe ? s.b : 0, prog->sb);
             sel(s.abe ? s.d : 0, prog->sd);
             glUniform4f(prog->sc, s.abe && s.c == 0 ? 1.0f : 0.0f, s.abe && s.c == 1 ? 1.0f : 0.0f, s.abe && s.c == 2 ? 1.0f : 0.0f, s.colclamp ? 1.0f : 0.0f);
-            glUniform4f(prog->mask, static_cast<float>(fbmsk & 0xFFu), static_cast<float>((fbmsk >> 8) & 0xFFu), static_cast<float>((fbmsk >> 16) & 0xFFu),
-                        static_cast<float>(fbmsk >> 24));
+            // Channels the pass does not write are masked whole in the shader as well: a
+            // __nativecolor shader on the Vita may not go through glColorMask.
+            const auto byte = [&](int i) { return static_cast<float>(p.mask[i] ? (fbmsk >> (8 * i)) & 0xFFu : 0xFFu); };
+            glUniform4f(prog->mask, byte(0), byte(1), byte(2), byte(3));
         }
         glColorMask(p.mask[0], p.mask[1], p.mask[2], p.mask[3]);
         if (p.depth_test) {
@@ -3113,6 +3282,15 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
                 ++g_clut_from[key];
                 if (kCpuDraws) cpu_mark(first, end, true);  // draws there go to the CPU from now on
             }
+            if (fresh_covers(*t, first, end)) {
+                ++g_count.fresh_reads;
+                continue;
+            }
+            if (why == kWhyWrite && dirty_in(*t, pages_in(*t, first, end))) {
+                char key[256];
+                std::snprintf(key, sizeof key, "%s over bp %u bw %u psm %02X h %u, last %s", g_write_desc, t->bp, t->bw, t->psm, t->h, t->drew);
+                ++g_write_from[key];
+            }
             download(*t, why, pages_in(*t, first, end));
         }
 }
@@ -3150,6 +3328,7 @@ void forget_overwritten(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, s
                 const std::uint64_t row = k / tper, col = k % tper;
                 if (row >= 64 || col >= 64) break;
                 if (!(t.dirty >> row & 1) || !(t.cols[row] >> col & 1)) continue;
+                if (t.bp % 32 == 0) clear_fresh(t.bp / 32 + static_cast<std::uint32_t>(k));
                 t.cols[row] &= ~(1ull << col);
                 if (!t.cols[row]) t.dirty &= ~(1ull << row);
                 ++g_count.write_skipped;
@@ -3158,15 +3337,50 @@ void forget_overwritten(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, s
     }
 }
 
+// A PSMCT32 transfer of whole 8 x 8 blocks over pages 32-bit colour targets hold drawing on:
+// its blocks become fresh instead of the pages coming to RAM first (see g_fresh).
+bool fresh_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h,
+                 std::uint32_t first, std::uint32_t end) {
+    if (no_fresh() || psm != PSMCT32 || !bw || ((x | y | w | h) & 7u) || !w || !h || x + w > 2048 || y + h > 2048 || w * h > 256 * 256) return false;
+    bool any = false;
+    for (auto &tp : g_targets) {
+        const Target &t = *tp;
+        if (!t.dirty || t.stale || !t.span.hits(first, end) || !dirty_in(t, pages_in(t, first, end))) continue;
+        if (!fresh_kind(t.psm) || t.bp % 32) return false;
+        any = true;
+    }
+    if (!any) return false;
+    for (std::uint32_t by = y; by < y + h; by += 8)
+        for (std::uint32_t bx = x; bx < x + w; bx += 8)
+            if (address32(bp, bw, bx, by) % 256) return false;
+    for (std::uint32_t by = y; by < y + h; by += 8)
+        for (std::uint32_t bx = x; bx < x + w; bx += 8) {
+            const std::uint32_t a = address32(bp, bw, bx, by), p = a / kPage;
+            if (p >= kPages) continue;
+            bool drawn = false;
+            for (const auto &tp : g_targets) {
+                std::uint32_t r, c;
+                if (!tp->stale && page_dirty(*tp, p, r, c)) drawn = true;
+            }
+            if (!drawn) continue;
+            if (!g_fresh[p]) ++g_fresh_pages;
+            g_fresh[p] |= 1u << ((a % kPage) / 256);
+            ++g_count.fresh_blocks;
+        }
+    ++g_count.fresh_writes;
+    return true;
+}
+
 void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) {
     if (!g_ready) return;
     std::uint32_t first, end;
     range(bp, bw, psm, x, y, w, h, first, end);
     trace("CPU writes bytes %X-%X (image transfer: psm %02X bw %u, %ux%u at %u,%u)", first, end, psm, bw, w, h, x, y);
+    std::snprintf(g_write_desc, sizeof g_write_desc, "write bp %u bw %u psm %02X %ux%u at %u,%u", bp, bw, psm, w, h, x, y);
     flush();  // draws so far land before the transfer
     apply_written();
     if (!no_write_skip()) forget_overwritten(bp, bw, psm, x, y, w, h);
-    before_read(first, end, kWhyWrite);
+    if (!fresh_write(bp, bw, psm, x, y, w, h, first, end)) before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
 }
 
@@ -3190,6 +3404,7 @@ bool clut_on_gpu(std::uint32_t cbp) {
         found = &t;
     }
     if (!found) return false;  // RAM has it: loading it costs no wait
+    if (fresh_in(*found, first, end)) return false;  // the CPU wrote it since: RAM has it
     std::uint32_t ox, oy;
     if (!clut_place(*found, cbp, ox, oy) || ox % 8 || oy % 8 || oy / 8 >= 256) {
         ++g_clut_refused[kRefusedPlace];
@@ -3524,6 +3739,15 @@ void stats() {
         std::fprintf(stderr, "[hw] partial-mask batches since last: %s\n", line.c_str());
         g_partial_draws.clear();
     }
+    for (auto *m : {&g_write_from, &g_move_from, &g_texdown_from}) {
+        if (m->empty()) continue;
+        std::vector<std::pair<std::string, std::uint64_t>> v(m->begin(), m->end());
+        std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::string line;
+        for (std::size_t i = 0; i < v.size() && i < 8; ++i) line += (line.empty() ? "" : "; ") + std::to_string(v[i].second) + " x " + v[i].first;
+        std::fprintf(stderr, "[hw] %s since last: %s\n", m == &g_write_from ? "CPU writes that read a target back" : m == &g_move_from ? "pages handed between targets" : "texture downloads by texture", line.c_str());
+        m->clear();
+    }
     if (!g_clut_from.empty()) {
         std::vector<std::pair<std::string, std::uint64_t>> v(g_clut_from.begin(), g_clut_from.end());
         std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
@@ -3596,6 +3820,23 @@ void stats() {
         skipped_shown = g_count.write_skipped;
         moved_shown = g_count.moved_pages;
         batches_shown = g_count.moved_batches;
+    }
+    {
+        static std::uint64_t writes = 0, blocks = 0, sent = 0, reads = 0;
+        if (g_count.fresh_writes != writes || g_count.fresh_reads != reads)
+            std::fprintf(stderr, "[hw] since last: CPU writes kept as fresh blocks instead of reading the target back: %llu (%llu blocks; %llu later sent to GL); "
+                                 "reads RAM answered from fresh blocks: %llu%s\n",
+                         static_cast<unsigned long long>(g_count.fresh_writes - writes), static_cast<unsigned long long>(g_count.fresh_blocks - blocks),
+                         static_cast<unsigned long long>(g_count.fresh_sent - sent), static_cast<unsigned long long>(g_count.fresh_reads - reads),
+                         no_fresh() ? " (off: PS2_NO_FRESH)" : "");
+        writes = g_count.fresh_writes, blocks = g_count.fresh_blocks, sent = g_count.fresh_sent, reads = g_count.fresh_reads;
+    }
+    {
+        static std::uint64_t shown = 0;
+        if (g_count.texdown_skipped != shown)
+            std::fprintf(stderr, "[hw] since last: other targets under a texture sampled in place, not downloaded: %llu\n",
+                         static_cast<unsigned long long>(g_count.texdown_skipped - shown));
+        shown = g_count.texdown_skipped;
     }
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "

@@ -11,7 +11,10 @@
 # renderer skips those draws and logs it instead;
 # and tools/vitagl-native-color.patch: a fragment shader with a __nativecolor entry (it reads
 # the frame through FRAGCOLOR) gets its COLOR output declared __regformat, as the Cg compiler
-# requires.
+# requires;
+# and tools/vitagl-finish.patch: glFinish ends the scene instead of beginning an empty one on
+# the bound framebuffer (as upstream 74c5a4a), so each GPU wait stops loading and storing a
+# whole target for nothing.
 # VITAGL_SRC=<git url or local clone> overrides where it is cloned from.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,6 +25,7 @@ git -C "$dir" checkout -q -- .
 git -C "$dir" checkout -q "$commit"
 git -C "$dir" apply "$here/tools/vitagl-link-guard.patch"
 git -C "$dir" apply "$here/tools/vitagl-native-color.patch"
+git -C "$dir" apply "$here/tools/vitagl-finish.patch"
 export VITASDK=/usr/local/vitasdk-hardfp  # the hardfp SDK, whatever the shell has set (as tools/build.sh)
 export PATH=$VITASDK/bin:$PATH
 make -C "$dir" clean > /dev/null

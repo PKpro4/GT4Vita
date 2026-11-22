@@ -1,0 +1,26 @@
+diff --git a/source/gxm.c b/source/gxm.c
+index 622c30a..2ebf88c 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -1008,12 +1008,16 @@ void glFinish(void) {
+ 	THREAD_SAFE()
+ 
+ 	// Waiting for GPU to finish drawing jobs
+-	if (scene_not_flushed) {
+-		dirty_framebuffer = GL_TRUE;
+-		scene_reset();
+-		sceGxmFinish(gxm_context);
+-		scene_not_flushed = GL_FALSE;
++	// GT4Vita: as upstream vitaGL 74c5a4a (2026-11-16): end the scene and let the next draw
++	// begin one, instead of beginning an empty scene on the bound framebuffer (which loads and
++	// stores its colour and depth for nothing), and always wait for the GPU.
++	if (needs_end_scene) {
++		scene_end();
++		needs_end_scene = GL_FALSE;
++		needs_scene_reset = GL_TRUE;
+ 	}
++	scene_not_flushed = GL_FALSE;
++	sceGxmFinish(gxm_context);
+ }
+ 
+ void glReleaseShaderCompiler(void) {
