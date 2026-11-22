@@ -1692,3 +1692,15 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
 - **PS2_MUTE=1** (options.txt): no sound output. The SPU2 still mixes, so the game runs the
   same.
 
+### Hardware test 34 (log of 2026-11-22; owner's screenshots in the car showroom)
+
+- Movie menus ran at 7.9–10.9 fps (test 33: 7.1–9.0). The slice native ran 1,500–4,400
+  slices per 30 s, with 4–14 declined and 39–59 handed over mid-way. No starve message.
+- The car showroom (a 3D car model) ran at about 1 fps, and the EE waited on the render
+  thread 98% of the time. Render thread: target copies 40%, GPU wait 20%, GL draw calls 17%,
+  present 9%.
+  - Before that scene: 336 batches per 30 s read their own frame with partial write masks
+    (fbmsk with one bit clear: FBFFFFFF … 7FFFFFFF, 56 each), plus 40 DATE batches.
+  - The owner's overlay showed the CPU cores at 20–55%: the showroom is limited by graphics,
+    not by the CPU.
+
