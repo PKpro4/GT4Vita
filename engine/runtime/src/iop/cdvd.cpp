@@ -52,6 +52,21 @@ bool start_read(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer, 
 
 }
 
+// Sectors go straight into IOP RAM. They went through a buffer and write8 a byte at a time
+// before: a call per byte for the ~28 KB a frame the menu movies stream (PDISTR), which was
+// a fifth of all IOP time on Linux and showed on the Vita as IOP code at the spans where
+// LIBPDI's threads wait (0xC9100, 0xC8F00), since the sampler sees the pc they stopped at.
+void read_to_iop(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer) {
+    const std::size_t bytes = static_cast<std::size_t>(sectors) * disc::kSector;
+    if (phys(buffer) + bytes <= kRamSize) {
+        disc::read(lsn, sectors, ram_ptr(buffer));
+        return;
+    }
+    std::vector<std::uint8_t> data(bytes);
+    disc::read(lsn, sectors, data.data());
+    for (std::size_t i = 0; i < data.size(); ++i) write8(buffer + static_cast<std::uint32_t>(i), data[i]);
+}
+
 std::vector<std::uint8_t> read_disc_file(const std::string &path) {
     const auto entry = disc::find(path);
     if (!entry || entry->directory) return {};
@@ -81,9 +96,7 @@ void install_cdvd() {
             schedule(now() + usec_to_cycles(1000), j);
             return;
         }
-        std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
-        disc::read(j.a, j.b, data.data());
-        for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
+        read_to_iop(j.a, j.b, j.c);
         finish_read();
     });
     register_hle_library("cdvdman", 0x0101);

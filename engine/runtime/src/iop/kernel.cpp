@@ -24,6 +24,9 @@ namespace kernel {
 
 bool g_trace_hle = false;
 bool g_trace_modules = false;
+bool g_switch = false;
+int g_nesting = 0;
+bool g_nested_done = false;
 
 namespace {
 
@@ -66,8 +69,23 @@ int g_next_module = 1;
 std::map<int, Thread> g_threads;
 int g_current = 0;
 int g_next_thread = 1;
+// Shortcuts into g_threads, which the scheduler reads all the time: run() and the HLE calls
+// ask current() ~1700 times a frame in the menus, and best_ready() walks every thread (60+,
+// half of them finished module start threads) ~60 times a frame. Map lookups and tree walks
+// for these were a fifth of all IOP time on Linux. A map node never moves, so the pointers
+// stay good until a thread is added or erased or the map is rebuilt; create_thread,
+// delete_thread, boot and state loading call threads_changed().
+int g_current_cached = -1;
+Thread *g_current_thread = nullptr;
+std::vector<Thread *> g_thread_list;  // g_threads in id order, as the map iterates
+bool g_thread_list_stale = true;
+
+void threads_changed() {
+    g_current_cached = -1;
+    g_thread_list_stale = true;
+}
+
 std::uint64_t g_order = 0;
-bool g_switch = false;
 
 std::map<std::uint32_t, std::uint32_t> g_used;
 std::uint32_t g_kernel_top = kKernelBase;
@@ -80,17 +98,20 @@ std::uint64_t g_ee_remainder = 0;
 
 std::map<unsigned, Interrupt> g_interrupts;
 bool g_suspended = false;
-int g_nesting = 0;
-bool g_nested_done = false;
 std::uint32_t g_return_stub = 0;
 std::uint32_t g_exit_stub = 0;
 std::set<std::pair<std::string, std::uint32_t>> g_missing_reported;
 
 Thread *best_ready() {
+    if (g_thread_list_stale) {
+        g_thread_list.clear();
+        for (auto &[id, t] : g_threads) g_thread_list.push_back(&t);
+        g_thread_list_stale = false;
+    }
     Thread *best = nullptr;
-    for (auto &[id, t] : g_threads) {
-        if (t.status != kReady && t.status != kRun) continue;
-        if (!best || t.priority < best->priority || (t.priority == best->priority && t.order < best->order)) best = &t;
+    for (Thread *t : g_thread_list) {
+        if (t->status != kReady && t->status != kRun) continue;
+        if (!best || t->priority < best->priority || (t->priority == best->priority && t->order < best->order)) best = t;
     }
     return best;
 }
@@ -264,8 +285,6 @@ void syscall(Cpu &c, std::uint32_t pc) {
 
 void set_status(Cpu &c, std::uint32_t value) { c.status = value; }
 
-bool switch_pending() { return g_switch || (g_nesting && g_nested_done); }
-
 std::uint64_t now() { return g_now; }
 std::uint64_t usec_to_cycles(std::uint64_t usec) { return usec * 36864u / 1000u; }
 
@@ -284,8 +303,12 @@ void schedule(std::uint64_t at, const Job &job) {
 }
 
 Thread *current() {
-    auto it = g_threads.find(g_current);
-    return it == g_threads.end() ? nullptr : &it->second;
+    if (g_current_cached != g_current) {
+        auto it = g_threads.find(g_current);
+        g_current_thread = it == g_threads.end() ? nullptr : &it->second;
+        g_current_cached = g_current;
+    }
+    return g_current_thread;
 }
 
 Thread *thread(int id) {
@@ -305,6 +328,7 @@ int create_thread(std::uint32_t entry, std::uint32_t stack_size, int priority, s
     t.attr = attr;
     t.option = option;
     g_threads[t.id] = t;
+    threads_changed();
     if (g_trace_modules) std::fprintf(stderr, "[iop] thread %d entry 0x%08X prio %d\n", t.id, entry, priority);
     return t.id;
 }
@@ -314,6 +338,7 @@ bool delete_thread(int id) {
     if (it == g_threads.end() || it->second.status != kDormant || id == g_current) return false;
     if (it->second.stack) free(it->second.stack);
     g_threads.erase(it);
+    threads_changed();
     return true;
 }
 
@@ -527,6 +552,7 @@ void boot() {
     g_modules.clear();
     g_module_paths.clear();
     g_threads.clear();
+    threads_changed();
     g_used.clear();
     while (!g_events.empty()) g_events.pop();
     g_current = 0;
@@ -832,7 +858,10 @@ void state(ps2::state::Stream &s) {
     s.pod(g_nested_done);
     s.pod(g_return_stub);
     s.pod(g_exit_stub);
-    if (s.loading()) relink_hle_imports();
+    if (s.loading()) {
+        threads_changed();
+        relink_hle_imports();
+    }
 }
 
 }

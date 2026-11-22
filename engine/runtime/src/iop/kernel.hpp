@@ -45,7 +45,12 @@ void fault(const char *reason);
 std::uint32_t fetch_special(std::uint32_t pc);
 void syscall(Cpu &c, std::uint32_t pc);
 void set_status(Cpu &c, std::uint32_t value);
-bool switch_pending();
+// The interpreter asks this after every instruction, so it is inline: as a call into
+// kernel.cpp it took a tenth of the IOP interpreter's time (the build has no LTO).
+extern bool g_switch;
+extern int g_nesting;
+extern bool g_nested_done;
+inline bool switch_pending() { return g_switch || (g_nesting && g_nested_done); }
 
 std::uint64_t now();
 std::uint64_t usec_to_cycles(std::uint64_t usec);
@@ -120,6 +125,8 @@ void install_sif();
 void install_cdvdfsv();
 void install_cdvd();
 void install_io();
+// cdvd.cpp: disc sectors into IOP RAM at <buffer> (sceCdRead and cdvdfsv's reads for the IOP)
+void read_to_iop(std::uint32_t lsn, std::uint32_t sectors, std::uint32_t buffer);
 
 void trace_hle(const char *library, const char *function, const Cpu &c);
 extern bool g_trace_hle;
