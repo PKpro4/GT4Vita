@@ -1805,3 +1805,16 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
   - With a conversion, main becomes vgl_body writing a static vgl_color, and a new
     __nativecolor main converts it.
 
+### Hardware test 38 (2026-11-22)
+
+- All three fetch variants compiled with the vitaGL patch:
+  - half4 as is: the read works (scale 1), but the output does not write;
+  - unsigned char4 × 255 + 0.5: 61 121 180 241 for 60 120 180 240 (the cast rounds);
+  - half4 × 255: garbage (raw bits).
+- Copies were still used. The race colours were normal again with frame skip off.
+- Menus 9–28 fps (B skip on), race about 1.4–1.6 fps, showroom 0.6–1.5.
+
+### Changes for test 39 (2026-11-22; not run on the PC)
+
+- Fetch variants unsigned char4 floor(x × 255 + 0.5) and unsigned char4 x × 255.
+
