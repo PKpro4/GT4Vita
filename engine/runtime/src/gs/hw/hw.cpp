@@ -1055,11 +1055,12 @@ void fetch_probe() {
         // The Cg compiler wants (tests 36, 37): the entry declared __nativecolor, FRAGCOLOR
         // inputs and the COLOR output __regformat. tools/vitagl-native-color.patch declares
         // gl_FragColor __regformat half4, or unsigned char4 when "VGL_OUT_UCHAR4" is in the source.
-        {"Cg native half4, output as is", "vgl in __regformat half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)", "__nativecolor ", ""},
+        // Test 38: half4 output does not write (as is) or writes raw bits (x 255); unsigned
+        // char4 output x 255 + 0.5 read 61 121 180 241 for 60 120 180 240 (the cast rounds).
+        {"Cg native unsigned char4, output floor(x 255 + 0.5)", "// VGL_OUT_UCHAR4\nvgl in __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)", "__nativecolor ",
+         "(unsigned char4)(floor(clamp(vgl_color, 0.0, 1.0) * 255.0 + 0.5))"},
         {"Cg native unsigned char4, output x 255", "// VGL_OUT_UCHAR4\nvgl in __regformat unsigned char4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)", "__nativecolor ",
-         "(unsigned char4)(clamp(vgl_color, 0.0, 1.0) * 255.0 + 0.5)"},
-        {"Cg native half4, output x 255", "vgl in __regformat half4 vgl_fb : FRAGCOLOR;\n", "vec4(vgl_fb)", "__nativecolor ",
-         "(half4)(floor(clamp(vgl_color, 0.0, 1.0) * 255.0 + 0.5))"},
+         "(unsigned char4)(clamp(vgl_color, 0.0, 1.0) * 255.0)"},
 #else
         {"GL_EXT_shader_framebuffer_fetch", "#extension GL_EXT_shader_framebuffer_fetch : require\n", "gl_LastFragData[0]", "", ""},
 #endif
