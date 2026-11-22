@@ -83,6 +83,7 @@ struct Counters {
     std::uint64_t filter_blocks, filter_dropped, filter_abandoned, filter_batches;  // race colour filter: blocks drawn as one lookup, GS sprites left out, blocks given up, GL draws
     std::uint64_t filter_cluts;  // race colour filter: strip CLUT loads not done (filter_skips_clut)
     std::uint64_t zswap, alpha_index;  // draws sampling a target in place: Z/colour swapped, PSMT8H alpha indices
+    std::uint64_t depth_on, fb_switches, fb_switch_px;  // lends that turned depth on; draws into another framebuffer than the last, and its pixels
 } g_count{};
 
 void warn(const char *what) {
@@ -504,12 +505,27 @@ constexpr std::size_t kTextureEntries = PS2_TEXTURE_ENTRIES;
 // target that lost its slot starts with cleared depth when it gets one again; its pixels stay.
 // Every GXM render target that may exist, deleted ones included, is counted against
 // kRenderTargets (vitaGL itself plans on 47 for framebuffers); past that a draw is skipped.
+// depth_on: this lend has a depth buffer. Each GXM scene on the Vita (one per switch of
+// framebuffer) loads and stores a framebuffer's depth and stencil whole, 5 bytes a pixel
+// against 4 for the colour, and most of GT4's targets (effect buffers, the menus) never test
+// or write depth. A lend starts without one (vitaGL patch: no depth surface in the scene)
+// and gets it, cleared, at its first pass that needs it (depth_on()). PS2_DEPTH_ALWAYS=1: as
+// before, every lend with depth from the start.
 struct Slot {
     GLuint fbo = 0, depth = 0;
     std::uint32_t w = 0, h = 0;
     const Target *owner = nullptr;
     std::uint64_t used = 0;
+    bool depth_on = true;
 };
+bool depth_always() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_DEPTH_ALWAYS");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+GLuint g_last_fbo = 0;  // the framebuffer the last draw or page move went to (fb_switches)
 std::vector<Slot> g_slots;
 constexpr std::size_t kRenderTargets = 40, kSlots = 32;
 // Framebuffers deleted or resized during each of the last presented frames.
@@ -1622,6 +1638,36 @@ std::uint32_t texture_rows(std::uint32_t height) {
     return rows;
 }
 
+// Nothing in the renderer uses stencil: on the Vita the depth buffer is DF32M alone (vitaGL
+// adds 1 byte of stencil a pixel for a format with stencil, loaded and stored with it).
+#ifdef __vita__
+constexpr GLenum kDepthFormat = GL_DEPTH_COMPONENT24;
+#else
+constexpr GLenum kDepthFormat = GL_DEPTH24_STENCIL8;
+#endif
+
+void clear_depth() {
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+    glClearDepthf(0.0f);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    g_gpu_busy = true;
+}
+
+// t's lend gets its depth buffer, cleared as a lend's depth always started (its framebuffer
+// must be bound; the caller sets the scissor again).
+void depth_on(Target &t) {
+    if (t.slot < 0) return;
+    Slot &l = g_slots[t.slot];
+    if (l.depth_on) return;
+    l.depth_on = true;
+#ifdef __vita__
+    vglSetFramebufferDepthOff(l.fbo, GL_FALSE);
+#endif
+    clear_depth();
+    ++g_count.depth_on;
+}
+
 // The framebuffer target t draws through, 0 if no render target can be had right now.
 GLuint target_fbo(Target &t) {
     const Timed timed(g_us.fbo, "framebuffer setup");
@@ -1646,12 +1692,14 @@ GLuint target_fbo(Target &t) {
         l.h = t.ah;
         glGenRenderbuffers(1, &l.depth);
         glBindRenderbuffer(GL_RENDERBUFFER, l.depth);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(l.w), static_cast<GLsizei>(l.h));
+        glRenderbufferStorage(GL_RENDERBUFFER, kDepthFormat, static_cast<GLsizei>(l.w), static_cast<GLsizei>(l.h));
         glGenFramebuffers(1, &l.fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, l.fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, l.depth);
+#ifndef __vita__
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, l.depth);
+#endif
         const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         if (status != GL_FRAMEBUFFER_COMPLETE) {
             std::fprintf(stderr, "[hw] framebuffer %ux%u incomplete (%04X)\n", l.w, l.h, status);
@@ -1669,7 +1717,7 @@ GLuint target_fbo(Target &t) {
         g_slots[pick].w = t.w;  // vitaGL replaces the render target of a resized framebuffer
         g_slots[pick].h = t.ah;
         glBindRenderbuffer(GL_RENDERBUFFER, g_slots[pick].depth);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
+        glRenderbufferStorage(GL_RENDERBUFFER, kDepthFormat, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
         ++g_deleted[g_deleted_at];
         ++g_resized;
     }
@@ -1684,12 +1732,16 @@ GLuint target_fbo(Target &t) {
     ++g_lent;
     glBindFramebuffer(GL_FRAMEBUFFER, l.fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
-    // Depth starts cleared, as for a new target.
-    glDisable(GL_SCISSOR_TEST);
-    glDepthMask(GL_TRUE);
-    glClearDepthf(0.0f);
-    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-    g_gpu_busy = true;
+    // Depth starts cleared, as for a new target: now, or at the first pass that needs it.
+    if (depth_always()) {
+        l.depth_on = true;
+        clear_depth();
+    } else {
+        l.depth_on = false;
+#ifdef __vita__
+        vglSetFramebufferDepthOff(l.fbo, GL_TRUE);
+#endif
+    }
     return l.fbo;
 }
 
@@ -1815,6 +1867,11 @@ void move_pages(Target &o, Target &t, Pages shared) {
     if (!moved) return;
     if (g_read_copy.of == &t) g_read_copy.of = nullptr;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    if (fbo != g_last_fbo) {
+        g_last_fbo = fbo;
+        ++g_count.fb_switches;
+        g_count.fb_switch_px += static_cast<std::uint64_t>(t.w) * t.ah;
+    }
     glViewport(0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -2709,7 +2766,17 @@ void run(Batch &b) {
         return;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    if (fbo != g_last_fbo) {
+        g_last_fbo = fbo;
+        ++g_count.fb_switches;
+        g_count.fb_switch_px += static_cast<std::uint64_t>(t->w) * t->ah;
+    }
     glViewport(0, 0, static_cast<GLsizei>(t->w), static_cast<GLsizei>(t->ah));
+    for (const Pass &p : passes)
+        if (p.depth_write || (p.depth_test && p.depth_func != GL_ALWAYS)) {
+            depth_on(*t);
+            break;
+        }
     glEnable(GL_SCISSOR_TEST);
     glScissor(sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1);
 
@@ -3845,6 +3912,16 @@ void stats() {
         skipped_shown = g_count.write_skipped;
         moved_shown = g_count.moved_pages;
         batches_shown = g_count.moved_batches;
+    }
+    {
+        static std::uint64_t switches = 0, px = 0, on = 0, lent = 0;
+        if (g_count.fb_switches != switches)
+            std::fprintf(stderr, "[hw] since last: draws into another framebuffer than the last: %llu (%.1f Mpx of target each time summed); lends %llu, "
+                                 "of which given depth: %llu%s\n",
+                         static_cast<unsigned long long>(g_count.fb_switches - switches), static_cast<double>(g_count.fb_switch_px - px) / 1e6,
+                         static_cast<unsigned long long>(g_lent - lent), static_cast<unsigned long long>(g_count.depth_on - on),
+                         depth_always() ? " (PS2_DEPTH_ALWAYS: all)" : "");
+        switches = g_count.fb_switches, px = g_count.fb_switch_px, on = g_count.depth_on, lent = g_lent;
     }
     {
         static std::uint64_t writes = 0, blocks = 0, sent = 0, reads = 0;

@@ -1868,3 +1868,37 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
   against the translated code for registers, stores and budget.
 - Logging: CPU writes that read a target back, page hand-offs between targets, and texture
   downloads by texture, each with where they came from.
+
+### Hardware test 40 (2026-11-22)
+
+- No new picture faults. The foggy showroom car (it fades in) and the cyan grid before the
+  race were the same in test 39.
+- Speed about the same:
+  - menus 7–17 fps;
+  - showroom about 1 fps;
+  - race 1.5–1.6 fps.
+- **Showroom:** CPU-write downloads went from about 938 to 0 per 30 s, but the time moved:
+  - uploads 10.6 s for 10.6 Mpx;
+  - GPU waits 11 s;
+  - target copies 11 s.
+- **Race:** the DATE copies are gone (0 copies). Target copies are still 44% of the render
+  thread. All of it is page hand-offs between the effect buffers (bp 12576/11936 bw 5 h 128
+  ↔ 12224 bw 5 and 9984 bw 10): 348 batches cost 7.2 s, about 20 ms each. Test 39's DATE
+  copies cost the same per copy. So the cost is the switch of framebuffer, a GXM scene, not
+  the pixels.
+- With `STORE_DEPTH_STENCIL`, vitaGL gives every framebuffer a hidden DF32M + S8 surface and
+  loads and stores it whole on every scene: 5 bytes a pixel against the colour's 4.
+
+### Changes for test 41 (2026-11-22; checked on the PC)
+
+- **Depth on demand** (hw.cpp `Slot::depth_on`, `depth_on()`;
+  tools/vitagl-depth-off.patch `vglSetFramebufferDepthOff`):
+  - A lent framebuffer begins its scenes without a depth surface.
+  - It gets one, cleared to 0 as a lend always started, at its first pass that writes depth
+    or tests it with anything but ALWAYS.
+  - On the PC, 10–20% of lends ever needed depth.
+  - The depth renderbuffer on the Vita has no stencil (nothing uses it).
+  - Showroom (44) and race (17) frames are identical on the PC.
+  - `PS2_DEPTH_ALWAYS=1` brings back the old behaviour.
+- Logging: draws into another framebuffer than the last (each a GXM scene on the Vita) with
+  the target pixels summed, and lends that were given depth.

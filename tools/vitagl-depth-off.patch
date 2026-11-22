@@ -1,0 +1,79 @@
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index bbb9d0a..0e1de3e 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -254,6 +254,7 @@ inline __attribute__((always_inline)) void glGenFramebuffers(GLsizei n, GLuint *
+ #endif
+ 			framebuffers[i].depthbuffer_state = DEPTHBUFFER_MISSING;
+ 			framebuffers[i].depthbuffer_ptr = NULL;
++			framebuffers[i].depth_off = GL_FALSE;
+ 			framebuffers[i].target = NULL;
+ 			framebuffers[i].tex = NULL;
+ 		}
+@@ -1021,6 +1022,20 @@ void glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint
+ 
+ /* vgl* */
+ 
++// GT4Vita: scenes on framebuffer id begin without a depth/stencil surface while off is true,
++// so nothing of depth is loaded or stored (built with STORE_DEPTH_STENCIL, every scene loads
++// and stores the whole depth and stencil otherwise). Depth is undefined after switching back.
++void vglSetFramebufferDepthOff(GLuint id, GLboolean off) {
++	THREAD_SAFE()
++
++	framebuffer *fb = (framebuffer *)id;
++	if (!fb || fb->depth_off == off)
++		return;
++	fb->depth_off = off;
++	if (fb == active_write_fb || fb == in_use_framebuffer)
++		dirty_framebuffer = GL_TRUE;
++}
++
+ void vglTexImageDepthBuffer(GLenum target) {
+ 	THREAD_SAFE()
+ 
+diff --git a/source/gxm.c b/source/gxm.c
+index 2ebf88c..73e3234 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -653,7 +653,7 @@ void scene_reset(void) {
+ 			}
+ 			
+ 			// If the depthbuffer is dirty, we re-gen it
+-			if (!(active_write_fb->depthbuffer_state & DEPTHBUFFER_READY)) {
++			if (!active_write_fb->depth_off && !(active_write_fb->depthbuffer_state & DEPTHBUFFER_READY)) {
+ 				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL, VGL_FRAMEBUFFER_MSAA(active_write_fb));
+ 				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
+ 				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
+@@ -696,7 +696,7 @@ void scene_reset(void) {
+ #endif
+ 					NULL, NULL, NULL,
+ 					&active_write_fb->colorbuffer,
+-					active_write_fb->depthbuffer_ptr);
++					active_write_fb->depth_off ? NULL : active_write_fb->depthbuffer_ptr);
+ #ifdef LOG_ERRORS
+ 			if (r)
+ 				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on framebuffer 0x%08X.\n", __FILE__, __LINE__, get_gxm_error_literal(r), active_write_fb);
+diff --git a/source/shared.h b/source/shared.h
+index b7984b0..4a4a802 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -602,6 +602,7 @@ typedef struct {
+ 	SceGxmColorSurface colorbuffer;
+ 	SceGxmDepthStencilSurface depthbuffer;
+ 	SceGxmDepthStencilSurface *depthbuffer_ptr;
++	GLboolean depth_off; // GT4Vita: scenes on it begin without a depth/stencil surface
+ 	SceGxmTextureFormat format;
+ 	int width;
+ 	int height;
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index ddc7a53..01f3317 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1323,6 +1323,7 @@ GLboolean vglSwapResolution(int width, int height);
+ 
+ // Loads the depth buffer of the currently bound renderbuffer into the currently bound GL texture.
+ void vglTexImageDepthBuffer(GLenum target);
++void vglSetFramebufferDepthOff(GLuint id, GLboolean off); // GT4Vita patch
+ 
+ // Makes vitaGL use cached memory instead of uncached memory for its internal memory pools. Must be called before vglInit*.
+ void vglUseCachedMem(GLboolean use);
