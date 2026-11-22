@@ -1,4 +1,4 @@
-# Guest functions of GT4 (SCUS-97328) that start with a call to ps2::native_call
+# Guest functions (or loop heads) of GT4 (SCUS-97328) that start with a call to ps2::native_call
 # (runtime/src/natives.cpp; tools/build.sh passes this file to eerecomp --natives).
 # Hex addresses; '#' starts a comment. A native_call that does not know an address declines.
 563e10  # libmpeg: residual add/clamp of one macroblock (after an IPU BDEC)
@@ -18,3 +18,5 @@
 563868  # libmpeg bit reader (IPU), see natives.cpp
 568568  # libmpeg bit reader (IPU), see natives.cpp
 563f98  # libmpeg: the whole slice decoder (macroblocks, motion vectors, IPU BDEC, prediction), see natives.cpp
+5733e8  # inflate: the loop head of 0x00573360 (one deflate block's codes), see natives.cpp
+3271d0  # MSymbolMap::getSymbolName: the loop head of its linear search by id, see natives.cpp

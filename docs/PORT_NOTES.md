@@ -1818,3 +1818,53 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
 
 - Fetch variants unsigned char4 floor(x × 255 + 0.5) and unsigned char4 x × 255.
 
+
+### Hardware test 39 (2026-11-22)
+
+- **Fetch works on the Vita** with the unsigned char4 floor(x × 255 + 0.5) variant (the probe
+  reads back exactly). GL blending is not applied to a `__nativecolor` shader, though: the
+  probe's blend test ("alpha 100 twice") gave 1 1 1 1, so `g_fetch.blend` is false and DATE
+  draws still used copies.
+- Race about 1.7 fps: the emulation thread waited on the render thread 79% of the time. On
+  the render thread, target copies took 38% (mostly the DATE copies) and GPU waits 25%.
+- Showroom, per 30 s: about 938 CPU-write downloads (8 s); 622 copies and 294 page-move
+  batches (6–14 s); GPU waits 7–10 s; uploads 3 s.
+- Menus: the IOP took 18–24% of the emulation thread (LIBPDI 0xC9100/0xC8F00, SIO2D 0x4C800,
+  stubs 0x1000, MCMAN 0x24C00).
+
+### Changes for test 40 (2026-11-22; checked on the PC)
+
+- **DATE through fetch** (hw.cpp): with fetch on and no GL blending, DATE draws take the
+  fetch path: blend, destination alpha test and channel masks are all done in the shader, so
+  their copies go. PC check with `PS2_FETCH_NO_BLEND=1`: 12 of 17 race frames differ by at
+  most 2–4 per channel (one 14-pixel highlight by 55): the shader blends as the GS does,
+  where GL rounded.
+- **Fresh blocks** (hw.cpp, `g_fresh`; `PS2_NO_FRESH=1` turns them off): a CPU write of
+  whole 8 × 8 blocks over pages a 24/32-bit colour or Z target has drawn on no longer reads
+  the target back first. Its blocks are marked fresh (RAM newer than GL), sent to GL before
+  the target is next used, kept across downloads, and reads they cover need no download.
+  `pixel_address()` (gs.cpp) finds the exact blocks a small texture lies in. Showroom on the
+  PC: CPU-write downloads 11,148 → 1,640; texture downloads 3,996 → 3,231 (21.6 → 17.1 s);
+  all 44 sampled frames identical to before.
+- **No downloads under in-place textures:** targets that lie under a texture's declared span
+  while the texture is sampled in place from another target are no longer downloaded
+  (20,960 skipped in the showroom run).
+- **vitaGL glFinish fix** (tools/vitagl-finish.patch, as upstream vitaGL 74c5a4a,
+  2026-11-16, LGPL-3.0): glFinish ends the scene and waits instead of beginning an empty scene
+  on the bound framebuffer, which loaded and stored a whole target on every GPU wait. Not
+  taken: the rest of vitaGL master (45 files), HAVE_GC_ON_FINISH, READBACKS_SPEEDHACK,
+  DEPTH_STENCIL_HACK.
+- **IOP** (iop/cdvd.cpp, cdvdfsv.cpp, kernel.cpp/.hpp): the hot spans are where IOP threads
+  wait (the sampler sees the pc they stopped at), not busy loops. The time underneath was
+  host work: sectors copied into IOP RAM a byte at a time, std::map lookups in `current()` and
+  `best_ready()`, and an out-of-line `switch_pending()` after every instruction. Now: direct
+  disc reads, cached thread lookups, inline check. About 36% less IOP time in the menus on
+  the PC; EE/IOP/SPU2/GS/VU hashes every 50 frames unchanged.
+- **Loop natives** (natives.cpp, natives.txt): the game's inflate loop (0x005733E8, menus
+  3–5% and loading screens up to 17% of the emulation thread in test 39) and the symbol-map
+  search (0x003271D0, 1.3–2.1%) run as natives that start at the loop head. A native runs
+  whole rounds exactly as the translated code would and hands back any round it can't do
+  exactly. They were written from the game's code, and a differential harness checked them
+  against the translated code for registers, stores and budget.
+- Logging: CPU writes that read a target back, page hand-offs between targets, and texture
+  downloads by texture, each with where they came from.

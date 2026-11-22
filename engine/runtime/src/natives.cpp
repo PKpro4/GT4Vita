@@ -34,9 +34,9 @@ std::uint8_t *host(std::uint32_t a, std::uint32_t n) {
 
 bool overlap(const std::uint8_t *a, std::size_t an, const std::uint8_t *b, std::size_t bn) { return a < b + bn && b < a + an; }
 
-enum Native { kResidual, kLuma, kChroma, kGather, kMbCopy, kBits, kStartCode, kMbAddress, kSlice, kSliceHanded, kNativeCount };
+enum Native { kResidual, kLuma, kChroma, kGather, kMbCopy, kBits, kStartCode, kMbAddress, kSlice, kSliceHanded, kInflate, kSymbolWalk, kNativeCount };
 const char *const kNativeName[kNativeCount] = {"residual add", "luma prediction", "chroma prediction", "reference gather", "macroblock copy", "bit reads (IPU)", "start code searches", "macroblock addresses", "movie slices",
-                                               "movie slices handed over mid-way"};
+                                               "movie slices handed over mid-way", "inflate loops", "symbol name walks"};
 std::atomic<std::uint64_t> g_taken[kNativeCount], g_declined[kNativeCount];
 
 // The inner loops, without branches per byte so that GCC vectorises them (NEON on the Vita).
@@ -928,6 +928,416 @@ bool decode_slice(Cpu &c, bool &handed) {
     return d.done(-1);
 }
 
+// Natives that start at a loop head instead of a function entry (eerecomp puts native_call at
+// any entry listed in natives.txt; loop heads with a preempt check are entries). Each runs
+// whole rounds of the guest loop with the same loads, stores, register values, budget and
+// preempt calls as the translated code, and stops at the loop head before a round it leaves to
+// the translated code (one that calls a function, leaves the loop, touches memory outside RAM
+// and the scratchpad, or would call preempt in the middle). Stopping is declining: the
+// translated code goes on from the loop head with the registers as it would have them there,
+// runs that round, and comes back to the native at the next one. A round runs on copies until
+// its first store or preempt call and is given up before them, so it leaves nothing behind.
+// g_rounds: the rounds of the last call (shadow_loop stops the translated run there).
+std::uint32_t g_rounds = 0;
+
+namespace loop {
+
+inline std::uint32_t lo(std::uint64_t v) { return static_cast<std::uint32_t>(v); }
+inline std::uint64_t sx(std::uint32_t v) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(v))); }
+
+// The loads of a round (RAM and scratchpad only, so a round can be given up), zero-extended.
+inline bool rd8(std::uint32_t a, std::uint64_t &v) {
+    const std::uint8_t *p = host(a, 1);
+    if (!p) return false;
+    v = *p;
+    return true;
+}
+inline bool rd16(std::uint32_t a, std::uint64_t &v) {
+    const std::uint8_t *p = host(a, 2);
+    if (!p) return false;
+    std::uint16_t x;
+    std::memcpy(&x, p, 2);
+    v = x;
+    return true;
+}
+inline bool rd32(std::uint32_t a, std::uint64_t &v) {
+    const std::uint8_t *p = host(a, 4);
+    if (!p) return false;
+    std::uint32_t x;
+    std::memcpy(&x, p, 4);
+    v = x;
+    return true;
+}
+
+}  // namespace loop
+
+// 0x005733E8, the loop head of the game's inflate (0x00573360: the codes of one deflate block,
+// inflate.c's inflate_codes with a 64-bit bit buffer; menus 3-5% and loading screens up to 17%
+// of the emulation thread in test 39, in rounds of 50-90 guest instructions plus 6 or 15 per
+// byte matched). Its registers: a3 the bit buffer, a2 the bits it holds beyond 32 (a word is
+// read when it goes negative), t0/t2 the input words and their end, t1/t4 the output and its
+// end, t5 a 32 KB window (0: none, matches copy from the output) at position t3, fp/s5 the
+// literal/length table and its mask, 0(sp)/s7 the distance table and its mask, s0 the object
+// (its vtable at 0x44: +0x10 refills the input, +0x18 takes the output). Table entries of 8
+// bytes: subtable +0, base +4, bits +6, op +7 (16 a literal, 15 the end of the block, below 15
+// extra bits, above 16 a subtable of op - 16 bits). A round is one literal, one match or the
+// end code; the end code runs the function's return (the stores to the object, the saved
+// registers, jr ra) as the translated code does. Left to the translated code: rounds that would
+// refill (t0 == t2 when a word is needed) or flush (t1 reaching t4), match lengths 0 (the
+// guest's copy loops would run 2^32 times) or above 258, and preempt in a code's subtables. The
+// buffer-to-buffer use (0x00574B18: input and output ends at start - 1, no window) never calls
+// either, so whole blocks run here. Exact: every register (temporaries included), store and
+// budget charge is the translated code's, checked by shadow_loop.
+bool inflate_codes(Cpu &c) {
+    using namespace loop;
+    // The guest registers in locals (named as in the disassembly); the loop leaves the others.
+    std::uint64_t v0 = c.r[2].d[0], v1 = c.r[3].d[0], a0 = c.r[4].d[0], a1 = c.r[5].d[0], a2 = c.r[6].d[0], a3 = c.r[7].d[0], t0 = c.r[8].d[0], t1 = c.r[9].d[0],
+                  t3 = c.r[11].d[0], s1 = c.r[17].d[0], s2 = c.r[18].d[0], s3 = c.r[19].d[0], s4 = c.r[20].d[0];
+    const std::uint64_t t2 = c.r[10].d[0], t4 = c.r[12].d[0], t5 = c.r[13].d[0], s0 = c.r[16].d[0], s5 = c.r[21].d[0], s6 = c.r[22].d[0], s7 = c.r[23].d[0],
+                        fp = c.r[30].d[0];
+    const std::uint32_t sp = c.r[29].w[0];
+    std::int32_t b = c.budget;
+    g_rounds = 0;
+    // What a round writes, kept to give it up.
+    std::uint64_t k_v0 = v0, k_v1 = v1, k_a0 = a0, k_a1 = a1, k_a2 = a2, k_a3 = a3, k_t0 = t0, k_t1 = t1, k_t3 = t3, k_s1 = s1, k_s2 = s2, k_s3 = s3, k_s4 = s4;
+    std::int32_t k_b = b;
+    const auto store = [&]() __attribute__((always_inline)) {
+        c.r[2].d[0] = v0, c.r[3].d[0] = v1, c.r[4].d[0] = a0, c.r[5].d[0] = a1, c.r[6].d[0] = a2, c.r[7].d[0] = a3, c.r[8].d[0] = t0, c.r[9].d[0] = t1;
+        c.r[11].d[0] = t3, c.r[17].d[0] = s1, c.r[18].d[0] = s2, c.r[19].d[0] = s3, c.r[20].d[0] = s4;
+        c.budget = b;
+    };
+    const auto give_up = [&]() __attribute__((noinline, cold)) {
+        v0 = k_v0, v1 = k_v1, a0 = k_a0, a1 = k_a1, a2 = k_a2, a3 = k_a3, t0 = k_t0, t1 = k_t1, t3 = k_t3, s1 = k_s1, s2 = k_s2, s3 = k_s3, s4 = k_s4, b = k_b;
+        store();
+        return false;
+    };
+    // Bits run out (a2 < 0): the next input word, or false where the guest calls the refill.
+    const auto need = [&]() __attribute__((always_inline)) {
+        b -= 2;
+        a2 = sx(lo(a2) + 32u);
+        if (t0 == t2 || !rd32(lo(t0), v0)) return false;
+        t0 = sx(lo(t0) + 4u);
+        v0 <<= a2 & 63u;
+        a3 |= v0;
+        b -= 4;
+        return true;
+    };
+    // A table entry at s1 + 8 * v1: v1 its bits, s2 its op; the bits leave the buffer.
+    const auto entry = [&]() __attribute__((always_inline)) {
+        v0 = sx(lo(v1) << 3);
+        s1 = sx(lo(s1) + lo(v0));
+        if (!rd8(lo(s1) + 6u, v1) || !rd8(lo(s1) + 7u, s2)) return false;
+        a2 = sx(lo(a2) - lo(v1));
+        b -= 7;
+        a3 >>= v1 & 63u;
+        return static_cast<std::int64_t>(a2) >= 0 || need();
+    };
+    std::uint64_t v;
+    for (;;) {
+        k_v0 = v0, k_v1 = v1, k_a0 = a0, k_a1 = a1, k_a2 = a2, k_a3 = a3, k_t0 = t0, k_t1 = t1, k_t3 = t3, k_s1 = s1, k_s2 = s2, k_s3 = s3, k_s4 = s4, k_b = b;
+        // 0x005733E8: the literal/length code (0x00573418, subtables 0x00573400)
+        v0 = sx(lo(a3));
+        s1 = fp;
+        b -= 5;
+        v1 = s5 & v0;
+        for (;;) {
+            if (!entry()) return give_up();
+            v0 = s2 < 17u;  // 0x005734A0
+            b -= 3;
+            v1 = sx(lo(s2) - 16u);
+            if (v0 != 0) break;
+            if (b < 0) return give_up();  // preempt
+            v1 = sx(lo(s6) << (v1 & 31u));
+            v0 = sx(lo(a3));
+            v1 = sx(lo(v1) - 1u);
+            if (!rd32(lo(s1), v)) return give_up();
+            s1 = sx(lo(v));
+            v1 &= v0;
+            b -= 6;
+        }
+        v0 = sx(16u);
+        if (!rd16(lo(s1) + 4u, s3)) return give_up();
+        b -= 4;
+        v1 = sx(lo(s6) << (s2 & 31u));
+        if (s2 == v0) {
+            // 0x005734BC: a literal, into the window too (0x005734C8); the flush (0x005734E0)
+            // when t1 reaches t4
+            if (sx(lo(t1) + 1u) == t4) return give_up();
+            std::uint8_t *const out = host(lo(t1), 1);
+            std::uint8_t *const win = t5 != 0 ? host(lo(t5) + lo(t3), 1) : nullptr;
+            if (!out || (t5 != 0 && !win)) return give_up();
+            *out = static_cast<std::uint8_t>(s3);
+            b -= 3;
+            t1 = sx(lo(t1) + 1u);
+            if (t5 != 0) {
+                v0 = sx(lo(t5) + lo(t3));
+                v1 = sx(lo(t3) + 1u);
+                *win = static_cast<std::uint8_t>(s3);
+                t3 = v1 & 32767u;
+                b -= 4;
+            }
+            b -= 2;
+        } else {
+            // 0x00573538
+            v0 = sx(15u);
+            b -= 3;
+            v1 = sx(lo(v1) - 1u);
+            if (s2 == v0) {
+                // 0x00573848: the end of the block, and the function's return
+                store();
+                const std::uint32_t obj = lo(s0);
+                st32(obj + 36u, lo(t4));
+                st64(obj, a3);
+                st32(obj + 8u, lo(a2));
+                st32(obj + 12u, lo(t0));
+                st32(obj + 16u, lo(t2));
+                st32(obj + 24u, lo(t3));
+                st32(obj + 32u, lo(t1));
+                c.r[17].d[0] = ld64(sp + 24u);
+                c.r[16].d[0] = ld64(sp + 16u);
+                c.r[18].d[0] = ld64(sp + 32u);
+                c.r[19].d[0] = ld64(sp + 40u);
+                c.r[20].d[0] = ld64(sp + 48u);
+                c.r[21].d[0] = ld64(sp + 56u);
+                c.r[22].d[0] = ld64(sp + 64u);
+                c.r[23].d[0] = ld64(sp + 72u);
+                c.r[30].d[0] = ld64(sp + 80u);
+                c.r[31].d[0] = ld64(sp + 88u);
+                c.budget = b - 19;
+                s32(c.r[29], sp + 96u);
+                ++g_rounds;
+                return true;
+            }
+            // the length's extra bits
+            v0 = sx(lo(a3));
+            a3 >>= s2 & 63u;
+            v0 = v1 & v0;
+            a2 = sx(lo(a2) - lo(s2));
+            b -= 7;
+            s3 = sx(lo(s3) + lo(v0));
+            if (static_cast<std::int64_t>(a2) < 0 && !need()) return give_up();
+            // 0x005735CC: the distance code (0x00573600, subtables 0x005735E8)
+            v0 = sx(lo(a3));
+            if (!rd32(lo(sp), v)) return give_up();
+            s1 = sx(lo(v));
+            v1 = s7 & v0;
+            b -= 6;
+            s4 = sx(1u);
+            for (;;) {
+                if (!entry()) return give_up();
+                v0 = s2 < 17u;  // 0x00573688
+                b -= 3;
+                v1 = sx(lo(s2) - 16u);
+                if (v0 != 0) break;
+                if (b < 0) return give_up();  // preempt
+                v1 = sx(lo(s4) << (v1 & 31u));
+                v0 = sx(lo(a3));
+                v1 = sx(lo(v1) - 1u);
+                if (!rd32(lo(s1), v)) return give_up();
+                s1 = sx(lo(v));
+                v1 &= v0;
+                b -= 6;
+            }
+            // its extra bits
+            v0 = sx(lo(s6) << (s2 & 31u));
+            v1 = sx(lo(a3));
+            if (!rd16(lo(s1) + 4u, a0)) return give_up();
+            v0 = sx(lo(v0) - 1u);
+            v1 &= v0;
+            a2 = sx(lo(a2) - lo(s2));
+            s1 = sx(lo(a0) + lo(v1));
+            b -= 10;
+            a3 >>= s2 & 63u;
+            if (static_cast<std::int64_t>(a2) < 0 && !need()) return give_up();
+            // 0x00573728: s3 bytes from s1 back; the flush (0x005737E0, 0x00573760) when t1
+            // reaches t4
+            b -= 2;
+            const std::uint32_t n = lo(s3);
+            if (n == 0 || n > 258u || (t4 == sx(lo(t4)) && lo(t4) - lo(t1) - 1u < n)) return give_up();
+            std::uint8_t *const out = host(lo(t1), n);
+            if (!out) return give_up();
+            if (t5 == 0) {
+                // 0x005737C8: from the output, byte by byte (the copy may overlap)
+                s1 = sx(lo(t1) - lo(s1));
+                const std::uint8_t *const from = host(lo(s1), n);
+                if (!from) return give_up();
+                const std::uint32_t out0 = lo(t1), from0 = lo(s1);
+                s2 = sx(from0 + n);
+                v0 = from[0];
+                b -= 2;
+                for (std::uint32_t k = 1;; ++k) {
+                    out[k - 1] = static_cast<std::uint8_t>(v0);  // 0x005737D0
+                    b -= 6;
+                    if (k == n) break;
+                    v0 = from[k];
+                    if (b < 0) {  // 0x00573834
+                        t1 = sx(out0 + k);
+                        s1 = sx(from0 + k);
+                        store();
+                        if (preempt(c)) return resume_at(c, 0x005737D0u | kUnwind);
+                        b = c.budget;
+                    }
+                }
+                t1 = sx(out0 + n);
+                s1 = sx(from0 + n);
+                b -= 2;
+            } else {
+                // 0x00573730: from the window, into it too
+                v0 = sx(lo(t3) - lo(s1));
+                b -= 2;
+                std::uint8_t *const win = host(lo(t5), 0x8000u);
+                if (!win || lo(t3) >= 0x8000u) return give_up();
+                for (std::uint32_t k = 0;;) {
+                    a1 = sx(lo(t5) + lo(t3));  // 0x00573738
+                    v0 &= 32767u;
+                    a0 = sx(lo(t3) + 1u);
+                    v0 = sx(lo(t5) + lo(v0));
+                    t3 = a0 & 32767u;
+                    v1 = win[lo(v0) - lo(t5)];
+                    out[k++] = static_cast<std::uint8_t>(v1);
+                    t1 = sx(lo(t1) + 1u);
+                    b -= 10;
+                    win[lo(a1) - lo(t5)] = static_cast<std::uint8_t>(v1);
+                    s3 = sx(lo(s3) - 1u);  // 0x005737B4
+                    b -= 3;
+                    v0 = sx(lo(t3) - lo(s1));
+                    if (s3 == 0) break;
+                    if (b < 0) {
+                        store();
+                        if (preempt(c)) return resume_at(c, 0x00573738u | kUnwind);
+                        b = c.budget;
+                    }
+                }
+                b -= 2;
+            }
+        }
+        ++g_rounds;  // back to 0x005733E8
+        if (b < 0) {
+            store();
+            if (preempt(c)) return resume_at(c, 0x005733E8u | kUnwind);
+            b = c.budget;
+        }
+    }
+}
+
+// 0x003271D0, the loop head of MSymbolMap::getSymbolName (0x00327178, through HSymID::GetName
+// 0x003166D8; 1.3-2.1% of the emulation thread in the menus of test 39): a linear search of the
+// symbol map (map<String, int>, SGI STL) for the id in s0. 0(sp) is the iterator, 0(a3) its end
+// (the header), 0(a2) the node before, 0(t0) a copy of that; nodes: parent +4, left +8, right
+// +12, the id +20. A round is one ++iterator (_Rb_tree_increment) and the compare, about 25
+// guest instructions. The round that leaves the loop (the end, or the id found) and rounds that
+// would call preempt inside the increment are the translated code's. Exact like inflate_codes
+// (v0, v1, a0, a1, the three stack words and the budget as the translated code leaves them).
+bool symbol_walk(Cpu &c) {
+    using namespace loop;
+    g_rounds = 0;
+    std::uint64_t r2 = c.r[2].d[0], r3 = c.r[3].d[0], r4 = c.r[4].d[0], r5 = c.r[5].d[0];
+    const std::uint64_t a2 = c.r[6].d[0], a3 = c.r[7].d[0], t0 = c.r[8].d[0], id = c.r[16].d[0], sp = c.r[29].d[0];
+    std::uint8_t *const at_sp = host(lo(sp), 4), *const at_a2 = host(lo(a2), 4), *const at_t0 = host(lo(t0), 4);
+    if (!at_sp || !at_a2 || !at_t0) return false;
+    const auto word = [](const std::uint8_t *p) {
+        std::uint32_t x;
+        std::memcpy(&x, p, 4);
+        return x;
+    };
+    const auto put = [](std::uint8_t *p, std::uint32_t x) { std::memcpy(p, &x, 4); };
+    std::int32_t b = c.budget;
+    const auto store = [&] {
+        c.r[2].d[0] = r2, c.r[3].d[0] = r3, c.r[4].d[0] = r4, c.r[5].d[0] = r5;
+        c.budget = b;
+    };
+    std::uint64_t v;
+    for (;;) {
+        const std::uint64_t k2 = r2, k3 = r3, k4 = r4, k5 = r5;
+        const std::int32_t kb = b;
+        const std::uint32_t w_sp = word(at_sp), w_a2 = word(at_a2), w_t0 = word(at_t0);
+        const auto give_up = [&] {
+            put(at_t0, w_t0), put(at_a2, w_a2), put(at_sp, w_sp);
+            r2 = k2, r3 = k3, r4 = k4, r5 = k5, b = kb;
+            store();
+            return false;
+        };
+        // 0x003271D0
+        if (!rd32(word(at_sp) + 12u, v)) return give_up();
+        r2 = sx(lo(v));
+        b -= 4;
+        r5 = sp;
+        if (r2 != 0) {
+            // the right child, then down its left links (0x003271F8)
+            r3 = r2;
+            put(at_sp, lo(r3));
+            if (!rd32(lo(r3) + 8u, v)) return give_up();
+            r2 = sx(lo(v));
+            b -= 5;
+            if (r2 != 0) {
+                r2 = sx(word(at_sp));
+                b -= 1;
+                for (;;) {
+                    if (!rd32(lo(r2) + 8u, v)) return give_up();
+                    r3 = sx(lo(v));
+                    put(at_sp, lo(r3));
+                    if (!rd32(lo(r3) + 8u, v)) return give_up();
+                    r2 = sx(lo(v));
+                    b -= 7;
+                    if (r2 == 0) break;
+                    r2 = sx(word(at_sp));
+                    if (b < 0) return give_up();  // preempt
+                }
+                b -= 2;
+            }
+            r2 = sx(word(at_a2));
+        } else {
+            // 0x00327220: up the parent links while coming from the right (0x00327238)
+            r4 = sx(word(at_sp));
+            if (!rd32(lo(r4) + 4u, v)) return give_up();
+            r3 = sx(lo(v));
+            if (!rd32(lo(r3) + 12u, v)) return give_up();
+            r2 = sx(lo(v));
+            b -= 5;
+            if (r4 == r2) {
+                put(at_sp, lo(r3));
+                b -= 1;
+                for (;;) {
+                    r4 = r3;
+                    if (!rd32(lo(r3) + 4u, v)) return give_up();
+                    r3 = sx(lo(v));
+                    if (!rd32(lo(r3) + 12u, v)) return give_up();
+                    r2 = sx(lo(v));
+                    b -= 7;
+                    if (r4 != r2) break;
+                    put(at_sp, lo(r3));
+                    if (b < 0) return give_up();  // preempt
+                }
+                b -= 1;
+            }
+            if (!rd32(lo(r4) + 12u, v)) return give_up();
+            r2 = sx(lo(v));
+            b -= 2;  // 0x00327258
+            if (r2 != r3) put(at_sp, lo(r3));
+            r2 = sx(word(at_a2));
+            b -= 1;
+        }
+        // 0x00327264
+        put(at_t0, lo(r2));
+        r3 = sx(word(at_sp));
+        if (!rd32(lo(a3), v)) return give_up();
+        r2 = sx(lo(v));
+        b -= 5;
+        if (r3 == r2) return give_up();  // the end: the loop is left
+        if (!rd32(lo(r3) + 20u, v)) return give_up();
+        r2 = sx(lo(v));
+        b -= 3;
+        if (r2 == id) return give_up();  // found: the loop is left
+        put(at_a2, lo(r3));
+        ++g_rounds;
+        if (b < 0) {
+            store();
+            if (preempt(c)) return resume_at(c, 0x003271D0u | kUnwind);
+            b = c.budget;
+        }
+    }
+}
+
 bool leaf(Cpu &c, void (*body)(Cpu &)) {
     if (!ipu_ready()) return false;
     body(c);
@@ -968,6 +1378,16 @@ bool call_native(Cpu &c, std::uint32_t pc) {
         const bool taken = decode_slice(c, handed);
         if (handed) g_taken[kSliceHanded].fetch_add(1, std::memory_order_relaxed);
         return run(kSlice, taken);
+    }
+    case 0x005733E8u: {
+        const bool done = inflate_codes(c);
+        run(kInflate, g_rounds != 0);
+        return done;
+    }
+    case 0x003271D0u: {
+        const bool done = symbol_walk(c);
+        run(kSymbolWalk, g_rounds != 0);
+        return done;
     }
     default: return false;
     }
@@ -1071,6 +1491,96 @@ bool shadow_slice(Cpu &c, std::uint32_t pc) {
     return true;
 }
 
+// The loop natives (0x005733E8, 0x003271D0): as shadow_slice, the budget out of play (so neither
+// run calls preempt and the native gives no round up for it), but everything else compared:
+// all registers, the budget used, all memory. The saved ra of the function (ra_slot above sp)
+// is the sentinel in both runs. The native stops at the loop head after g_rounds rounds or runs
+// to the function's return (inflate's end of block); the translated run is stopped at the same
+// place: native_call counts its visits of the loop head while g_in_shadow and returns there to
+// the sentinel. Then the run goes on from the translated state: at the loop head (declined) or
+// after the return.
+struct ShadowStop {
+    std::uint32_t pc = 0, rounds = 0, visits = 0;
+} g_shadow_stop;
+
+bool shadow_stop(Cpu &c, std::uint32_t pc) {
+    if (pc != g_shadow_stop.pc || g_shadow_stop.visits++ != g_shadow_stop.rounds) return false;
+    c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);
+    return true;
+}
+
+std::uint64_t g_loop_budget[2], g_loop_checks = 0;
+
+bool shadow_loop(Cpu &c, std::uint32_t pc, std::uint32_t ra_slot) {
+    constexpr std::int32_t kLarge = 1 << 30;
+    const std::int32_t budget = c.budget;
+    const std::uint64_t ra = c.r[31].d[0];
+    const std::uint32_t sp = c.r[29].w[0], pc_before = c.pc;
+    std::uint8_t *const slot = host(sp + ra_slot, 8);
+    if (!slot) return call_native(c, pc);
+    std::uint64_t saved;
+    std::memcpy(&saved, slot, 8);
+    const std::uint64_t sentinel = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(kHandlerReturn)));
+    std::memcpy(slot, &sentinel, 8);
+    c.budget = kLarge;
+    const std::vector<std::uint8_t> before = snapshot_state();
+    const bool done = call_native(c, pc);
+    const std::uint32_t rounds = g_rounds;
+    if ((done && c.r[31].w[0] != kHandlerReturn) || (!done && rounds == 0)) {  // handed over, or declined at once
+        if (done) {
+            restore_state(before);
+            ++g_shadow_handed;
+        }
+        std::memcpy(slot, &saved, 8);
+        c.budget = budget;
+        c.r[31].d[0] = ra;
+        return done ? call_native(c, pc) : false;
+    }
+    const std::int32_t native_used = kLarge - c.budget;
+    c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);
+    c.pc = kHandlerReturn;
+    const std::vector<std::uint8_t> native = snapshot_state();
+    restore_state(before);
+    g_shadow_stop = {pc, done ? ~0u : rounds, 0};
+    g_in_shadow = true;
+    c.pc = pc;
+    while (c.pc != kHandlerReturn) {
+        c.pc &= ~kUnwind;
+        dispatch(c, 0, 0);
+    }
+    g_in_shadow = false;
+    g_shadow_stop = {};
+    const std::int32_t translated_used = kLarge - c.budget;
+    const std::vector<std::uint8_t> translated = snapshot_state();
+    ++g_loop_checks;
+    g_loop_budget[0] += static_cast<std::uint64_t>(native_used);
+    g_loop_budget[1] += static_cast<std::uint64_t>(translated_used);
+    std::size_t at = 0;
+    const std::size_t n = std::min(native.size(), translated.size());
+    while (at < n && native[at] == translated[at]) ++at;
+    if (at == n && native.size() == translated.size()) ++g_shadow_same;
+    else if (++g_shadow_differ <= 20) {
+        using ull = unsigned long long;
+        constexpr std::size_t kCpu = 8 + 4 + 8;
+        std::fprintf(stderr, "[native] shadow 0x%08X after %u rounds%s: budget used native %d translated %d\n", pc, rounds, done ? " and the return" : "", native_used,
+                     translated_used);
+        if (at >= kCpu && at < kCpu + sizeof(Cpu))
+            std::fprintf(stderr, "[native] shadow 0x%08X: differs in the CPU at byte %llu (r%llu if < 512): native %02X translated %02X\n", pc,
+                         static_cast<ull>(at - kCpu), static_cast<ull>((at - kCpu) / 16), native[at], translated[at]);
+        else if (at >= kCpu + sizeof(Cpu) && at < kCpu + sizeof(Cpu) + kRamSize)
+            std::fprintf(stderr, "[native] shadow 0x%08X: differs in RAM at 0x%08llX (sp 0x%08X): native %02X translated %02X\n", pc,
+                         static_cast<ull>(at - kCpu - sizeof(Cpu)), sp, native[at], translated[at]);
+        else
+            std::fprintf(stderr, "[native] shadow 0x%08X: differs at state byte %llu of %llu\n", pc, static_cast<ull>(at), static_cast<ull>(n));
+    }
+    c.budget = budget - translated_used;
+    if (done) c.r[31].d[0] = saved;  // what the return loaded
+    else c.r[31].d[0] = ra;          // the loop does not change ra
+    std::memcpy(host(sp + ra_slot, 8), &saved, 8);
+    c.pc = pc_before;
+    return done;
+}
+
 bool shadow(Cpu &c, std::uint32_t pc) {
     // Only the exact natives: the four of test 24 leave temporaries as they were and charge
     // about the guest's budget (their callers reload temporaries; checked by the harness).
@@ -1087,6 +1597,8 @@ bool shadow(Cpu &c, std::uint32_t pc) {
     if (only && pc != only) return call_native(c, pc);
     if (!exact || it->second++ % shadow_every()) return call_native(c, pc);
     if (pc == 0x00563F98u) return shadow_slice(c, pc);
+    if (pc == 0x005733E8u) return shadow_loop(c, pc, 88u);   // 0x00573360 saves ra at 0x58(sp)
+    if (pc == 0x003271D0u) return shadow_loop(c, pc, 104u);  // 0x00327178 at 0x68(sp)
     const std::uint64_t ra = c.r[31].d[0];
     c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);
     const std::vector<std::uint8_t> before = snapshot_state();
@@ -1134,7 +1646,8 @@ bool shadow(Cpu &c, std::uint32_t pc) {
 }  // namespace
 
 bool native_call(Cpu &c, std::uint32_t pc) {
-    if (off() || g_in_shadow) return false;
+    if (off()) return false;
+    if (g_in_shadow) return shadow_stop(c, pc);
     if (shadow_every()) return shadow(c, pc);
     return call_native(c, pc);
 }
@@ -1158,6 +1671,9 @@ void report_natives() {
         if (g_slice_checks)
             std::fprintf(stderr, "[native] slice shadow checks %llu: budget per slice native %llu, translated %llu\n", static_cast<unsigned long long>(g_slice_checks),
                          static_cast<unsigned long long>(g_slice_budget[0] / g_slice_checks), static_cast<unsigned long long>(g_slice_budget[1] / g_slice_checks));
+        if (g_loop_checks)
+            std::fprintf(stderr, "[native] loop shadow checks %llu: budget per check native %llu, translated %llu\n", static_cast<unsigned long long>(g_loop_checks),
+                         static_cast<unsigned long long>(g_loop_budget[0] / g_loop_checks), static_cast<unsigned long long>(g_loop_budget[1] / g_loop_checks));
     } else if (off()) std::fprintf(stderr, "[native] off (PS2_NO_NATIVES)\n");
 }
 
