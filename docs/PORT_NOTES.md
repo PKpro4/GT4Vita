@@ -1923,3 +1923,16 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
   probed in place: one address a run, with the log closed (written to the card) before each
   call.
 - Test 43 = test 41 behaviour; the probe runs only with `PS2_PROBE_ADDR=1`.
+
+### Hardware test 44 (2026-11-25): the fixed-address probe
+
+- No crash in three starts (test 42's crash came from something else in that build: it tried
+  all seven ranges in one start, including 0x00000000, 0x40000000 and 0x50000000).
+- `kuKernelMemReserve` (kubridge) at **0x00100000 size 0x01F00000, 0x01000000 size 0x01000000
+  and 0x10000000 size 0x02000000: all returned 0x80024804**, nothing reserved. So an app cannot
+  own the PS2's low address range through kubridge, and the native build (docs/PLAN.md, B)
+  must relocate the game's pointers (or add a base to every access), not rely on fixed
+  addresses as the Windows port of the decomp does.
+- Not yet tried: ranges 4-7 (0x20000000, 0x40000000, 0x50000000, 0x00000000); probe_next.txt on
+  the card holds 3, and `PS2_PROBE_ADDR=1` is commented out in options.txt.
+- Log: free memory at start: user 145 MB, cdram 112 MB, phycont 26 MB; ARM clock reported 500 MHz.
