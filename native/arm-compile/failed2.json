@@ -1,0 +1,54 @@
+{
+ "old gcc 2.96 builtins (varargs/eh)": {
+  "src/runtime/bad_typeid_exception/exception__structor_1.cpp": "'__exception_info' was not declared in this scope; did you mean '__cp_exception_info'?",
+  "src/runtime/unit_0059BE80/func_005BD650.c": "too many arguments to function '__builtin_eh_return'; expected 2, have 3",
+  "src/runtime/unit_0059BE80/func_005BD7A0.c": "too many arguments to function '__builtin_eh_return'; expected 2, have 3",
+  "src/libstream/unit_005676B0/func_0056EE88.cpp": "'__builtin_args_info' was not declared in this scope; did you mean '__builtin_asinf'?",
+  "src/libstream/unit_005676B0/func_0056ECF8.cpp": "'__builtin_args_info' was not declared in this scope; did you mean '__builtin_asinf'?",
+  "src/network/unit_00494578/func_004EF918.cpp": "'__builtin_args_info' was not declared in this scope; did you mean '__builtin_asinf'?"
+ },
+ "C++ strictness of modern g++ (one-off)": {
+  "src/runtime/bad_typeid_exception/func_005C1848.cpp": "'p' does not name a type",
+  "src/ui/mGraphFace/MGraphFace__get_points.cpp": "types may not be defined in casts",
+  "src/libstream/unit_005547E8/func_00556BB8.cpp": "looser exception specification on overriding virtual function 'virtual D_006899C0::~D_006899C0()'",
+  "src/adhoc/unit_0030BA08/HOutput__printf.cpp": "invalid cast from type '__va_list' to type 's32' {aka 'int'}",
+  "src/race/RaceSplitDisplay/RaceSplitDisplay__structor_1.cpp": "looser exception specification on overriding virtual function 'virtual RaceSplitDisplay__vtable::~RaceSplitDisplay__vtable()'",
+  "src/race/unit_003A3EC8/RaceDigitalSpeedmeter__render_main.cpp": "expected primary-expression before '?' token"
+ },
+ "other one-off (dtoa macro scope etc)": {
+  "src/runtime/unit_0059BE80/func_005AB038.c": "'Sign_bit' undeclared (first use in this function)",
+  "src/runtime/unit_0059BE80/func_005ACFC0.c": "'Exp_mask' undeclared (first use in this function)",
+  "src/libstream/unit_005676B0/func_00569848.cpp": "binding reference of type 'const u128_host&' to 'volatile u128_host' discards qualifiers",
+  "src/libstream/unit_005676B0/func_00569EB8.cpp": "binding reference of type 'const u128_host&' to 'volatile u128_host' discards qualifiers",
+  "src/network/unit_00494578/func_004A5EB0.cpp": "/tmp/cct2pCvt.s:30: Error: unexpected character ` ' in type specifier",
+  "src/network/unit_00494578/func_004A5F00.cpp": "/tmp/ccDVowN8.s:84: Error: unexpected character ` ' in type specifier",
+  "src/network/unit_00494578/func_004A5ED8.cpp": "/tmp/ccy54SPH.s:54: Error: unexpected character ` ' in type specifier"
+ },
+ "PS2 VU0/MMI/COP inline asm (no portable stand-in written)": {
+  "src/network/unit_00494578/func_004A53F8.cpp": "/tmp/cccWMbf1.s:29: Error: bad instruction `vcallms 0x900'",
+  "src/network/unit_00494578/func_0049E3E0.cpp": "/tmp/ccU6VAx5.s:76: Error: bad instruction `lqc2 $vf20,[r3,#4000]'",
+  "src/network/unit_00494578/func_004A5400.cpp": "/tmp/ccgVBuVv.s:53: Error: bad instruction `vcallms 0x930'",
+  "src/network/unit_00494578/func_004AC41C.cpp": "unknown register name '$8' in 'asm'",
+  "src/network/unit_00494578/func_0049F0F0.cpp": "impossible constraint in 'asm'",
+  "src/network/unit_00494578/func_0049F938.cpp": "impossible constraint in 'asm'",
+  "src/network/unit_00494578/func_004A5BF8.cpp": "impossible constraint in 'asm'",
+  "src/network/unit_00494578/func_004A20C8.cpp": "/tmp/cc2HNAPV.s:63: Error: bad instruction `cfc2.ni r3,$vi29'",
+  "src/network/unit_00494578/func_0049A150.cpp": "/tmp/ccqiCE4V.s:77: Error: bad instruction `lqc2 $vf15,[r3,#4064]'",
+  "src/media/unit_001C0E78/func_001C1850.cpp": "impossible constraint in 'asm'",
+  "src/media/unit_001C0E78/func_001C1C50.cpp": "impossible constraint in 'asm'",
+  "src/media/unit_001C0E78/func_001C18B0.cpp": "impossible constraint in 'asm'",
+  "src/media/unit_001C0E78/func_001C1CA8.cpp": "impossible constraint in 'asm'",
+  "src/race/unit_0034E9A0/func_00363B10.cpp": "/tmp/ccfkWmpi.s:186: Error: bad instruction `pcpyud r2,r2,r2'",
+  "src/race/DynamicsConductor_DynamicsConductorBattle2P/DynamicsConductor__initialize.cpp": "/tmp/ccqlAhHR.s:79: Error: bad instruction `dsra32 r2,r2,0'",
+  "src/race/unit_003E20A8/func_003E21D8.cpp": "impossible constraint in 'asm'",
+  "src/race/unit_003E20A8/func_003E2220.cpp": "impossible constraint in 'asm'",
+  "src/race/unit_003E20A8/func_003E3290.cpp": "impossible constraint in 'asm'",
+  "src/race/unit_003F7150/func_003FCA08.cpp": "/tmp/ccMLj6fi.s:79: Error: bad instruction `pcpyud r2,r2,r2'",
+  "src/race/RaceCarModel/RaceCarModel__virtual_41.cpp": "/tmp/ccdA73Oq.s:71: Error: bad instruction `qmfc2.ni r3,$vf31'",
+  "src/race/RaceCarModel/RaceCarModel__virtual_37.cpp": "/tmp/ccdiB792.s:57: Error: bad instruction `qmfc2.ni r3,$vf29'"
+ },
+ "128-bit arithmetic (mode(TI) used for real)": {
+  "src/race/unit_003B7470/func_003B7C98.cpp": "unable to emulate 'TI'",
+  "src/race/unit_003E20A8/func_003E3458.cpp": "unable to emulate 'TI'"
+ }
+}
