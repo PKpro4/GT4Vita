@@ -12,6 +12,7 @@
 
 #include "ps2/platform.hpp"
 
+#include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
@@ -140,13 +141,45 @@ double vita_free_mb() {
 
 void vita_keep_awake() { sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT); }
 
-// Test 42 probe for a native build of the decompiled game (docs/PLAN.md, track B, B0): can
-// this app own fixed virtual addresses, above all the PS2's 0x00100000-0x02000000 (the game's
-// data holds raw pointers into it)? Through kubridge (kuKernelMemReserve), when it is loaded;
-// each range is reserved, 64 KB committed, written, read back and released again. Log only.
+// Probe for a native build of the decompiled game (docs/PLAN.md, track B, B0): can this app own
+// fixed virtual addresses, above all the PS2's 0x00100000-0x02000000 (the game's data holds raw
+// pointers into it)? Through kubridge (kuKernelMemReserve). Test 42 tried all ranges on every
+// start and crashed the whole Vita before anything reached the log. Now (PS2_PROBE_ADDR=1) each
+// start tries ONE range, the next one each time (probe_next.txt holds which, advanced before the
+// attempt, so a crash moves on too), and every step is appended to probe.txt and the file closed
+// before the step runs, so the card shows how far it got.
+void probe_note(const char *fmt, ...) {
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    const SceUID fd = sceIoOpen((kDir + "/probe.txt").c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    if (fd < 0) return;
+    sceIoWrite(fd, line, static_cast<SceSize>(std::min(n, static_cast<int>(sizeof line) - 1)));
+    sceIoClose(fd);
+}
+
 void probe_fixed_addresses() {
-    // kubridge is a kernel plugin: if no tai config loads it, its (weak) imports stay
-    // unresolved, so nothing is called.
+    static const struct { std::uint32_t addr, size; } kTry[] = {
+        {0x00100000u, 0x01F00000u}, {0x01000000u, 0x01000000u}, {0x10000000u, 0x02000000u},
+        {0x20000000u, 0x02000000u}, {0x40000000u, 0x02000000u}, {0x50000000u, 0x02000000u}, {0x00000000u, 0x02000000u},
+    };
+    constexpr int kCount = static_cast<int>(sizeof kTry / sizeof kTry[0]);
+    const std::string state = kDir + "/probe_next.txt";
+    int next = 0;
+    if (FILE *f = std::fopen(state.c_str(), "r")) {
+        if (std::fscanf(f, "%d", &next) != 1) next = 0;
+        std::fclose(f);
+    }
+    if (next < 0 || next >= kCount) {
+        std::fprintf(stderr, "[probe] all %d ranges tried (see probe.txt)\n", kCount);
+        return;
+    }
+    if (FILE *f = std::fopen(state.c_str(), "w")) {
+        std::fprintf(f, "%d\n", next + 1);
+        std::fclose(f);
+    }
     bool listed = false;
     for (const char *cfg : {"ur0:tai/config.txt", "ux0:tai/config.txt"}) {
         if (FILE *f = std::fopen(cfg, "r")) {
@@ -156,34 +189,28 @@ void probe_fixed_addresses() {
             std::fclose(f);
         }
     }
-    if (!listed) {
-        std::fprintf(stderr, "[probe] kubridge.skprx not in ur0:/ux0:tai/config.txt: fixed addresses not tested\n");
-        return;
+    const auto &t = kTry[next];
+    probe_note("range %d of %d: 0x%08X size 0x%08X; kubridge in tai config: %s\n", next + 1, kCount, static_cast<unsigned>(t.addr),
+               static_cast<unsigned>(t.size), listed ? "yes" : "no");
+    if (!listed) return;
+    void *a = reinterpret_cast<void *>(static_cast<std::uintptr_t>(t.addr));
+    probe_note("  calling kuKernelMemReserve\n");
+    const SceUID r = kuKernelMemReserve(&a, t.size, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW);
+    probe_note("  reserve returned 0x%08X, address %p\n", static_cast<unsigned>(r), a);
+    if (r < 0) return;
+    probe_note("  calling kuKernelMemCommit (64 KB)\n");
+    const int c = kuKernelMemCommit(a, 0x10000, KU_KERNEL_PROT_READ | KU_KERNEL_PROT_WRITE, nullptr);
+    probe_note("  commit returned 0x%08X\n", static_cast<unsigned>(c));
+    if (c >= 0) {
+        probe_note("  writing and reading back\n");
+        volatile std::uint32_t *w = static_cast<volatile std::uint32_t *>(a);
+        w[0] = 0x47543456u;
+        probe_note("  read back %s\n", w[0] == 0x47543456u ? "ok" : "WRONG");
+        kuKernelMemDecommit(a, 0x10000);
     }
-    static const struct { std::uint32_t addr, size; } kTry[] = {
-        {0x00100000u, 0x01F00000u}, {0x00000000u, 0x02000000u}, {0x01000000u, 0x01000000u},
-        {0x10000000u, 0x02000000u}, {0x20000000u, 0x02000000u}, {0x40000000u, 0x02000000u}, {0x50000000u, 0x02000000u},
-    };
-    for (const auto &t : kTry) {
-        void *a = reinterpret_cast<void *>(static_cast<std::uintptr_t>(t.addr));
-        const SceUID r = kuKernelMemReserve(&a, t.size, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW);
-        std::fprintf(stderr, "[probe] reserve 0x%08X size 0x%08X: result 0x%08X, at %p", static_cast<unsigned>(t.addr), static_cast<unsigned>(t.size),
-                     static_cast<unsigned>(r), a);
-        if (r < 0) {
-            std::fprintf(stderr, "\n");
-            continue;
-        }
-        const int c = kuKernelMemCommit(a, 0x10000, KU_KERNEL_PROT_READ | KU_KERNEL_PROT_WRITE, nullptr);
-        bool ok = false;
-        if (c >= 0) {
-            volatile std::uint32_t *w = static_cast<volatile std::uint32_t *>(a);
-            w[0] = 0x47543456u;
-            ok = w[0] == 0x47543456u;
-            kuKernelMemDecommit(a, 0x10000);
-        }
-        std::fprintf(stderr, ", commit 0x%08X, write/read %s\n", static_cast<unsigned>(c), ok ? "ok" : "failed");
-        sceKernelFreeMemBlock(r);
-    }
+    probe_note("  freeing\n");
+    sceKernelFreeMemBlock(r);
+    probe_note("  done, the game goes on\n");
 }
 
 void vita_setup(int &argc, char **&argv) {
@@ -212,8 +239,7 @@ void vita_setup(int &argc, char **&argv) {
             setenv(line.substr(0, eq).c_str(), line.substr(eq + 1).c_str(), 1);
         }
     }
-    // Test 42 ran it on every start and the Vita crashed (likely the kernel, on a reserve at a
-    // low address): only on request now, PS2_PROBE_ADDR=1 in options.txt.
+    // Test 42 ran it, all ranges at once, on every start and the Vita crashed: on request only.
     if (const char *e = std::getenv("PS2_PROBE_ADDR"); e && *e == '1') probe_fixed_addresses();
     const char *iso = std::getenv("GT4_ISO");
     const std::string card = kDir + "/card.ps2";
