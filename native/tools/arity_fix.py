@@ -194,7 +194,7 @@ for a, ps in defs.items():
         if fp:
             rep["skipped: function also takes float arguments"] += 1
             continue
-        changed[a] = ps + ["s32 a%d" % j for j in range(len(ints), ni)]
+        changed[a] = ps + ["int a%d" % j for j in range(len(ints), ni)]
 # signature for any function with a known arity need, even when its definition is elsewhere:
 sig_types = {}
 
@@ -212,7 +212,10 @@ def plain(p):
     words = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", p)
     if len(words) > 1:
         words = words[:-1]  # drop the name
-    return p.split()[0] if all(w in PLAIN for w in words) and words else "s32"
+    if not (all(w in PLAIN for w in words) and words):
+        return "int"
+    m = {"s8": "signed char", "u8": "unsigned char", "s16": "short", "u16": "unsigned short", "s32": "int", "u32": "unsigned int", "s64": "long long", "u64": "unsigned long long"}
+    return " ".join(m.get(w, w) for w in words)
 
 
 def full_sig(a, in_file=None):
@@ -223,7 +226,7 @@ def full_sig(a, in_file=None):
     base = changed.get(a) or defs.get(a)
     if base is None:
         ni, fp = need(a)
-        return ["s32"] * ni
+        return ["int"] * ni
     return [plain(x) for x in base]
 
 
@@ -261,7 +264,14 @@ for p in files:
         if dep == 0 and re.match(r"\s*(const\s*)?\{", t[c + 1:c + 20]):
             a = addr_of(name)
             b0 = t.index("{", c)
-            encl.append((a, b0, o, c, name))
+            d_, q_ = 0, b0
+            while q_ < len(t):  # end of the body (comments/strings containing braces are rare in decomp output)
+                if t[q_] == "{": d_ += 1
+                elif t[q_] == "}":
+                    d_ -= 1
+                    if d_ == 0: break
+                q_ += 1
+            encl.append((a, b0, o, c, name, q_))
     # body end of each definition: next definition's start or EOF (calls only appear in bodies)
     for name, s, o, c, dep in sc:
         a = addr_of(name)
@@ -295,9 +305,11 @@ for p in files:
         if fp or len(given) >= ni or ni == 0:
             continue
         F = None
-        for fa, b0, fo, fc, fname in encl:
-            if b0 < s:
+        for fa, b0, fo, fc, fname, be in encl:
+            if b0 < s < be:
                 F = (fa, fname, fo, fc)
+        if F is None:
+            continue  # not inside a function body: a member declaration, not a call
         extra = []
         for j in range(len(given), ni):
             arg = "0"

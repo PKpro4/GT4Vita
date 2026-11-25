@@ -1971,3 +1971,16 @@ without the arguments the PS2 code passes in registers (`func_00572048(void)` ca
 function's real arity from the retail code and rewrites the C; this is the main piece of work
 before the game can run natively anywhere. Linux-only bug fixed: 82 game objects define libc
 names (malloc, read, ...) and override glibc in a static link (`tools/collide.py` renames them).
+
+## Native build: the missing-argument problem (2026-11-25)
+- `native/tools/arity.py` reads the retail executable and finds, per function, which argument
+  registers ($4-$11, $f12-$f19) are read before being written, counting calls (fixpoint, 9 rounds,
+  28 s). 24,943 functions; 21,686 read at least one register.
+- `native/tools/arity_fix.py` rewrites COPIES of the decomp sources: 2,490 definitions declared
+  fewer args than the code reads; 1,613 definitions, 4,145 declarations and 4,131 calls extended.
+  3,013 pass-throughs proven by the machine code; 1,179 "leaks" (register set by other code) get 0
+  and are listed in report.json; 145 functions with float args skipped.
+- ARM compile of the rewritten files (PRE=... in build_vita2.py): 3,732 / 4,076 compile. Left:
+  header declarations in include/ not rewritten (hObject__send etc.), type conflicts between
+  declarations (int vs void*), destructors, a few bogus_type. Next: rewrite include/*.h too,
+  then rerun native/linux32 and check it passes func_00574D78.
