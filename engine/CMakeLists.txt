@@ -80,7 +80,7 @@ if(VITA)
     if(EXISTS "${PS2_VITAGL_LIB}")
         target_sources(ps2runtime PRIVATE runtime/src/gs/hw/hw.cpp)
         target_compile_definitions(ps2runtime PRIVATE PS2_HW)
-        target_link_libraries(ps2runtime PUBLIC "${PS2_VITAGL_LIB}" vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub
+        target_link_libraries(ps2runtime PUBLIC "${PS2_VITAGL_LIB}" vitashark SceShaccCgExt mathneon taihen_stub kubridge_stub_weak SceShaccCg_stub
             SceKernelDmacMgr_stub SceGxm_stub SceDisplay_stub SceAppMgr_stub SceCommonDialog_stub SceIme_stub SceSysmodule_stub)
         set(PS2_HW_VITA ON)
     else()

@@ -17,6 +17,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/power.h>
+#include <kubridge.h>
 
 #include <algorithm>
 #include <cstdarg>
@@ -139,6 +140,52 @@ double vita_free_mb() {
 
 void vita_keep_awake() { sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT); }
 
+// Test 42 probe for a native build of the decompiled game (docs/PLAN.md, track B, B0): can
+// this app own fixed virtual addresses, above all the PS2's 0x00100000-0x02000000 (the game's
+// data holds raw pointers into it)? Through kubridge (kuKernelMemReserve), when it is loaded;
+// each range is reserved, 64 KB committed, written, read back and released again. Log only.
+void probe_fixed_addresses() {
+    // kubridge is a kernel plugin: if no tai config loads it, its (weak) imports stay
+    // unresolved, so nothing is called.
+    bool listed = false;
+    for (const char *cfg : {"ur0:tai/config.txt", "ux0:tai/config.txt"}) {
+        if (FILE *f = std::fopen(cfg, "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof line, f))
+                if (line[0] != '#' && std::strstr(line, "kubridge.skprx")) listed = true;
+            std::fclose(f);
+        }
+    }
+    if (!listed) {
+        std::fprintf(stderr, "[probe] kubridge.skprx not in ur0:/ux0:tai/config.txt: fixed addresses not tested\n");
+        return;
+    }
+    static const struct { std::uint32_t addr, size; } kTry[] = {
+        {0x00100000u, 0x01F00000u}, {0x00000000u, 0x02000000u}, {0x01000000u, 0x01000000u},
+        {0x10000000u, 0x02000000u}, {0x20000000u, 0x02000000u}, {0x40000000u, 0x02000000u}, {0x50000000u, 0x02000000u},
+    };
+    for (const auto &t : kTry) {
+        void *a = reinterpret_cast<void *>(static_cast<std::uintptr_t>(t.addr));
+        const SceUID r = kuKernelMemReserve(&a, t.size, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW);
+        std::fprintf(stderr, "[probe] reserve 0x%08X size 0x%08X: result 0x%08X, at %p", static_cast<unsigned>(t.addr), static_cast<unsigned>(t.size),
+                     static_cast<unsigned>(r), a);
+        if (r < 0) {
+            std::fprintf(stderr, "\n");
+            continue;
+        }
+        const int c = kuKernelMemCommit(a, 0x10000, KU_KERNEL_PROT_READ | KU_KERNEL_PROT_WRITE, nullptr);
+        bool ok = false;
+        if (c >= 0) {
+            volatile std::uint32_t *w = static_cast<volatile std::uint32_t *>(a);
+            w[0] = 0x47543456u;
+            ok = w[0] == 0x47543456u;
+            kuKernelMemDecommit(a, 0x10000);
+        }
+        std::fprintf(stderr, ", commit 0x%08X, write/read %s\n", static_cast<unsigned>(c), ok ? "ok" : "failed");
+        sceKernelFreeMemBlock(r);
+    }
+}
+
 void vita_setup(int &argc, char **&argv) {
     sceIoMkdir(kDir.c_str(), 0777);
     if (std::freopen((kDir + "/log.txt").c_str(), "w", stderr)) std::setvbuf(stderr, nullptr, _IOLBF, 0);
@@ -152,6 +199,7 @@ void vita_setup(int &argc, char **&argv) {
     std::fprintf(stderr, "[vita] GT4Vita start: ARM %d MHz, free memory: user %.1f MB, cdram %.1f MB, phycont %.1f MB\n", scePowerGetArmClockFrequency(),
                  info.size_user / 1048576.0, info.size_cdram / 1048576.0, info.size_phycont / 1048576.0);
     std::fprintf(stderr, "[vita] %s\n", ps2::platform::choose_clock());
+    probe_fixed_addresses();
 
     std::vector<std::string> extra;
     std::istringstream lines(read_options());
