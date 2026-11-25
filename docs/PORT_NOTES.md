@@ -1958,3 +1958,16 @@ Full report: scratch `agent_ptr/REPORT.md`. Main findings:
   DMA address maths (`& 0x0FFFFFFF`, `| 0x20000000`) in about 110 source files. These need an
   emulation layer on the Vita. 291 asm functions need replacing (197 are kernel-call stubs).
 - Main risk: the ~1,000 ambiguous words, and the hardware-page and DMA constants.
+
+### Native build on Linux 32-bit (helper agent, 2026-11-25; not re-run by me)
+
+Files: `native/linux32/` (README with the commands, REPORT.md). Reproduces the Windows port of the
+decomp on this PC as a 32-bit static program: compiles (29,501 of 30,497 sources, the same 996 that
+fail for ARM), links (12.7 MB, 29,220 functions with host code), maps PS2 RAM at 0x00100000, writes
+the thunks, reaches `main` and the static constructors, then crashes in function 0x00574D78.
+Reason (the Windows README's own known blocker): the matching decomp declares some functions
+without the arguments the PS2 code passes in registers (`func_00572048(void)` calls
+`func_00574D78()` without the pointer it was given). The fix is a tool that derives each
+function's real arity from the retail code and rewrites the C; this is the main piece of work
+before the game can run natively anywhere. Linux-only bug fixed: 82 game objects define libc
+names (malloc, read, ...) and override glibc in a static link (`tools/collide.py` renames them).
