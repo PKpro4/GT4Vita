@@ -1936,3 +1936,25 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
 - Not yet tried: ranges 4-7 (0x20000000, 0x40000000, 0x50000000, 0x00000000); probe_next.txt on
   the card holds 3, and `PS2_PROBE_ADDR=1` is commented out in options.txt.
 - Log: free memory at start: user 145 MB, cdram 112 MB, phycont 26 MB; ARM clock reported 500 MHz.
+
+### Native build, pointer study (helper agent, 2026-11-25; numbers not re-checked by me)
+
+Full report: scratch `agent_ptr/REPORT.md`. Main findings:
+
+- The decomp's `.data` (779 KB) is about 99.6% byte-proven typed C under `data/`, not raw blobs;
+  `.bss` is 1.9 MB of zeros. The Windows port ignores that C and loads the original image.
+- 40,257 of 194,783 aligned `.data` words look like addresses. 26,457 of them sit in tables written
+  as symbols (25,470 function pointers, 736 string pointers), so the ARM linker relocates them for
+  free. About 428 table words are still raw `(void*)0x...`; about 1,213 plain-integer entries are
+  confident pointers; about 990 are ambiguous; 696 are certainly integers.
+- Recommended design, ranked: (1) link-time symbolisation plus a small runtime fix-up: keep the
+  PS2's relative layout of data and bss in the ARM link script, rewrite the ~430 raw words and the
+  confident entries as `(char*)&D_x + off`; find the real pointers by linking the PS2 build at two
+  bases and diffing the images (about 2,000 words to review by hand); (2) a load-time pointer map as
+  the fallback; (3) a fault handler only as a debug net; (4) a software memory base is not
+  recommended (a compiler pass over 30k functions, slower on every access).
+- Still fixed-address in the Windows port: 25,556 jmp thunks at PS2 function addresses, hardware
+  pages (scratchpad 0x70000000, EE/GS registers 0x1000xxxx-0x1200xxxx, VU memory 0x11000000), and
+  DMA address maths (`& 0x0FFFFFFF`, `| 0x20000000`) in about 110 source files. These need an
+  emulation layer on the Vita. 291 asm functions need replacing (197 are kernel-call stubs).
+- Main risk: the ~1,000 ambiguous words, and the hardware-page and DMA constants.
