@@ -1912,3 +1912,14 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
 - The PSVshell overlay shows the GPU at 100% in the race and showroom. Whether that is shading
   work or scene/sync overhead is the open question (docs/PLAN.md, phase 0).
 - Next steps are in docs/PLAN.md.
+
+### Hardware test 42 (2026-11-25)
+
+- **The Vita crashed on start, with an empty log (0 bytes).** The crash happened before the
+  first log line reached the card, during the kubridge fixed-address probe, which then ran on
+  every start. So kubridge is installed and loaded (the probe runs only when tai config lists
+  it).
+- A kernel-level reserve at a low address can take the whole system down, so it can't be
+  probed in place: one address a run, with the log closed (written to the card) before each
+  call.
+- Test 43 = test 41 behaviour; the probe runs only with `PS2_PROBE_ADDR=1`.
