@@ -1106,7 +1106,10 @@ const Program *program(std::uint32_t bits) {
     def("ALPHAIDX", bits & kAlphaIdx ? 1 : 0);
     Program p;
     const auto started = std::chrono::steady_clock::now();
-    p.id = link(kPrecision + kVertexShader, with_entry(defs + kFragmentShader, fb_fetch ? g_fetch.entry : std::string(), fb_fetch ? g_fetch.conv : std::string()), {"a_pos", "a_color", "a_tex"});
+    // PS2_GL_FLAT=1: every draw uses a flat vertex-colour shader (no texture, blend or CLUT work), to
+    // separate shading cost from scene/sync cost when measuring. The picture is wrong on purpose.
+    static const bool flat = std::getenv("PS2_GL_FLAT") != nullptr;
+    p.id = link(kPrecision + kVertexShader, with_entry(defs + (flat ? "varying vec4 v_color;\nvoid main() { gl_FragColor = v_color / 255.0; }\n" : kFragmentShader), fb_fetch ? g_fetch.entry : std::string(), fb_fetch ? g_fetch.conv : std::string()), {"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
     std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u lut %u zswap %u alpha index %u)\n",
