@@ -151,8 +151,13 @@ def addr_of(name):
     return m.group(1).upper() if m else name2addr.get(name)
 
 
+HDR_DECLARED = set()  # functions whose prototype lives in a shared header: left alone
+
+
 def need(a):
     """integer positions needed (0-3 only) and whether floats are involved."""
+    if a in HDR_DECLARED:
+        return 0, False
     v = arity.get(a)
     if not v:
         return 0, False
@@ -167,6 +172,11 @@ for sub in ("src", "nonmatching"):
         for f in fs:
             if f.endswith((".c", ".cpp")):
                 files.append(os.path.join(dp, f))
+hdrs = []
+for dp, _, fs in os.walk(os.path.join(ROOT, "include")):
+    for f in fs:
+        if f.endswith(".h") and "stl" not in dp:
+            hdrs.append(os.path.join(dp, f))
 files.sort()
 texts, scans = {}, {}
 defs = {}  # addr -> (declared params list)
@@ -183,6 +193,17 @@ for p in files:
                 if ps == ["void"]:
                     ps = []
                 defs.setdefault(a, ps)
+for p in sorted(hdrs):
+    texts[p] = open(p, errors="replace").read()
+    scans[p] = scan(texts[p])
+files += sorted(hdrs)
+for p in hdrs:
+    for m_ in re.finditer(r"\bfunc_([0-9A-Fa-f]{8})\b", texts[p]):
+        HDR_DECLARED.add(m_.group(1).upper())
+    for name, s_, o_, c_, dep_ in scans[p]:
+        a_ = addr_of(name)
+        if a_ and dep_ == 0:
+            HDR_DECLARED.add(a_)
 changed = {}  # addr -> full param type list (strings)
 rep = collections.Counter()
 for a, ps in defs.items():
@@ -298,7 +319,7 @@ for p in files:
                     continue
                 ints = [x for x in given if not is_fp(x)]
                 if len(ints) < ni and not fp:
-                    edits.append((o + 1, c, ", ".join(full_sig(a, in_file))))
+                    edits.append((o + 1, c, ", ".join(full_sig(a, in_file)[:max(ni, len(given))])))
                     rep["declarations extended"] += 1
             continue
         # a call

@@ -120,7 +120,7 @@ def main():
         if a is None:
             stubs[s] = None
             kinds["stub (no PS2 address known)"] += 1
-        elif a >= DATA_START:
+        elif a >= DATA_START or (s.startswith('D_') and a not in host_fn):  # D_ = data, even in the code segment's tail (.ctors etc.)
             lines.append(f"{s} = 0x{a:08x};")
             kinds["data at its PS2 address"] += 1
         elif a in host_fn:

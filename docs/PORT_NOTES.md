@@ -1984,3 +1984,9 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   header declarations in include/ not rewritten (hObject__send etc.), type conflicts between
   declarations (int vs void*), destructors, a few bogus_type. Next: rewrite include/*.h too,
   then rerun native/linux32 and check it passes func_00574D78.
+- PC 32-bit run with the arity fixes (3,656 files overlaid, no new compile failures): the static
+  constructors now pass func_00574D78 and `main` is reached (previously crashed there).
+  Next crashes, each fixed in turn: (1) D_00616F24 (the .ctors table, in the code segment's tail)
+  was linked as a code stub: resolve.py now treats every D_ name as data; (2) modern g++ ends a
+  function that falls off its end with ud2, ee-gcc just returns: build_objects.py compiles C++ to
+  assembly and turns ud2 into ret.

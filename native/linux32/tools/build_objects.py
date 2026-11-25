@@ -6,7 +6,7 @@ hangs gcc's x87 register stack) is listed in build/port/failed.json with its fir
 
     python port/tools/build_objects.py [--jobs 12] [--timeout 60]
 """
-import argparse, json, os, re, subprocess
+import argparse, json, os, re, shlex, subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.environ["PORT_ROOT"]
@@ -33,6 +33,14 @@ def build(path, timeout):
     cpp = path.endswith(".cpp")
     cmd = [("g++" if cpp else "gcc")] + COMMON + \
           (CXXFLAGS if cpp else CFLAGS) + [path, "-o", o]
+    if cpp:
+        # modern g++ ends a non-void function that falls off its end with ud2; the PS2 code (and
+        # ee-gcc 2.96) just returns whatever is in the result register. Compile to assembly,
+        # turn those ud2 into ret, assemble.
+        asm = o[:-2] + ".s"
+        cmd = " ".join(shlex.quote(x) for x in cmd[:-3] + [path, "-S", "-o", asm])
+        cmd += " && sed -i 's/^\\tud2$/\\tret/' " + shlex.quote(asm) + " && gcc -m32 -c " + shlex.quote(asm) + " -o " + shlex.quote(o) + " && rm -f " + shlex.quote(asm)
+        cmd = ["sh", "-c", cmd]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     try:
         _, err = p.communicate(timeout=timeout)
