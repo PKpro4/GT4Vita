@@ -1990,3 +1990,16 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   was linked as a code stub: resolve.py now treats every D_ name as data; (2) modern g++ ends a
   function that falls off its end with ud2, ee-gcc just returns: build_objects.py compiles C++ to
   assembly and turns ud2 into ret.
+- Linux32 run, later steps: leave+ret (not bare ret) for the ud2 fix; resolve.py now finds C++
+  methods by their func_ADDR file name (class names like D_00689E00 look like data addresses).
+  Static constructors now run far enough to hit the real blocker below.
+- **Blocker B-vtables (found 2026-11-25 night):** the decomp's C++ classes are compiled by modern
+  g++ (Itanium layout: vptr -> 4-byte slots), but `_ZTV<class>` symbols are linked to the PS2's
+  own vtable DATA at its PS2 address (ee-gcc 2.96 layout: 8-byte entries {s16 delta, s16 index,
+  u32 fn}), and hand-written C (func_00577948 etc.) reads that PS2 layout (`vtbl + 0x10`, `->delta`).
+  A host `base->reset()` therefore reads the wrong word and jumps into data (crash at
+  func_004B14D0 -> func_0060B408 -> reset()). Both layouts cannot share one table. Options:
+  (a) rewrite the manual VEntry code to host virtual calls and generate Itanium vtables;
+  (b) make host virtual calls PS2-style (a compiler plugin / source rewrite of `virtual` calls to
+  `CALL_VIRT(obj, idx)` reading the PS2 table) and keep the PS2 data tables; (b) is more
+  mechanical and keeps pointers in game data valid. Not started.
