@@ -1902,3 +1902,13 @@ lib32-glibc/lib32-gcc-libs allow `-m32` builds (no 32-bit SDL2 or wgpu). No `bc`
   - `PS2_DEPTH_ALWAYS=1` brings back the old behaviour.
 - Logging: draws into another framebuffer than the last (each a GXM scene on the Vita) with
   the target pixels summed, and lends that were given depth.
+
+### Hardware test 41 (2026-11-22)
+
+- No picture changes, and no speed change (race 1.5–2.7 fps, menus 7–17).
+- Depth on demand worked as designed: in the race, 0 of about 100–160 lends per 30 s needed
+  depth. So per-scene depth load/store was not the brake.
+- There were 800–1,400 framebuffer switches per 30 s, about 20–30 per race frame.
+- The PSVshell overlay shows the GPU at 100% in the race and showroom. Whether that is shading
+  work or scene/sync overhead is the open question (docs/PLAN.md, phase 0).
+- Next steps are in docs/PLAN.md.
