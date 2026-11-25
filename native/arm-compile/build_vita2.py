@@ -55,7 +55,8 @@ EXTRA = os.environ.get("FLAGS_EXTRA", "").split()
 def build(p):
     rel = os.path.relpath(p, ROOT)
     cp = os.path.join(SRC, rel); os.makedirs(os.path.dirname(cp), exist_ok=True)
-    open(cp, "w").write(RW.rewrite(open(p, errors="replace").read()))
+    pre = os.path.join(os.environ["PRE"], rel) if os.environ.get("PRE") else None  # arity_fix.py output first
+    open(cp, "w").write(RW.rewrite(open(pre if pre and os.path.exists(pre) else p, errors="replace").read()))
     o = os.path.join(OBJ, rel.replace(os.sep, "__").rsplit(".", 1)[0] + ".o")
     cpp = p.endswith(".cpp")
     cmd = [SDK + ("g++" if cpp else "gcc")] + COMMON + ["-I", os.path.dirname(p)] + (CXF if cpp else CF) + EXTRA + [cp, "-o", o]
