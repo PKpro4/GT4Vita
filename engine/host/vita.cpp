@@ -199,7 +199,6 @@ void vita_setup(int &argc, char **&argv) {
     std::fprintf(stderr, "[vita] GT4Vita start: ARM %d MHz, free memory: user %.1f MB, cdram %.1f MB, phycont %.1f MB\n", scePowerGetArmClockFrequency(),
                  info.size_user / 1048576.0, info.size_cdram / 1048576.0, info.size_phycont / 1048576.0);
     std::fprintf(stderr, "[vita] %s\n", ps2::platform::choose_clock());
-    probe_fixed_addresses();
 
     std::vector<std::string> extra;
     std::istringstream lines(read_options());
@@ -213,6 +212,9 @@ void vita_setup(int &argc, char **&argv) {
             setenv(line.substr(0, eq).c_str(), line.substr(eq + 1).c_str(), 1);
         }
     }
+    // Test 42 ran it on every start and the Vita crashed (likely the kernel, on a reserve at a
+    // low address): only on request now, PS2_PROBE_ADDR=1 in options.txt.
+    if (const char *e = std::getenv("PS2_PROBE_ADDR"); e && *e == '1') probe_fixed_addresses();
     const char *iso = std::getenv("GT4_ISO");
     const std::string card = kDir + "/card.ps2";
     g_args = {"ps2run", kDir + "/core.elf", "--extract-core", "--disc", iso ? iso : kDir + "/gt4.iso", "--memcard", card, "--window"};
