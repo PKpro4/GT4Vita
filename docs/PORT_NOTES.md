@@ -2013,3 +2013,14 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
 - **Movie B-skip freeze:** not solved. Needs a PC run (recipe: games/gt4 + disc.iso rebuilt from the card's
   gt4.iso.0-2, `PS2_MOVIE_SKIP_B=force`, `--frames-dir`) that prints the buffers at 0x654D70/74/7C while
   skipping. Not done because the PC has no disc image and disk was nearly full.
+
+- **B-vtables, first working approach (2026-11-26, native/linux32):** the `_ZTV<class>` symbols are no longer aliased
+  to the PS2 tables. `resolve.py` collects them, `tools/vtmap.py` asks g++ (`-fdump-lang-class`) for the Itanium
+  layout of each class and maps every Itanium slot to the PS2 slot (ee-gcc 2.96 has one slot per virtual destructor,
+  Itanium two), `tools/genvt.py` writes `gen/vtables.c` (54 host tables, all 54 classes mapped), and `runtime/main.c`
+  fills them at start-up from the PS2 tables (an 8-byte entry {s16 delta, s16 index, u32 fn} per slot, the first entry
+  = typeinfo, functions from table + 8). The PS2 data tables stay valid for the hand-written VEntry code.
+  Two more resolve.py fixes: constructors/destructors of classes named after a data address (`D_00689D90`) map to
+  their `__asm__("func_ADDR")` label, and a method named `func_ADDR` takes that address, not its class's.
+  Result: the 32-bit Linux build now gets through all static constructors and runs game code from `main`
+  (func_00107F08 -> 004AE1B8 -> 004ACC68); the next crash is a null `this` (fault address 0x3c) in func_004B0708.

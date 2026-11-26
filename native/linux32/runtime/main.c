@@ -13,6 +13,8 @@
 
 extern const struct { unsigned addr; void *fn; } port_thunks[];
 extern const unsigned port_thunk_count;
+extern const struct { void **host; unsigned ps2; const char *name; const unsigned short *map; unsigned nmap; } port_vtabs[];
+extern const unsigned port_vtab_count;
 #define PS2_RAM_BASE 0x00100000u
 #define PS2_RAM_SIZE 0x01F00000u
 static FILE *logf;
@@ -155,6 +157,27 @@ __attribute__((constructor(101))) static void port_setup(void)
         *(int32_t *)(p + 1) = (int32_t)((char *)port_thunks[i].fn - (char *)(p + 5));
     }
     plog("wrote %u jmp thunks\n", port_thunk_count);
+    /* host vtables: Itanium layout {offset_to_top, typeinfo, fn...} built from the PS2 tables: an 8-byte
+       entry {s16 delta, s16 index, u32 fn} per slot, the first entry holding the typeinfo and the
+       functions starting at table + 8; vtmap.json says which PS2 slot each Itanium slot takes
+       (ee-gcc 2.96 has one slot per virtual destructor, Itanium two) */
+    {
+        unsigned v, k, nz = 0, total = 0, short_tab = 0;
+        for (v = 0; v < port_vtab_count; v++) {
+            unsigned char *t = (unsigned char *)(uintptr_t)port_vtabs[v].ps2;
+            void **h = port_vtabs[v].host;
+            h[0] = 0; h[1] = 0;
+            for (k = 0; k < port_vtabs[v].nmap; k++) {
+                unsigned slot = port_vtabs[v].map[k];
+                unsigned fn = *(unsigned *)(t + 8 + 8 * slot + 4);
+                if (fn < 0x00100000u || fn >= 0x00617A80u || (fn & 3u)) { short_tab++; break; }
+                if (*(short *)(t + 8 + 8 * slot) != 0) nz++;
+                h[2 + k] = (void *)(uintptr_t)fn;
+                total++;
+            }
+        }
+        plog("built %u host vtables (%u slots, %u with a non-zero this-adjust, %u cut short)\n", port_vtab_count, total, nz, short_tab);
+    }
     map_at(0x70000000, 0x4000, "scratchpad");
     map_at(0x10000000, 0x10000, "EE hardware registers");
     map_at(0x11000000, 0x10000, "VU0/VU1 memory");

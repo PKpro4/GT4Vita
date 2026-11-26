@@ -13,7 +13,7 @@ def cc(src, obj):
 
 rt = os.path.join(OUT, "rt"); os.makedirs(rt, exist_ok=True)
 objs = [cc(os.path.join(RT, "main.c"), rt + "/main.o"), cc(os.path.join(GEN, "stubs.c"), rt + "/stubs.o"),
-        cc(os.path.join(GEN, "thunks.c"), rt + "/thunks.o"), cc(os.path.join(GEN, "missing.c"), rt + "/missing_table.o"),
+        cc(os.path.join(GEN, "thunks.c"), rt + "/thunks.o"), cc(os.path.join(GEN, "vtables.c"), rt + "/vtables.o"), cc(os.path.join(GEN, "missing.c"), rt + "/missing_table.o"),
         cc(os.path.join(RT, "missing.s"), rt + "/missing.o")]
 objs += sorted(glob.glob(os.path.join(OUT, "obj", "*.o")))
 rsp = os.path.join(OUT, "link.rsp")
