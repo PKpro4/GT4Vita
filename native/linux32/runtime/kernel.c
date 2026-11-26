@@ -112,6 +112,7 @@ static int rotate(void) { release(); sched_yield(); acquire(); return 0; }
 
 #define MAX_HANDLER 32
 static struct { int cause; uint32_t fn; uint32_t arg; } intc[MAX_HANDLER];
+static uint32_t osd_config;
 static int nintc;
 static unsigned intc_enabled;
 static int vblank_started;
@@ -166,6 +167,8 @@ int ps2_syscall(int n, int a0, int a1, int a2, int a3)
     case 0x3C: return a1 ? a1 : 0x01E00000;                                   /* SetupThread: stack top */
     case 0x3D: return a0;                                                     /* SetupHeap */
     case 0x3E: return 0x01D00000;                                             /* EndOfHeap */
+    case 0x4A: osd_config = *(uint32_t *)(uintptr_t)a0; return 0;                 /* SetOsdConfigParam */
+    case 0x4B: *(uint32_t *)(uintptr_t)a0 = osd_config; return 0;                 /* GetOsdConfigParam: 4:3, English */
     case 0x40: return create_sema((SemaParam *)(uintptr_t)a0);                /* CreateSema */
     case 0x41: if (a0 > 0 && a0 < MAX_SEMA && sema[a0].used) { sema[a0].used = 0; } return a0;
     case 0x42: case 0x43: return signal_sema(a0);                             /* (i)SignalSema */

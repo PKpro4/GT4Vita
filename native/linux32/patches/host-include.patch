@@ -98,7 +98,7 @@
      _NFREELISTS
  ] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, };
 --- a/include/stl/stl_tree.h	2026-11-07 12:20:16.258721569 -0100
-+++ b/include/stl/stl_tree.h	2026-11-26 19:27:44.221313778 -0100
++++ b/include/stl/stl_tree.h	2026-11-26 19:59:01.703766921 -0100
 @@ -108,40 +108,40 @@
  
    void _M_increment()
@@ -173,6 +173,15 @@
  #ifndef __SGI_STL_NO_ARROW_OPERATOR
    pointer operator->() const { return &(operator*()); }
  #endif /* __SGI_STL_NO_ARROW_OPERATOR */
+@@ -440,7 +440,7 @@
+ class _Rb_tree_alloc_base {
+ public:
+   typedef typename _Alloc_traits<_Tp, _Alloc>::allocator_type allocator_type;
+-  allocator_type get_allocator() const { return _M_node_allocator; }
++  allocator_type get_allocator() const { return this->_M_node_allocator; }
+ 
+   _Rb_tree_alloc_base(const allocator_type& __a)
+     : _M_node_allocator(__a), _M_header(0) {}
 @@ -451,9 +451,9 @@
    _Rb_tree_node<_Tp>* _M_header;
  
@@ -278,6 +287,17 @@
    }
  
  public:    
+@@ -685,8 +685,8 @@
+   _Compare key_comp() const { return _M_key_compare; }
+   iterator begin() { return _M_leftmost(); }
+   const_iterator begin() const { return _M_leftmost(); }
+-  iterator end() { return _M_header; }
+-  const_iterator end() const { return _M_header; }
++  iterator end() { return this->_M_header; }
++  const_iterator end() const { return this->_M_header; }
+   reverse_iterator rbegin() { return reverse_iterator(end()); }
+   const_reverse_iterator rbegin() const { 
+     return const_reverse_iterator(end()); 
 @@ -700,7 +700,7 @@
    size_type max_size() const { return size_type(-1); }
  
@@ -477,7 +497,16 @@
    int __len = __black_count(_M_leftmost(), _M_root());
    for (const_iterator __it = begin(); __it != end(); ++__it) {
 --- a/include/stl/stl_vector.h	2026-11-07 12:20:16.258721569 -0100
-+++ b/include/stl/stl_vector.h	2026-11-26 19:27:44.228313869 -0100
++++ b/include/stl/stl_vector.h	2026-11-26 19:59:01.590150763 -0100
+@@ -52,7 +52,7 @@
+ public:
+   typedef typename _Alloc_traits<_Tp, _Allocator>::allocator_type
+           allocator_type;
+-  allocator_type get_allocator() const { return _M_data_allocator; }
++  allocator_type get_allocator() const { return this->_M_data_allocator; }
+ 
+   _Vector_alloc_base(const allocator_type& __a)
+     : _M_data_allocator(__a), _M_start(0), _M_finish(0), _M_end_of_storage(0) 
 @@ -65,9 +65,9 @@
    _Tp* _M_end_of_storage;
  
@@ -536,6 +565,21 @@
  };
  
  #endif /* __STL_USE_STD_ALLOCATORS */
+@@ -192,10 +192,10 @@
+   void _M_insert_aux(iterator __position);
+ 
+ public:
+-  iterator begin() { return _M_start; }
+-  const_iterator begin() const { return _M_start; }
+-  iterator end() { return _M_finish; }
+-  const_iterator end() const { return _M_finish; }
++  iterator begin() { return this->_M_start; }
++  const_iterator begin() const { return this->_M_start; }
++  iterator end() { return this->_M_finish; }
++  const_iterator end() const { return this->_M_finish; }
+ 
+   reverse_iterator rbegin()
+     { return reverse_iterator(end()); }
 @@ -211,7 +211,7 @@
    size_type max_size() const
      { return size_type(-1) / sizeof(_Tp); }
@@ -1075,7 +1119,7 @@
    }
  }
 --- a/include/stl/stl_deque.h	2026-11-07 12:20:16.252721454 -0100
-+++ b/include/stl/stl_deque.h	2026-11-26 19:30:44.937675778 -0100
++++ b/include/stl/stl_deque.h	2026-11-26 19:59:01.634827714 -0100
 @@ -139,14 +139,14 @@
  #endif /* __SGI_STL_NO_ARROW_OPERATOR */
  
@@ -1208,9 +1252,18 @@
  }
  
  // See __deque_buf_size().  The only reason that the default value is 0
-@@ -533,40 +533,40 @@
-   const_iterator begin() const { return _M_start; }
-   const_iterator end() const { return _M_finish; }
+@@ -528,45 +528,45 @@
+ #endif /* __STL_USE_NAMESPACES */
+ 
+ public:                         // Basic accessors
+-  iterator begin() { return _M_start; }
+-  iterator end() { return _M_finish; }
+-  const_iterator begin() const { return _M_start; }
+-  const_iterator end() const { return _M_finish; }
++  iterator begin() { return this->_M_start; }
++  iterator end() { return this->_M_finish; }
++  const_iterator begin() const { return this->_M_start; }
++  const_iterator end() const { return this->_M_finish; }
  
 -  reverse_iterator rbegin() { return reverse_iterator(_M_finish); }
 -  reverse_iterator rend() { return reverse_iterator(_M_start); }
@@ -1396,7 +1449,8 @@
 -    if (position._M_cur == _M_start._M_cur) {
 +    if (position._M_cur == this->_M_start._M_cur) {
        push_front(__x);
-       return _M_start;
+-      return _M_start;
++      return this->_M_start;
      }
 -    else if (position._M_cur == _M_finish._M_cur) {
 +    else if (position._M_cur == this->_M_finish._M_cur) {
@@ -1573,7 +1627,8 @@
 -  if (__first == _M_start && __last == _M_finish) {
 +  if (__first == this->_M_start && __last == this->_M_finish) {
      clear();
-     return _M_finish;
+-    return _M_finish;
++    return this->_M_finish;
    }
    else {
      difference_type __n = __last - __first;
@@ -2229,7 +2284,7 @@
  
  
 --- a/include/stl/stl_list.h	2026-11-07 12:20:16.254721492 -0100
-+++ b/include/stl/stl_list.h	2026-11-26 19:30:40.076612363 -0100
++++ b/include/stl/stl_list.h	2026-11-26 20:00:19.325849432 -0100
 @@ -66,16 +66,16 @@
    _List_iterator() {}
    _List_iterator(const iterator& __x) : _M_node(__x._M_node) {}
@@ -2296,7 +2351,7 @@
    }
  
    void clear();
-@@ -232,15 +232,15 @@
+@@ -232,17 +232,21 @@
  void 
  _List_base<_Tp,_Alloc>::clear() 
  {
@@ -2316,8 +2371,14 @@
 +  this->_M_node->_M_prev = this->_M_node;
  }
  
++#ifdef GT4_HOST
++template <class _Tp, class _Alloc> class list;
++template <class _Tp, class _Alloc> inline bool operator==(const list<_Tp,_Alloc>&, const list<_Tp,_Alloc>&);
++#endif
  template <class _Tp, class _Alloc = __STL_DEFAULT_ALLOCATOR(_Tp) >
-@@ -288,29 +288,29 @@
+ class list : protected _List_base<_Tp, _Alloc> {
+   typedef _List_base<_Tp, _Alloc> _Base;
+@@ -288,32 +292,32 @@
  protected:
    _Node* _M_create_node(const _Tp& __x)
    {
@@ -2351,9 +2412,14 @@
 +  iterator begin()             { return (_Node*)(this->_M_node->_M_next); }
 +  const_iterator begin() const { return (_Node*)(this->_M_node->_M_next); }
  
-   iterator end()             { return _M_node; }
-   const_iterator end() const { return _M_node; }
-@@ -325,7 +325,7 @@
+-  iterator end()             { return _M_node; }
+-  const_iterator end() const { return _M_node; }
++  iterator end()             { return this->_M_node; }
++  const_iterator end() const { return this->_M_node; }
+ 
+   reverse_iterator rbegin() 
+     { return reverse_iterator(end()); }
+@@ -325,7 +329,7 @@
    const_reverse_iterator rend() const
      { return const_reverse_iterator(begin()); }
  
@@ -2362,7 +2428,7 @@
    size_type size() const {
      size_type __result = 0;
      distance(begin(), end(), __result);
-@@ -338,10 +338,10 @@
+@@ -338,10 +342,10 @@
    reference back() { return *(--end()); }
    const_reference back() const { return *(--end()); }
  
@@ -2375,7 +2441,7 @@
      __tmp->_M_next = __position._M_node;
      __tmp->_M_prev = __position._M_node->_M_prev;
      ((_Node*) (__position._M_node->_M_prev))->_M_next = __tmp;
-@@ -387,7 +387,7 @@
+@@ -387,7 +391,7 @@
      __prev_node->_M_next = __next_node;
      __next_node->_M_prev = __prev_node;
      destroy(&__position._M_node->_M_data);
@@ -2384,7 +2450,7 @@
      return iterator(__next_node);
    }
    iterator erase(iterator __first, iterator __last);
-@@ -590,7 +590,7 @@
+@@ -590,7 +594,7 @@
  }
  
  template <class _Tp, class _Alloc>
@@ -2393,7 +2459,7 @@
                                                      iterator __last)
  {
    while (__first != __last)
-@@ -710,8 +710,8 @@
+@@ -710,8 +714,8 @@
  void list<_Tp, _Alloc>::reverse() 
  {
    // Do nothing if the list has length 0 or 1.
@@ -2404,7 +2470,7 @@
      iterator __first = begin();
      ++__first;
      while (__first != end()) {
-@@ -726,8 +726,8 @@
+@@ -726,8 +730,8 @@
  void list<_Tp, _Alloc>::sort()
  {
    // Do nothing if the list has length 0 or 1.
@@ -2415,7 +2481,7 @@
      list<_Tp, _Alloc> __carry;
      list<_Tp, _Alloc> __counter[64];
      int __fill = 0;
-@@ -802,8 +802,8 @@
+@@ -802,8 +806,8 @@
  void list<_Tp, _Alloc>::sort(_StrictWeakOrdering __comp)
  {
    // Do nothing if the list has length 0 or 1.
@@ -2427,7 +2493,7 @@
      list<_Tp, _Alloc> __counter[64];
      int __fill = 0;
 --- a/include/stl/stl_slist.h	2026-11-07 12:20:16.257721550 -0100
-+++ b/include/stl/stl_slist.h	2026-11-26 19:27:44.213313673 -0100
++++ b/include/stl/stl_slist.h	2026-11-26 19:59:01.670046730 -0100
 @@ -109,13 +109,13 @@
    _Slist_node_base* _M_node;
  
@@ -2454,7 +2520,14 @@
  #ifndef __SGI_STL_NO_ARROW_OPERATOR
    pointer operator->() const { return &(operator*()); }
  #endif /* __SGI_STL_NO_ARROW_OPERATOR */
-@@ -191,9 +191,9 @@
+@@ -185,15 +185,15 @@
+ public:
+   typedef typename _Alloc_traits<_Tp,_Allocator>::allocator_type
+           allocator_type;
+-  allocator_type get_allocator() const { return _M_node_allocator; }
++  allocator_type get_allocator() const { return this->_M_node_allocator; }
+ 
+   _Slist_alloc_base(const allocator_type& __a) : _M_node_allocator(__a) {}
  
  protected:
    _Slist_node<_Tp>* _M_get_node() 
@@ -2861,8 +2934,16 @@
        while (__i < __fill && !__counter[__i].empty()) {
          __counter[__i].merge(__carry, __comp);
 --- a/include/stl/stl_bvector.h	2026-11-07 12:20:16.251721435 -0100
-+++ b/include/stl/stl_bvector.h	2026-11-26 19:27:44.210313634 -0100
-@@ -259,11 +259,11 @@
++++ b/include/stl/stl_bvector.h	2026-11-26 19:59:01.778048064 -0100
+@@ -252,18 +252,18 @@
+ public:
+   typedef typename _Alloc_traits<bool, _Allocator>::allocator_type
+           allocator_type;
+-  allocator_type get_allocator() const { return _M_data_allocator; }
++  allocator_type get_allocator() const { return this->_M_data_allocator; }
+ 
+   _Bvector_alloc_base(const allocator_type& __a)
+     : _M_data_allocator(__a), _M_start(), _M_finish(), _M_end_of_storage(0) {}
  
  protected:
    unsigned int* _M_bit_alloc(size_t __n) 
@@ -3001,6 +3082,21 @@
        }
      }
    }      
+@@ -493,10 +493,10 @@
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+ public:
+-  iterator begin() { return _M_start; }
+-  const_iterator begin() const { return _M_start; }
+-  iterator end() { return _M_finish; }
+-  const_iterator end() const { return _M_finish; }
++  iterator begin() { return this->_M_start; }
++  const_iterator begin() const { return this->_M_start; }
++  iterator end() { return this->_M_finish; }
++  const_iterator end() const { return this->_M_finish; }
+ 
+   reverse_iterator rbegin() { return reverse_iterator(end()); }
+   const_reverse_iterator rbegin() const { 
 @@ -510,7 +510,7 @@
    size_type size() const { return size_type(end() - begin()); }
    size_type max_size() const { return size_type(-1); }
@@ -3227,3 +3323,63 @@
      return __first;
    }
    void resize(size_type __new_size, bool __x = bool()) {
+--- a/include/stl/stl_map.h	2026-11-07 12:20:16.254721492 -0100
++++ b/include/stl/stl_map.h	2026-11-26 19:56:12.863969439 -0100
+@@ -38,6 +38,12 @@
+ #pragma set woff 1375
+ #endif
+ 
++#ifdef GT4_HOST
++/* host g++: the friend operator==<> / operator<<> below need the templates declared first */
++template <class _Key, class _Tp, class _Compare, class _Alloc> class map;
++template <class _Key, class _Tp, class _Compare, class _Alloc> inline bool operator==(const map<_Key,_Tp,_Compare,_Alloc>&, const map<_Key,_Tp,_Compare,_Alloc>&);
++template <class _Key, class _Tp, class _Compare, class _Alloc> inline bool operator<(const map<_Key,_Tp,_Compare,_Alloc>&, const map<_Key,_Tp,_Compare,_Alloc>&);
++#endif
+ #ifndef __STL_LIMITED_DEFAULT_TEMPLATES
+ template <class _Key, class _Tp, class _Compare = less<_Key>,
+           class _Alloc = __STL_DEFAULT_ALLOCATOR(_Tp) >
+--- a/include/stl/stl_multimap.h	2026-11-07 12:20:16.255721511 -0100
++++ b/include/stl/stl_multimap.h	2026-11-26 19:56:12.867969488 -0100
+@@ -38,6 +38,12 @@
+ #pragma set woff 1375
+ #endif
+ 
++#ifdef GT4_HOST
++/* host g++: the friend operator==<> / operator<<> below need the templates declared first */
++template <class _Key, class _Tp, class _Compare, class _Alloc> class multimap;
++template <class _Key, class _Tp, class _Compare, class _Alloc> inline bool operator==(const multimap<_Key,_Tp,_Compare,_Alloc>&, const multimap<_Key,_Tp,_Compare,_Alloc>&);
++template <class _Key, class _Tp, class _Compare, class _Alloc> inline bool operator<(const multimap<_Key,_Tp,_Compare,_Alloc>&, const multimap<_Key,_Tp,_Compare,_Alloc>&);
++#endif
+ #ifndef __STL_LIMITED_DEFAULT_TEMPLATES
+ template <class _Key, class _Tp, class _Compare = less<_Key>,
+           class _Alloc = __STL_DEFAULT_ALLOCATOR(_Tp) >
+--- a/include/stl/stl_set.h	2026-11-07 12:20:16.257721550 -0100
++++ b/include/stl/stl_set.h	2026-11-26 19:56:12.872969549 -0100
+@@ -38,6 +38,12 @@
+ #pragma set woff 1375
+ #endif
+ 
++#ifdef GT4_HOST
++/* host g++: the friend operator==<> / operator<<> below need the templates declared first */
++template <class _Key, class _Compare, class _Alloc> class set;
++template <class _Key, class _Compare, class _Alloc> inline bool operator==(const set<_Key,_Compare,_Alloc>&, const set<_Key,_Compare,_Alloc>&);
++template <class _Key, class _Compare, class _Alloc> inline bool operator<(const set<_Key,_Compare,_Alloc>&, const set<_Key,_Compare,_Alloc>&);
++#endif
+ #ifndef __STL_LIMITED_DEFAULT_TEMPLATES
+ template <class _Key, class _Compare = less<_Key>,
+           class _Alloc = __STL_DEFAULT_ALLOCATOR(_Key) >
+--- a/include/stl/stl_multiset.h	2026-11-07 12:20:16.255721511 -0100
++++ b/include/stl/stl_multiset.h	2026-11-26 19:56:12.879766259 -0100
+@@ -38,6 +38,12 @@
+ #pragma set woff 1375
+ #endif
+ 
++#ifdef GT4_HOST
++/* host g++: the friend operator==<> / operator<<> below need the templates declared first */
++template <class _Key, class _Compare, class _Alloc> class multiset;
++template <class _Key, class _Compare, class _Alloc> inline bool operator==(const multiset<_Key,_Compare,_Alloc>&, const multiset<_Key,_Compare,_Alloc>&);
++template <class _Key, class _Compare, class _Alloc> inline bool operator<(const multiset<_Key,_Compare,_Alloc>&, const multiset<_Key,_Compare,_Alloc>&);
++#endif
+ #ifndef __STL_LIMITED_DEFAULT_TEMPLATES
+ template <class _Key, class _Compare = less<_Key>, 
+           class _Alloc = __STL_DEFAULT_ALLOCATOR(_Key) >

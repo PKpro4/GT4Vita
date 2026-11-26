@@ -33,7 +33,27 @@ def provide_table():
     return out
 
 
+_NMC = {}
+_NMC_PATH = None
+def _nmc_load():
+    global _NMC, _NMC_PATH
+    if _NMC_PATH is None:
+        _NMC_PATH = os.path.join(os.environ.get("PORT_ROOT", "."), "build", "port", "nmcache.json")
+        try: _NMC = json.load(open(_NMC_PATH))
+        except Exception: _NMC = {}
+def nmc_save():
+    if _NMC_PATH:
+        json.dump(_NMC, open(_NMC_PATH, "w"))
 def nm(o):
+    """nm of one object, cached by (mtime, size): only changed objects are rescanned."""
+    _nmc_load()
+    st = os.stat(o); key = "%d:%d" % (st.st_mtime_ns, st.st_size)
+    c = _NMC.get(o)
+    if c and c[0] == key: return o, c[1], set(c[2])
+    _, d, u = _nm_raw(o)
+    _NMC[o] = [key, d, sorted(u)]
+    return o, d, u
+def _nm_raw(o):
     r = subprocess.run(["nm", "-P", o], capture_output=True, text=True, errors="replace")
     d, u = {}, set()
     for line in r.stdout.splitlines():
@@ -98,6 +118,7 @@ def main():
     objs = glob.glob(os.path.join(OUT, "obj", "*.o"))
     with ThreadPoolExecutor(12) as ex:
         res = list(ex.map(nm, objs))
+    nmc_save()
     defined = {}
     for o, d, _ in res:
         for s, k in d.items():
@@ -128,6 +149,24 @@ def main():
         if cand:
             host_fn[a] = cand[0]
             file_fn += 1
+    # the same for objects named after a symbol_addrs.txt name (DirectivityMicrophone__structor_0.cpp defines a real
+    # C++ constructor, which has no address in its own name): src__race__DirectivityMicrophone__<stem>.o
+    stem_fn = 0
+    for o, d, _ in res:
+        parts = re.sub(r"\.o$", "", os.path.basename(o)).split("__")
+        a = None
+        for k in (2, 3, 1):
+            if len(parts) >= k:
+                a = provide.get("__".join(parts[-k:]))
+                if a is not None: break
+        if a is None or a in host_fn or not (TEXT_START <= a < DATA_START):
+            continue
+        cand = sorted((x for x, k in d.items() if k in "TW" and x.startswith("_Z")
+                       and (address(x, dmn(x), provide) is None or address(x, dmn(x), provide) >= DATA_START)), key=lambda x: ("C1" not in x and "D1" not in x, x))
+        if cand:
+            host_fn[a] = cand[0]
+            stem_fn += 1
+    print("methods located by their symbol_addrs object name:", stem_fn)
     print("methods located by their file name:", file_fn)
     # constructors/destructors of classes named after a data address (D_00689D90) carry an asm label
     # (func_00575AE0) in the class declaration; callers in other files reference the C2/D2 variant by

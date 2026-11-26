@@ -135,6 +135,9 @@ def fix(t):
     # mfc0 Status/Count: no interrupts to report on the host
     t = re.sub(ASM + r'\(\s*"mfc0 %0, ?\$\d+"\s*:\s*"=r"\((\w+)\)\s*\)\s*;', r'\1 = 0;', t)
     t = generic(t)
+    # throw() on a virtual destructor: modern g++ rejects derived destructors without it ("looser exception
+    # specification"); exceptions are off in the host build anyway
+    t = re.sub(r'(virtual\s+~\s*\w+\s*\(\s*(?:void)?\s*\))\s*throw\s*\(\s*\)', r'\1', t)
     # s128/u128 come from port/include/types.h on the host (a 16-byte struct): drop the file's own copies
     if re.search(r'#\s*include\s*[<"]types\.h[>"]', t):
         t = re.sub(r'typedef\s+(?:unsigned\s+|signed\s+)?int\s+([su]128)\s+__attribute__\s*\(\(\s*mode\s*\(\s*TI\s*\)\s*\)\)\s*;', r'/* host: \1 from types.h */', t)

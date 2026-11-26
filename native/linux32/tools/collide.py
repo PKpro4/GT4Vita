@@ -19,3 +19,4 @@ with ThreadPoolExecutor(12) as ex:
     res = [r for r in ex.map(one, glob.glob(os.path.join(OUT, "obj", "*.o"))) if r[1]]
 for o, h in res: print(os.path.basename(o), h)
 print(len(res), "objects renamed")
+resolve.nmc_save()
