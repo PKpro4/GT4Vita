@@ -314,6 +314,20 @@ void start(int ch) {
     static const bool trace = std::getenv("PS2_TRACE_DMA") != nullptr;
     if (trace) std::fprintf(stderr, "[dma] ch%d chcr 0x%08X madr 0x%08X qwc %u tadr 0x%08X thread %d%s\n", ch, c.chcr, c.madr, c.qwc, c.tadr,
                             kernel::current_thread(), kernel::in_handler() ? " (handler)" : "");
+    // PS2_TRACE_DMA=2: which game code started the transfer (return address + code addresses found on the stack)
+    static const bool who = [] { const char *e = std::getenv("PS2_TRACE_DMA"); return e && e[0] == '2'; }();
+    if (who && (ch == 1 || ch == 2)) {
+        const std::uint32_t sp = g_cpu.r[29].w[0];
+        std::fprintf(stderr, "[dmawho] n %llu ch%d ra %08X stack:", static_cast<unsigned long long>(g_starts[ch]), ch, g_cpu.r[31].w[0]);
+        int n = 0;
+        for (std::uint32_t o = 0; o < 0x400 && n < 10; o += 4) {
+            if (sp + o + 4 > kRamSize) break;
+            std::uint32_t v;
+            std::memcpy(&v, g_ram + sp + o, 4);
+            if (v >= 0x00100000u && v < 0x00617A80u && !(v & 3u)) { std::fprintf(stderr, " %08X", v); ++n; }
+        }
+        std::fprintf(stderr, "\n");
+    }
     if (ch == 5 || ch == 6 || ch == 7) {
         finish(ch);
         return;

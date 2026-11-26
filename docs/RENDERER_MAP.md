@@ -156,3 +156,26 @@ Reading the result:
 | 004AAA20 | func_004AAA20 | 208 | 1 | 2 |
 | 004AA4A0 | func_004AA4A0 | 184 | 1 | 0 |
 | 004A8F78 | func_004A8F78 | 56 | 1 | 2 |
+
+## Runtime finding: one flush function per frame (PC run, 2026-11-26)
+
+`PS2_TRACE_DMA=2` (new, `engine/runtime/src/dmac.cpp`) prints, for every VIF1 (ch1) and GIF (ch2) transfer,
+the return address and the code addresses found on the guest stack. A scripted PC run from boot to a race
+(`--press` cross every 400 frames from frame 1800, `--run 9500`, PS2_GS=hw, PS2_ONE_THREAD=1; it passes the logos,
+title, menu, car selection and reaches the Nürburgring; 18 frames saved) gave 399,412 transfers:
+
+| who | transfers | meaning |
+|---|---|---|
+| `func_004ABA50` called from `func_004A11F8` (return into `func_00107878`) | 9,381 VIF1 + 9,380 GIF, about **one pair per frame** | the end-of-frame "kick the display list" call |
+| `func_004AB668` | 56 + 28 | other kick path (used at scene changes) |
+| return address 0 (started inside a handler or a DMA chain, no guest caller) | 380,567 GIF | path-3 / chained transfers: the bulk of the traffic, so it comes from **inside the display list**, not from separate game calls |
+
+So the game builds each frame's display list in memory and hands it over once (`func_004ABA50`); the
+~40 GIF transfers per frame come from inside that list. A native renderer therefore has two options:
+read the list at that one call (parse the same VIF/GIF packets natively, no GS emulation), or replace
+the functions that write the list. The first is the smaller job and is track B's "renderer fed from the
+draw lists".
+
+Next steps: per-frame kick counts for menu vs race (add the frame number to `[dmawho]`; `g_frames` is
+private to system.cpp), then a dump of one race frame's list with the packet types, to see how many
+draws use the post-effects (page 11936/12576/12224 buffers).
