@@ -4,7 +4,7 @@ S=/tmp/claude-1000/-home-paul/a3579e3b-bc54-4cef-9391-b61602d1136a/scratchpad/ag
 N=$1; cd $S; export PORT_ROOT=$S/work; rm -f finished$N
 (cd work && python3 ../tools/build_objects.py --jobs 4 --timeout 120 > ../bo$N.log 2>&1)
 python3 tools/ctorlabels.py > ctor$N.log 2>&1
-python3 tools/localweak.py > weak$N.log 2>&1
+(cd work && python3 ../tools/localweak.py > ../weak$N.log 2>&1)
 python3 tools/collide.py > collide$N.log 2>&1
 python3 tools/resolve.py > resolve$N.log 2>&1
 python3 tools/vtmap.py >> resolve$N.log 2>&1

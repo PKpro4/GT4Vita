@@ -308,6 +308,7 @@ for p in files:
             given = []
         if dep == 0:
             after = t[c + 1:c + 40].lstrip()
+            after = re.sub(r"^(throw\s*\(\s*\)\s*)", "", after)  # g++ writes `f(...) throw();`
             is_def = bool(re.match(r"(const\s*)?\{", after))
             if is_def and a in changed:
                 if (p, a) not in done_defs:
