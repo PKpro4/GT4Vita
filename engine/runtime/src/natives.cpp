@@ -823,7 +823,8 @@ bool decode_slice(Cpu &c, bool &handed) {
     // pictures are not decoded. Each slice is skipped to the next start code (MPEG keeps
     // 00 00 01 out of slice data) and its row of macroblocks is copied from the forward
     // reference, the picture shown just before. Only when the whole slice is in reach.
-    static const bool skip_b = std::getenv("PS2_MOVIE_SKIP_B") != nullptr;
+    // Known broken (test 45: the intro movie stays one flat grey on the Vita and the PC): only with =force.
+    static const bool skip_b = [] { const char *e = std::getenv("PS2_MOVIE_SKIP_B"); return e && std::strcmp(e, "force") == 0; }();
     const bool skip = skip_b && g32(0x00654DA0u) == 3 && g32(0x00654DB8u) == 3 && ipu::input_ready(64u * 1024u, 2);
     // 0x00564558
     next_start_code();
