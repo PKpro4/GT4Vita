@@ -2024,3 +2024,15 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   their `__asm__("func_ADDR")` label, and a method named `func_ADDR` takes that address, not its class's.
   Result: the 32-bit Linux build now gets through all static constructors and runs game code from `main`
   (func_00107F08 -> 004AE1B8 -> 004ACC68); the next crash is a null `this` (fault address 0x3c) in func_004B0708.
+
+- **Native build, next blocker (2026-11-26 evening): functions with no host C.** After the vtable fix, `main` runs game
+  code and stops at func_00578968 (a C-like SDK/libc function in 0x55xxxx-0x57xxxx, no decomp source yet):
+  its logging stub returns 0 and the caller dereferences it (null + 0x3c). 1,222 PS2 functions have no host C
+  (20 were hit before this crash: 005763B8, 00572438, 005B28F0, 00572C40, 00568230, 0055E948, 005B72A8, 00576140,
+  00556BB8, 0057FBEC, 00327578, 00576418, 00576640, 002E3100, 0025C560, 001C53C8, 0012C250, 005B1028, 00578968).
+  Two ways forward: (1) write each by hand from the MIPS (thread/semaphore/heap wrappers are small, the
+  kernel.c pthread layer already exists), or (2) a hybrid: our own recompiler's output (engine/generated/gt4/unit_*.cpp)
+  already contains every function; a stub could load its arguments into a `Cpu`, call the generated
+  `unit_XXXX(c, block, 0)` and return `v0`, if `g_ram` is made the identity mapping (PS2 RAM mapped at its own
+  addresses in the Linux32 process, which it already is). (2) would remove the whole 1,222-function gap at once
+  but couples the two runtimes; try it on one function first (func_00578968).
