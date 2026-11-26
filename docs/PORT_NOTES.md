@@ -2059,3 +2059,16 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   Run 12: all static constructors and the ADHOC pool init pass with no stub hit; the next crash was fixed by step 6.
   Remaining compile failures: ~14 sources with VU0 macro-mode asm (lqc2/sqc2/vmadd*), 4 C++ exception sources.
   Iteration is slow (a relink is ~15 min: nm over 30,000 objects; now cached) - batch changes.
+
+- **Native build blocker found (2026-11-26 22:00): the C++ object layout differs from ee-gcc 2.96.** `func_00577948`
+  (hand-written VEntry code) reads the vtable pointer at object offset 4 (ee-gcc 2.x puts the vptr AFTER the data
+  members declared before the first `virtual`, `struct func_00577DF0 { s32 m0; virtual ~...(); }` -> vptr at 4);
+  modern g++ (Itanium ABI, and MSVC) puts it at offset 0. A class built by a host-compiled constructor (here
+  `D_00689E00::D_00689E00`) is then read wrongly by every raw-offset function that touches the same object
+  (run 15 crashes jumping into a host stack word). At least 288 sources have data members before the first
+  `virtual` (1,510 mention `virtual`). Fix options, none cheap: (a) build the C++ with a gcc 2.95/2.96-ABI i386 compiler
+  (old front end = same layout and old mangling, but gcc 2.95.3 must first be built on a 2026 host); (b) a source
+  rewrite of those classes to explicit `void *vptr` members at the PS2 offset plus hand-written virtual calls
+  (it undoes what the decompilers chose to write); (c) a g++ plugin/patch for vptr placement (none exists).
+  The Vita ARM build has the identical problem (arm-gcc is Itanium), so this decides track B's feasibility, not the
+  PC spike. Everything else on the way (compile errors, STL, ODR, arity, SDK functions) was solvable and is scripted.
