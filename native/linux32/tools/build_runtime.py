@@ -34,6 +34,7 @@ def main():
     print(f"{n} kernel-call stubs -> build/port/gen/kcalls.c")
     for src, name in [(os.path.join(RT, "kernel.c"), "port__kernel.o"),
                       (os.path.join(RT, "ps2_libc.c"), "port__ps2_libc.o"),
+                      (os.path.join(RT, "sdk_host.c"), "port__sdk_host.o"),
                       (os.path.join(GEN, "kcalls.c"), "port__kcalls.o")]:
         r = subprocess.run(["gcc", "-m32", "-c", "-O0", "-g", "-fno-omit-frame-pointer", "-fno-pic", "-w", "-fno-builtin", src,
                             "-o", os.path.join(OBJ, name)], capture_output=True, text=True)

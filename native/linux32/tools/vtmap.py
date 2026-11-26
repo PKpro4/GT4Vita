@@ -7,6 +7,17 @@ import json, os, re, subprocess, sys, tempfile, shutil
 from concurrent.futures import ThreadPoolExecutor
 ROOT = os.environ["PORT_ROOT"]; OUT = os.path.join(ROOT, "build", "port")
 syms = json.load(open(os.path.join(OUT, "vtsyms.json")))  # [[symbol, ps2addr], ...]
+# reuse the last result when the same symbols are wanted and no mapped source changed since
+_prev = os.path.join(OUT, "vtmap.json")
+if os.path.exists(_prev):
+    try:
+        old = json.load(open(_prev))
+        srcs = {v["src"] for v in old["map"].values() if v}
+        if old.get("syms") == sorted(s for s, _ in syms) and not old["bad"] and \
+           all(os.path.getmtime(x) <= os.path.getmtime(_prev) for x in srcs):
+            print(len(srcs), "classes mapped (cached);", 0, "unmapped: []"); sys.exit(0)
+    except Exception:
+        pass
 def cls(sym):
     r = subprocess.run(["c++filt", sym], capture_output=True, text=True).stdout.strip()
     return r.replace("vtable for ", "")
@@ -62,5 +73,5 @@ for c, txt, p in out:
         ps2 += 1
     res[c] = {"slots": slots, "n_ps2": ps2, "src": p, "names": fn}
 mp = {s: res.get(names[s]) for s, _ in syms}
-json.dump({"map": mp, "bad": bad}, open(os.path.join(OUT, "vtmap.json"), "w"), indent=1)
+json.dump({"map": mp, "bad": bad, "syms": sorted(s for s, _ in syms)}, open(os.path.join(OUT, "vtmap.json"), "w"), indent=1)
 print(len(res), "classes mapped;", len(bad), "unmapped:", list(bad.items())[:5])

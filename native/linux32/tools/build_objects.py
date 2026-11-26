@@ -6,7 +6,9 @@ hangs gcc's x87 register stack) is listed in build/port/failed.json with its fir
 
     python port/tools/build_objects.py [--jobs 12] [--timeout 60]
 """
-import argparse, json, os, re, shlex, subprocess
+import argparse, json, os, re, shlex, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hostfix
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.environ["PORT_ROOT"]
@@ -31,14 +33,23 @@ def build(path, timeout):
     if os.path.exists(o) and os.path.getmtime(o) >= os.path.getmtime(path):
         return path, True, None
     cpp = path.endswith(".cpp")
-    cmd = [("g++" if cpp else "gcc")] + COMMON + \
-          (CXXFLAGS if cpp else CFLAGS) + [path, "-o", o]
+    src = path
+    try:
+        t, changed = hostfix.fix(open(path, errors="replace").read())
+    except Exception:
+        changed = False
+    if changed:  # PS2-only inline asm rewritten for the host: compile a copy
+        src = os.path.join(OUT, "hostsrc", os.path.relpath(path, ROOT))
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        open(src, "w").write(t)
+    cmd = [("g++" if cpp else "gcc")] + COMMON + ["-iquote", os.path.dirname(path)] + \
+          (CXXFLAGS if cpp else CFLAGS) + [src, "-o", o]
     if cpp:
         # modern g++ ends a non-void function that falls off its end with ud2; the PS2 code (and
         # ee-gcc 2.96) just returns whatever is in the result register. Compile to assembly,
         # turn those ud2 into leave+ret, assemble.
         asm = o[:-2] + ".s"
-        cmd = " ".join(shlex.quote(x) for x in cmd[:-3] + [path, "-S", "-o", asm])
+        cmd = " ".join(shlex.quote(x) for x in cmd[:-3] + [src, "-S", "-o", asm])
         cmd += " && sed -i 's/^\\tud2$/\\tleave\\n\\tret/' " + shlex.quote(asm) + " && gcc -m32 -c " + shlex.quote(asm) + " -o " + shlex.quote(o) + " && rm -f " + shlex.quote(asm)
         cmd = ["sh", "-c", cmd]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)

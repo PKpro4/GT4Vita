@@ -1,0 +1,3229 @@
+--- a/include/types.h	2026-11-07 12:20:16.258721569 -0100
++++ b/include/types.h	2026-11-26 18:45:01.668452427 -0100
+@@ -6,6 +6,11 @@
+ typedef signed char s8; typedef unsigned char u8; typedef short s16; typedef unsigned short u16;
+ typedef int s32; typedef unsigned int u32; typedef long long s64; typedef unsigned long long u64;
+ typedef float f32; typedef double f64;
++#if defined(GT4_HOST) && !defined(__SIZEOF_INT128__)
++/* 32-bit host: no 128-bit integers; a 16-byte vector keeps the size, alignment and plain copies */
++typedef int s128 __attribute__((vector_size(16))); typedef unsigned int u128 __attribute__((vector_size(16)));
++#else
+ typedef int s128 __attribute__((mode(TI))); typedef unsigned int u128 __attribute__((mode(TI)));
++#endif
+ 
+ #endif
+--- a/include/vu_macros.h	2026-11-07 12:20:16.259721588 -0100
++++ b/include/vu_macros.h	2026-11-26 18:45:24.103681324 -0100
+@@ -11,7 +11,11 @@
+  * a mode byte against 2, then either four `vmove.xyzw $vfN, $vf28..31` or four `lqc2`. */
+ 
+ typedef unsigned long long vu_u64;
++#if defined(GT4_HOST) && !defined(__SIZEOF_INT128__)
++typedef unsigned int vu_u128 __attribute__((vector_size(16)));
++#else
+ typedef unsigned int vu_u128 __attribute__((mode(TI)));
++#endif
+ 
+ /* $vfN = (x, y, z, w), each a 32-bit pattern in a 64-bit value. */
+ #define VU_SET_VF(n, x, y, z, w) do { vu_u64 _x = (x), _y = (y), _z = (z), _w = (w); vu_u128 _v; __asm__("pcpyld %0, %1, %2" : "=r"(_v) : "r"(_w << 32 | _z), "r"(_y << 32 | _x)); __asm__ volatile("qmtc2.i %0, $vf" #n : : "r"(_v)); } while (0)
+--- a/include/spr.h	2026-11-07 12:20:16.249841013 -0100
++++ b/include/spr.h	2026-11-26 18:45:24.102429433 -0100
+@@ -13,7 +13,11 @@
+ static inline void *spr_base(void)
+ {
+     void *p;
+-    __asm__("li %0, 0x70002000" : "=r"(p));
++#ifdef GT4_HOST
++    p = (void *)0x70002000;
++#else
++    p = 0x70002000;
++#endif
+     return p;
+ }
+ 
+--- a/include/ee_kernel.h	2026-11-07 12:20:16.166719805 -0100
++++ b/include/ee_kernel.h	2026-11-26 18:45:44.910945407 -0100
+@@ -7,12 +7,21 @@
+  * 00555290, 00557AF0, 0055EB08, 004AB668, 005036D8); two separate one-instruction asms do not.
+  * Owner's rule (2026-10-15): the most faithful source wins, so this macro, and no other
+  * multi-instruction asm. */
++#ifdef GT4_HOST
++#define ExitHandler() ((void)0)
++#else
+ #define ExitHandler() __asm__ volatile("sync.l; ei")
++#endif
+ 
+ /* The module gp switch of the EE kernel header (GetGp/SetGp): code that calls back into another
+  * module (Sony's SIF command handler, 005B0E30) saves $gp, loads the callee's, and restores it.
+  * Retail moves $gp with `daddu`, one instruction each way. Like the kernel header, both clobber
+  * memory, so what the callee may have changed is loaded again after the switch (005B0E30). */
++#ifdef GT4_HOST
++static void *gt4_host_gp;
++static __inline__ void *GetGp(void) { return gt4_host_gp; }
++static __inline__ void *SetGp(void *gp) { void *o = gt4_host_gp; gt4_host_gp = gp; return o; }
++#else
+ static __inline__ void *GetGp(void)
+ {
+     void *gp;
+@@ -28,4 +37,6 @@
+     return old;
+ }
+ 
++#endif /* GT4_HOST */
++
+ #endif
+--- a/include/libio_legacy.h	2026-11-07 12:20:16.247721358 -0100
++++ b/include/libio_legacy.h	2026-11-26 19:30:40.058612128 -0100
+@@ -221,7 +221,11 @@
+ typedef __builtin_va_list __gnuc_va_list;
+ #endif
+ typedef __gnuc_va_list va_list;
++#ifdef GT4_HOST
++#define va_start(v, l) __builtin_va_start((v), l)
++#else
+ #define va_start(v, l) __builtin_stdarg_start((v), l)
++#endif
+ #define va_arg(v, t) __builtin_va_arg((v), t)
+ #define va_end(v) __builtin_va_end(v)
+ #endif
+--- a/include/stl/stl_alloc.h	2026-11-07 12:20:16.250721416 -0100
++++ b/include/stl/stl_alloc.h	2026-11-26 18:45:01.590810050 -0100
+@@ -698,7 +698,7 @@
+ size_t __default_alloc_template<__threads, __inst>::_S_heap_size = 0;
+ 
+ template <bool __threads, int __inst>
+-__default_alloc_template<__threads, __inst>::_Obj* __VOLATILE
++typename __default_alloc_template<__threads, __inst>::_Obj* __VOLATILE
+ __default_alloc_template<__threads, __inst> ::_S_free_list[
+     _NFREELISTS
+ ] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, };
+--- a/include/stl/stl_tree.h	2026-11-07 12:20:16.258721569 -0100
++++ b/include/stl/stl_tree.h	2026-11-26 19:27:44.221313778 -0100
+@@ -108,40 +108,40 @@
+ 
+   void _M_increment()
+   {
+-    if (_M_node->_M_right != 0) {
+-      _M_node = _M_node->_M_right;
+-      while (_M_node->_M_left != 0)
+-        _M_node = _M_node->_M_left;
++    if (this->_M_node->_M_right != 0) {
++      this->_M_node = this->_M_node->_M_right;
++      while (this->_M_node->_M_left != 0)
++        this->_M_node = this->_M_node->_M_left;
+     }
+     else {
+-      _Base_ptr __y = _M_node->_M_parent;
+-      while (_M_node == __y->_M_right) {
+-        _M_node = __y;
++      _Base_ptr __y = this->_M_node->_M_parent;
++      while (this->_M_node == __y->_M_right) {
++        this->_M_node = __y;
+         __y = __y->_M_parent;
+       }
+-      if (_M_node->_M_right != __y)
+-        _M_node = __y;
++      if (this->_M_node->_M_right != __y)
++        this->_M_node = __y;
+     }
+   }
+ 
+   void _M_decrement()
+   {
+-    if (_M_node->_M_color == _S_rb_tree_red &&
+-        _M_node->_M_parent->_M_parent == _M_node)
+-      _M_node = _M_node->_M_right;
+-    else if (_M_node->_M_left != 0) {
+-      _Base_ptr __y = _M_node->_M_left;
++    if (this->_M_node->_M_color == _S_rb_tree_red &&
++        this->_M_node->_M_parent->_M_parent == this->_M_node)
++      this->_M_node = this->_M_node->_M_right;
++    else if (this->_M_node->_M_left != 0) {
++      _Base_ptr __y = this->_M_node->_M_left;
+       while (__y->_M_right != 0)
+         __y = __y->_M_right;
+-      _M_node = __y;
++      this->_M_node = __y;
+     }
+     else {
+-      _Base_ptr __y = _M_node->_M_parent;
+-      while (_M_node == __y->_M_left) {
+-        _M_node = __y;
++      _Base_ptr __y = this->_M_node->_M_parent;
++      while (this->_M_node == __y->_M_left) {
++        this->_M_node = __y;
+         __y = __y->_M_parent;
+       }
+-      _M_node = __y;
++      this->_M_node = __y;
+     }
+   }
+ };
+@@ -161,10 +161,10 @@
+   typedef _Rb_tree_node<_Value>* _Link_type;
+ 
+   _Rb_tree_iterator() {}
+-  _Rb_tree_iterator(_Link_type __x) { _M_node = __x; }
+-  _Rb_tree_iterator(const iterator& __it) { _M_node = __it._M_node; }
++  _Rb_tree_iterator(_Link_type __x) { this->_M_node = __x; }
++  _Rb_tree_iterator(const iterator& __it) { this->_M_node = __it._M_node; }
+ 
+-  reference operator*() const { return _Link_type(_M_node)->_M_value_field; }
++  reference operator*() const { return _Link_type(this->_M_node)->_M_value_field; }
+ #ifndef __SGI_STL_NO_ARROW_OPERATOR
+   pointer operator->() const { return &(operator*()); }
+ #endif /* __SGI_STL_NO_ARROW_OPERATOR */
+@@ -451,9 +451,9 @@
+   _Rb_tree_node<_Tp>* _M_header;
+ 
+   _Rb_tree_node<_Tp>* _M_get_node() 
+-    { return _M_node_allocator.allocate(1); }
++    { return this->_M_node_allocator.allocate(1); }
+   void _M_put_node(_Rb_tree_node<_Tp>* __p) 
+-    { _M_node_allocator.deallocate(__p, 1); }
++    { this->_M_node_allocator.deallocate(__p, 1); }
+ };
+ 
+ // Specialization for instanceless allocators.
+@@ -488,8 +488,8 @@
+   typedef typename _Base::allocator_type allocator_type;
+ 
+   _Rb_tree_base(const allocator_type& __a) 
+-    : _Base(__a) { _M_header = _M_get_node(); }
+-  ~_Rb_tree_base() { _M_put_node(_M_header); }
++    : _Base(__a) { this->_M_header = this->_M_get_node(); }
++  ~_Rb_tree_base() { this->_M_put_node(this->_M_header); }
+ 
+ };
+ 
+@@ -502,8 +502,8 @@
+   allocator_type get_allocator() const { return allocator_type(); }
+ 
+   _Rb_tree_base(const allocator_type&) 
+-    : _M_header(0) { _M_header = _M_get_node(); }
+-  ~_Rb_tree_base() { _M_put_node(_M_header); }
++    : _M_header(0) { this->_M_header = this->_M_get_node(); }
++  ~_Rb_tree_base() { this->_M_put_node(this->_M_header); }
+ 
+ protected:
+   _Rb_tree_node<_Tp>* _M_header;
+@@ -551,17 +551,17 @@
+ 
+   _Link_type _M_create_node(const value_type& __x)
+   {
+-    _Link_type __tmp = _M_get_node();
++    _Link_type __tmp = this->_M_get_node();
+     __STL_TRY {
+       construct(&__tmp->_M_value_field, __x);
+     }
+-    __STL_UNWIND(_M_put_node(__tmp));
++    __STL_UNWIND(this->_M_put_node(__tmp));
+     return __tmp;
+   }
+ 
+   _Link_type _M_clone_node(_Link_type __x)
+   {
+-    _Link_type __tmp = _M_create_node(__x->_M_value_field);
++    _Link_type __tmp = this->_M_create_node(__x->_M_value_field);
+     __tmp->_M_color = __x->_M_color;
+     __tmp->_M_left = 0;
+     __tmp->_M_right = 0;
+@@ -571,7 +571,7 @@
+   void destroy_node(_Link_type __p)
+   {
+     destroy(&__p->_M_value_field);
+-    _M_put_node(__p);
++    this->_M_put_node(__p);
+   }
+ 
+ protected:
+@@ -579,11 +579,11 @@
+   _Compare _M_key_compare;
+ 
+   _Link_type& _M_root() const 
+-    { return (_Link_type&) _M_header->_M_parent; }
++    { return (_Link_type&) this->_M_header->_M_parent; }
+   _Link_type& _M_leftmost() const 
+-    { return (_Link_type&) _M_header->_M_left; }
++    { return (_Link_type&) this->_M_header->_M_left; }
+   _Link_type& _M_rightmost() const 
+-    { return (_Link_type&) _M_header->_M_right; }
++    { return (_Link_type&) this->_M_header->_M_right; }
+ 
+   static _Link_type& _S_left(_Link_type __x)
+     { return (_Link_type&)(__x->_M_left); }
+@@ -660,8 +660,8 @@
+     if (__x._M_root() == 0)
+       _M_empty_initialize();
+     else {
+-      _S_color(_M_header) = _S_rb_tree_red;
+-      _M_root() = _M_copy(__x._M_root(), _M_header);
++      _S_color(this->_M_header) = _S_rb_tree_red;
++      _M_root() = _M_copy(__x._M_root(), this->_M_header);
+       _M_leftmost() = _S_minimum(_M_root());
+       _M_rightmost() = _S_maximum(_M_root());
+     }
+@@ -673,11 +673,11 @@
+ 
+ private:
+   void _M_empty_initialize() {
+-    _S_color(_M_header) = _S_rb_tree_red; // used to distinguish header from 
++    _S_color(this->_M_header) = _S_rb_tree_red; // used to distinguish header from 
+                                           // __root, in iterator.operator++
+     _M_root() = 0;
+-    _M_leftmost() = _M_header;
+-    _M_rightmost() = _M_header;
++    _M_leftmost() = this->_M_header;
++    _M_rightmost() = this->_M_header;
+   }
+ 
+ public:    
+@@ -700,7 +700,7 @@
+   size_type max_size() const { return size_type(-1); }
+ 
+   void swap(_Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>& __t) {
+-    __STD::swap(_M_header, __t._M_header);
++    __STD::swap(this->_M_header, __t._M_header);
+     __STD::swap(_M_node_count, __t._M_node_count);
+     __STD::swap(_M_key_compare, __t._M_key_compare);
+   }
+@@ -732,9 +732,9 @@
+   void clear() {
+     if (_M_node_count != 0) {
+       _M_erase(_M_root());
+-      _M_leftmost() = _M_header;
++      _M_leftmost() = this->_M_header;
+       _M_root() = 0;
+-      _M_rightmost() = _M_header;
++      _M_rightmost() = this->_M_header;
+       _M_node_count = 0;
+     }
+   }      
+@@ -803,11 +803,11 @@
+     _M_key_compare = __x._M_key_compare;        
+     if (__x._M_root() == 0) {
+       _M_root() = 0;
+-      _M_leftmost() = _M_header;
+-      _M_rightmost() = _M_header;
++      _M_leftmost() = this->_M_header;
++      _M_rightmost() = this->_M_header;
+     }
+     else {
+-      _M_root() = _M_copy(__x._M_root(), _M_header);
++      _M_root() = _M_copy(__x._M_root(), this->_M_header);
+       _M_leftmost() = _S_minimum(_M_root());
+       _M_rightmost() = _S_maximum(_M_root());
+       _M_node_count = __x._M_node_count;
+@@ -826,12 +826,12 @@
+   _Link_type __y = (_Link_type) __y_;
+   _Link_type __z;
+ 
+-  if (__y == _M_header || __x != 0 || 
++  if (__y == this->_M_header || __x != 0 || 
+       _M_key_compare(_KeyOfValue()(__v), _S_key(__y))) {
+-    __z = _M_create_node(__v);
++    __z = this->_M_create_node(__v);
+     _S_left(__y) = __z;               // also makes _M_leftmost() = __z 
+                                       //    when __y == _M_header
+-    if (__y == _M_header) {
++    if (__y == this->_M_header) {
+       _M_root() = __z;
+       _M_rightmost() = __z;
+     }
+@@ -839,7 +839,7 @@
+       _M_leftmost() = __z;   // maintain _M_leftmost() pointing to min node
+   }
+   else {
+-    __z = _M_create_node(__v);
++    __z = this->_M_create_node(__v);
+     _S_right(__y) = __z;
+     if (__y == _M_rightmost())
+       _M_rightmost() = __z;  // maintain _M_rightmost() pointing to max node
+@@ -847,7 +847,7 @@
+   _S_parent(__z) = __y;
+   _S_left(__z) = 0;
+   _S_right(__z) = 0;
+-  _Rb_tree_rebalance(__z, _M_header->_M_parent);
++  _Rb_tree_rebalance(__z, this->_M_header->_M_parent);
+   ++_M_node_count;
+   return iterator(__z);
+ }
+@@ -858,7 +858,7 @@
+ _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>
+   ::insert_equal(const _Value& __v)
+ {
+-  _Link_type __y = _M_header;
++  _Link_type __y = this->_M_header;
+   _Link_type __x = _M_root();
+   while (__x != 0) {
+     __y = __x;
+@@ -876,7 +876,7 @@
+ _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>
+   ::insert_unique(const _Value& __v)
+ {
+-  _Link_type __y = _M_header;
++  _Link_type __y = this->_M_header;
+   _Link_type __x = _M_root();
+   bool __comp = true;
+   while (__x != 0) {
+@@ -902,14 +902,14 @@
+ _Rb_tree<_Key, _Val, _KeyOfValue, _Compare, _Alloc>
+   ::insert_unique(iterator __position, const _Val& __v)
+ {
+-  if (__position._M_node == _M_header->_M_left) { // begin()
++  if (__position._M_node == this->_M_header->_M_left) { // begin()
+     if (size() > 0 && 
+         _M_key_compare(_KeyOfValue()(__v), _S_key(__position._M_node)))
+       return _M_insert(__position._M_node, __position._M_node, __v);
+     // first argument just needs to be non-null 
+     else
+       return insert_unique(__v).first;
+-  } else if (__position._M_node == _M_header) { // end()
++  } else if (__position._M_node == this->_M_header) { // end()
+     if (_M_key_compare(_S_key(_M_rightmost()), _KeyOfValue()(__v)))
+       return _M_insert(0, _M_rightmost(), __v);
+     else
+@@ -935,14 +935,14 @@
+ _Rb_tree<_Key,_Val,_KeyOfValue,_Compare,_Alloc>
+   ::insert_equal(iterator __position, const _Val& __v)
+ {
+-  if (__position._M_node == _M_header->_M_left) { // begin()
++  if (__position._M_node == this->_M_header->_M_left) { // begin()
+     if (size() > 0 && 
+         _M_key_compare(_KeyOfValue()(__v), _S_key(__position._M_node)))
+       return _M_insert(__position._M_node, __position._M_node, __v);
+     // first argument just needs to be non-null 
+     else
+       return insert_equal(__v);
+-  } else if (__position._M_node == _M_header) {// end()
++  } else if (__position._M_node == this->_M_header) {// end()
+     if (!_M_key_compare(_KeyOfValue()(__v), _S_key(_M_rightmost())))
+       return _M_insert(0, _M_rightmost(), __v);
+     else
+@@ -1027,9 +1027,9 @@
+ {
+   _Link_type __y = 
+     (_Link_type) _Rb_tree_rebalance_for_erase(__position._M_node,
+-                                              _M_header->_M_parent,
+-                                              _M_header->_M_left,
+-                                              _M_header->_M_right);
++                                              this->_M_header->_M_parent,
++                                              this->_M_header->_M_left,
++                                              this->_M_header->_M_right);
+   destroy_node(__y);
+   --_M_node_count;
+ }
+@@ -1114,7 +1114,7 @@
+ typename _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>::iterator 
+ _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>::find(const _Key& __k)
+ {
+-  _Link_type __y = _M_header;      // Last node which is not less than __k. 
++  _Link_type __y = this->_M_header;      // Last node which is not less than __k. 
+   _Link_type __x = _M_root();      // Current node. 
+ 
+   while (__x != 0) 
+@@ -1133,7 +1133,7 @@
+ typename _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>::const_iterator 
+ _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>::find(const _Key& __k) const
+ {
+-  _Link_type __y = _M_header; /* Last node which is not less than __k. */
++  _Link_type __y = this->_M_header; /* Last node which is not less than __k. */
+   _Link_type __x = _M_root(); /* Current node. */
+ 
+   while (__x != 0) {
+@@ -1165,7 +1165,7 @@
+ _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>
+   ::lower_bound(const _Key& __k)
+ {
+-  _Link_type __y = _M_header; /* Last node which is not less than __k. */
++  _Link_type __y = this->_M_header; /* Last node which is not less than __k. */
+   _Link_type __x = _M_root(); /* Current node. */
+ 
+   while (__x != 0) 
+@@ -1183,7 +1183,7 @@
+ _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>
+   ::lower_bound(const _Key& __k) const
+ {
+-  _Link_type __y = _M_header; /* Last node which is not less than __k. */
++  _Link_type __y = this->_M_header; /* Last node which is not less than __k. */
+   _Link_type __x = _M_root(); /* Current node. */
+ 
+   while (__x != 0) 
+@@ -1201,7 +1201,7 @@
+ _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>
+   ::upper_bound(const _Key& __k)
+ {
+-  _Link_type __y = _M_header; /* Last node which is greater than __k. */
++  _Link_type __y = this->_M_header; /* Last node which is greater than __k. */
+   _Link_type __x = _M_root(); /* Current node. */
+ 
+    while (__x != 0) 
+@@ -1219,7 +1219,7 @@
+ _Rb_tree<_Key,_Value,_KeyOfValue,_Compare,_Alloc>
+   ::upper_bound(const _Key& __k) const
+ {
+-  _Link_type __y = _M_header; /* Last node which is greater than __k. */
++  _Link_type __y = this->_M_header; /* Last node which is greater than __k. */
+   _Link_type __x = _M_root(); /* Current node. */
+ 
+    while (__x != 0) 
+@@ -1273,7 +1273,7 @@
+ {
+   if (_M_node_count == 0 || begin() == end())
+     return _M_node_count == 0 && begin() == end() &&
+-      _M_header->_M_left == _M_header && _M_header->_M_right == _M_header;
++      this->_M_header->_M_left == this->_M_header && this->_M_header->_M_right == this->_M_header;
+   
+   int __len = __black_count(_M_leftmost(), _M_root());
+   for (const_iterator __it = begin(); __it != end(); ++__it) {
+--- a/include/stl/stl_vector.h	2026-11-07 12:20:16.258721569 -0100
++++ b/include/stl/stl_vector.h	2026-11-26 19:27:44.228313869 -0100
+@@ -65,9 +65,9 @@
+   _Tp* _M_end_of_storage;
+ 
+   _Tp* _M_allocate(size_t __n)
+-    { return _M_data_allocator.allocate(__n); }
++    { return this->_M_data_allocator.allocate(__n); }
+   void _M_deallocate(_Tp* __p, size_t __n)
+-    { if (__p) _M_data_allocator.deallocate(__p, __n); }
++    { if (__p) this->_M_data_allocator.deallocate(__p, __n); }
+ };
+ 
+ // Specialization for allocators that have the property that we don't
+@@ -107,12 +107,12 @@
+ 
+   _Vector_base(const allocator_type& __a) : _Base(__a) {}
+   _Vector_base(size_t __n, const allocator_type& __a) : _Base(__a) {
+-    _M_start = _M_allocate(__n);
+-    _M_finish = _M_start;
+-    _M_end_of_storage = _M_start + __n;
++    this->_M_start = this->_M_allocate(__n);
++    this->_M_finish = this->_M_start;
++    this->_M_end_of_storage = this->_M_start + __n;
+   }
+ 
+-  ~_Vector_base() { _M_deallocate(_M_start, _M_end_of_storage - _M_start); }
++  ~_Vector_base() { this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start); }
+ };    
+ 
+ #else /* __STL_USE_STD_ALLOCATORS */
+@@ -128,12 +128,12 @@
+   _Vector_base(size_t __n, const _Alloc&)
+     : _M_start(0), _M_finish(0), _M_end_of_storage(0) 
+   {
+-    _M_start = _M_allocate(__n);
+-    _M_finish = _M_start;
+-    _M_end_of_storage = _M_start + __n;
++    this->_M_start = this->_M_allocate(__n);
++    this->_M_finish = this->_M_start;
++    this->_M_end_of_storage = this->_M_start + __n;
+   }
+ 
+-  ~_Vector_base() { _M_deallocate(_M_start, _M_end_of_storage - _M_start); }
++  ~_Vector_base() { this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start); }
+ 
+ protected:
+   _Tp* _M_start;
+@@ -142,9 +142,9 @@
+ 
+   typedef simple_alloc<_Tp, _Alloc> _M_data_allocator;
+   _Tp* _M_allocate(size_t __n)
+-    { return _M_data_allocator::allocate(__n); }
++    { return this->_M_data_allocator::allocate(__n); }
+   void _M_deallocate(_Tp* __p, size_t __n) 
+-    { _M_data_allocator::deallocate(__p, __n); }
++    { this->_M_data_allocator::deallocate(__p, __n); }
+ };
+ 
+ #endif /* __STL_USE_STD_ALLOCATORS */
+@@ -211,7 +211,7 @@
+   size_type max_size() const
+     { return size_type(-1) / sizeof(_Tp); }
+   size_type capacity() const
+-    { return size_type(_M_end_of_storage - begin()); }
++    { return size_type(this->_M_end_of_storage - begin()); }
+   bool empty() const
+     { return begin() == end(); }
+ 
+@@ -224,15 +224,15 @@
+   vector(size_type __n, const _Tp& __value,
+          const allocator_type& __a = allocator_type()) 
+     : _Base(__n, __a)
+-    { _M_finish = uninitialized_fill_n(_M_start, __n, __value); }
++    { this->_M_finish = uninitialized_fill_n(this->_M_start, __n, __value); }
+ 
+   explicit vector(size_type __n)
+     : _Base(__n, allocator_type())
+-    { _M_finish = uninitialized_fill_n(_M_start, __n, _Tp()); }
++    { this->_M_finish = uninitialized_fill_n(this->_M_start, __n, _Tp()); }
+ 
+   vector(const vector<_Tp, _Alloc>& __x) 
+     : _Base(__x.size(), __x.get_allocator())
+-    { _M_finish = uninitialized_copy(__x.begin(), __x.end(), _M_start); }
++    { this->_M_finish = uninitialized_copy(__x.begin(), __x.end(), this->_M_start); }
+ 
+ #ifdef __STL_MEMBER_TEMPLATES
+   // Check whether it's an integral type.  If so, it's not an iterator.
+@@ -245,9 +245,9 @@
+ 
+   template <class _Integer>
+   void _M_initialize_aux(_Integer __n, _Integer __value, __true_type) {
+-    _M_start = _M_allocate(__n);
+-    _M_end_of_storage = _M_start + __n; 
+-    _M_finish = uninitialized_fill_n(_M_start, __n, __value);
++    this->_M_start = this->_M_allocate(__n);
++    this->_M_end_of_storage = this->_M_start + __n; 
++    this->_M_finish = uninitialized_fill_n(this->_M_start, __n, __value);
+   }
+ 
+   template <class _InputIterator>
+@@ -260,21 +260,21 @@
+   vector(const _Tp* __first, const _Tp* __last,
+          const allocator_type& __a = allocator_type())
+     : _Base(__last - __first, __a) 
+-    { _M_finish = uninitialized_copy(__first, __last, _M_start); }
++    { this->_M_finish = uninitialized_copy(__first, __last, this->_M_start); }
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+-  ~vector() { destroy(_M_start, _M_finish); }
++  ~vector() { destroy(this->_M_start, this->_M_finish); }
+ 
+   vector<_Tp, _Alloc>& operator=(const vector<_Tp, _Alloc>& __x);
+   void reserve(size_type __n) {
+     if (capacity() < __n) {
+       const size_type __old_size = size();
+-      iterator __tmp = _M_allocate_and_copy(__n, _M_start, _M_finish);
+-      destroy(_M_start, _M_finish);
+-      _M_deallocate(_M_start, _M_end_of_storage - _M_start);
+-      _M_start = __tmp;
+-      _M_finish = __tmp + __old_size;
+-      _M_end_of_storage = _M_start + __n;
++      iterator __tmp = _M_allocate_and_copy(__n, this->_M_start, this->_M_finish);
++      destroy(this->_M_start, this->_M_finish);
++      this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start);
++      this->_M_start = __tmp;
++      this->_M_finish = __tmp + __old_size;
++      this->_M_end_of_storage = this->_M_start + __n;
+     }
+   }
+ 
+@@ -317,32 +317,32 @@
+   const_reference back() const { return *(end() - 1); }
+ 
+   void push_back(const _Tp& __x) {
+-    if (_M_finish != _M_end_of_storage) {
+-      construct(_M_finish, __x);
+-      ++_M_finish;
++    if (this->_M_finish != this->_M_end_of_storage) {
++      construct(this->_M_finish, __x);
++      ++this->_M_finish;
+     }
+     else
+       _M_insert_aux(end(), __x);
+   }
+   void push_back() {
+-    if (_M_finish != _M_end_of_storage) {
+-      construct(_M_finish);
+-      ++_M_finish;
++    if (this->_M_finish != this->_M_end_of_storage) {
++      construct(this->_M_finish);
++      ++this->_M_finish;
+     }
+     else
+       _M_insert_aux(end());
+   }
+   void swap(vector<_Tp, _Alloc>& __x) {
+-    __STD::swap(_M_start, __x._M_start);
+-    __STD::swap(_M_finish, __x._M_finish);
+-    __STD::swap(_M_end_of_storage, __x._M_end_of_storage);
++    __STD::swap(this->_M_start, __x._M_start);
++    __STD::swap(this->_M_finish, __x._M_finish);
++    __STD::swap(this->_M_end_of_storage, __x._M_end_of_storage);
+   }
+ 
+   iterator insert(iterator __position, const _Tp& __x) {
+     size_type __n = __position - begin();
+-    if (_M_finish != _M_end_of_storage && __position == end()) {
+-      construct(_M_finish, __x);
+-      ++_M_finish;
++    if (this->_M_finish != this->_M_end_of_storage && __position == end()) {
++      construct(this->_M_finish, __x);
++      ++this->_M_finish;
+     }
+     else
+       _M_insert_aux(__position, __x);
+@@ -350,9 +350,9 @@
+   }
+   iterator insert(iterator __position) {
+     size_type __n = __position - begin();
+-    if (_M_finish != _M_end_of_storage && __position == end()) {
+-      construct(_M_finish);
+-      ++_M_finish;
++    if (this->_M_finish != this->_M_end_of_storage && __position == end()) {
++      construct(this->_M_finish);
++      ++this->_M_finish;
+     }
+     else
+       _M_insert_aux(__position);
+@@ -386,20 +386,20 @@
+   void insert (iterator __pos, size_type __n, const _Tp& __x);
+ 
+   void pop_back() {
+-    --_M_finish;
+-    destroy(_M_finish);
++    --this->_M_finish;
++    destroy(this->_M_finish);
+   }
+   iterator erase(iterator __position) {
+     if (__position + 1 != end())
+-      copy(__position + 1, _M_finish, __position);
+-    --_M_finish;
+-    destroy(_M_finish);
++      copy(__position + 1, this->_M_finish, __position);
++    --this->_M_finish;
++    destroy(this->_M_finish);
+     return __position;
+   }
+   iterator erase(iterator __first, iterator __last) {
+-    iterator __i = copy(__last, _M_finish, __first);
+-    destroy(__i, _M_finish);
+-    _M_finish = _M_finish - (__last - __first);
++    iterator __i = copy(__last, this->_M_finish, __first);
++    destroy(__i, this->_M_finish);
++    this->_M_finish = this->_M_finish - (__last - __first);
+     return __first;
+   }
+ 
+@@ -419,23 +419,23 @@
+   iterator _M_allocate_and_copy(size_type __n, _ForwardIterator __first, 
+                                                _ForwardIterator __last)
+ {
+-    iterator __result = _M_allocate(__n);
++    iterator __result = this->_M_allocate(__n);
+     __STL_TRY {
+       uninitialized_copy(__first, __last, __result);
+       return __result;
+     }
+-    __STL_UNWIND(_M_deallocate(__result, __n));
++    __STL_UNWIND(this->_M_deallocate(__result, __n));
+   }
+ #else /* __STL_MEMBER_TEMPLATES */
+   iterator _M_allocate_and_copy(size_type __n, const_iterator __first, 
+                                                const_iterator __last)
+   {
+-    iterator __result = _M_allocate(__n);
++    iterator __result = this->_M_allocate(__n);
+     __STL_TRY {
+       uninitialized_copy(__first, __last, __result);
+       return __result;
+     }
+-    __STL_UNWIND(_M_deallocate(__result, __n));
++    __STL_UNWIND(this->_M_deallocate(__result, __n));
+   }
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+@@ -456,9 +456,9 @@
+   {
+     size_type __n = 0;
+     distance(__first, __last, __n);
+-    _M_start = _M_allocate(__n);
+-    _M_end_of_storage = _M_start + __n;
+-    _M_finish = uninitialized_copy(__first, __last, _M_start);
++    this->_M_start = this->_M_allocate(__n);
++    this->_M_end_of_storage = this->_M_start + __n;
++    this->_M_finish = uninitialized_copy(__first, __last, this->_M_start);
+   }
+ 
+   template <class _InputIterator>
+@@ -508,20 +508,20 @@
+     const size_type __xlen = __x.size();
+     if (__xlen > capacity()) {
+       iterator __tmp = _M_allocate_and_copy(__xlen, __x.begin(), __x.end());
+-      destroy(_M_start, _M_finish);
+-      _M_deallocate(_M_start, _M_end_of_storage - _M_start);
+-      _M_start = __tmp;
+-      _M_end_of_storage = _M_start + __xlen;
++      destroy(this->_M_start, this->_M_finish);
++      this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start);
++      this->_M_start = __tmp;
++      this->_M_end_of_storage = this->_M_start + __xlen;
+     }
+     else if (size() >= __xlen) {
+       iterator __i = copy(__x.begin(), __x.end(), begin());
+-      destroy(__i, _M_finish);
++      destroy(__i, this->_M_finish);
+     }
+     else {
+-      copy(__x.begin(), __x.begin() + size(), _M_start);
+-      uninitialized_copy(__x.begin() + size(), __x.end(), _M_finish);
++      copy(__x.begin(), __x.begin() + size(), this->_M_start);
++      uninitialized_copy(__x.begin() + size(), __x.end(), this->_M_finish);
+     }
+-    _M_finish = _M_start + __xlen;
++    this->_M_finish = this->_M_start + __xlen;
+   }
+   return *this;
+ }
+@@ -534,7 +534,7 @@
+   }
+   else if (__n > size()) {
+     fill(begin(), end(), __val);
+-    _M_finish = uninitialized_fill_n(_M_finish, __n - size(), __val);
++    this->_M_finish = uninitialized_fill_n(this->_M_finish, __n - size(), __val);
+   }
+   else
+     erase(fill_n(begin(), __n, __val), end());
+@@ -563,21 +563,21 @@
+ 
+   if (__len > capacity()) {
+     iterator __tmp = _M_allocate_and_copy(__len, __first, __last);
+-    destroy(_M_start, _M_finish);
+-    _M_deallocate(_M_start, _M_end_of_storage - _M_start);
+-    _M_start = __tmp;
+-    _M_end_of_storage = _M_finish = _M_start + __len;
++    destroy(this->_M_start, this->_M_finish);
++    this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start);
++    this->_M_start = __tmp;
++    this->_M_end_of_storage = this->_M_finish = this->_M_start + __len;
+   }
+   else if (size() >= __len) {
+-    iterator __new_finish = copy(__first, __last, _M_start);
+-    destroy(__new_finish, _M_finish);
+-    _M_finish = __new_finish;
++    iterator __new_finish = copy(__first, __last, this->_M_start);
++    destroy(__new_finish, this->_M_finish);
++    this->_M_finish = __new_finish;
+   }
+   else {
+     _ForwardIter __mid = __first;
+     advance(__mid, size());
+-    copy(__first, __mid, _M_start);
+-    _M_finish = uninitialized_copy(__mid, __last, _M_finish);
++    copy(__first, __mid, this->_M_start);
++    this->_M_finish = uninitialized_copy(__mid, __last, this->_M_finish);
+   }
+ }
+ 
+@@ -587,31 +587,31 @@
+ void 
+ vector<_Tp, _Alloc>::_M_insert_aux(iterator __position, const _Tp& __x)
+ {
+-  if (_M_finish != _M_end_of_storage) {
+-    construct(_M_finish, *(_M_finish - 1));
+-    ++_M_finish;
++  if (this->_M_finish != this->_M_end_of_storage) {
++    construct(this->_M_finish, *(this->_M_finish - 1));
++    ++this->_M_finish;
+     _Tp __x_copy = __x;
+-    copy_backward(__position, _M_finish - 2, _M_finish - 1);
++    copy_backward(__position, this->_M_finish - 2, this->_M_finish - 1);
+     *__position = __x_copy;
+   }
+   else {
+     const size_type __old_size = size();
+     const size_type __len = __old_size != 0 ? 2 * __old_size : 1;
+-    iterator __new_start = _M_allocate(__len);
++    iterator __new_start = this->_M_allocate(__len);
+     iterator __new_finish = __new_start;
+     __STL_TRY {
+-      __new_finish = uninitialized_copy(_M_start, __position, __new_start);
++      __new_finish = uninitialized_copy(this->_M_start, __position, __new_start);
+       construct(__new_finish, __x);
+       ++__new_finish;
+-      __new_finish = uninitialized_copy(__position, _M_finish, __new_finish);
++      __new_finish = uninitialized_copy(__position, this->_M_finish, __new_finish);
+     }
+     __STL_UNWIND((destroy(__new_start,__new_finish), 
+-                  _M_deallocate(__new_start,__len)));
++                  this->_M_deallocate(__new_start,__len)));
+     destroy(begin(), end());
+-    _M_deallocate(_M_start, _M_end_of_storage - _M_start);
+-    _M_start = __new_start;
+-    _M_finish = __new_finish;
+-    _M_end_of_storage = __new_start + __len;
++    this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start);
++    this->_M_start = __new_start;
++    this->_M_finish = __new_finish;
++    this->_M_end_of_storage = __new_start + __len;
+   }
+ }
+ 
+@@ -619,30 +619,30 @@
+ void 
+ vector<_Tp, _Alloc>::_M_insert_aux(iterator __position)
+ {
+-  if (_M_finish != _M_end_of_storage) {
+-    construct(_M_finish, *(_M_finish - 1));
+-    ++_M_finish;
+-    copy_backward(__position, _M_finish - 2, _M_finish - 1);
++  if (this->_M_finish != this->_M_end_of_storage) {
++    construct(this->_M_finish, *(this->_M_finish - 1));
++    ++this->_M_finish;
++    copy_backward(__position, this->_M_finish - 2, this->_M_finish - 1);
+     *__position = _Tp();
+   }
+   else {
+     const size_type __old_size = size();
+     const size_type __len = __old_size != 0 ? 2 * __old_size : 1;
+-    iterator __new_start = _M_allocate(__len);
++    iterator __new_start = this->_M_allocate(__len);
+     iterator __new_finish = __new_start;
+     __STL_TRY {
+-      __new_finish = uninitialized_copy(_M_start, __position, __new_start);
++      __new_finish = uninitialized_copy(this->_M_start, __position, __new_start);
+       construct(__new_finish);
+       ++__new_finish;
+-      __new_finish = uninitialized_copy(__position, _M_finish, __new_finish);
++      __new_finish = uninitialized_copy(__position, this->_M_finish, __new_finish);
+     }
+     __STL_UNWIND((destroy(__new_start,__new_finish), 
+-                  _M_deallocate(__new_start,__len)));
++                  this->_M_deallocate(__new_start,__len)));
+     destroy(begin(), end());
+-    _M_deallocate(_M_start, _M_end_of_storage - _M_start);
+-    _M_start = __new_start;
+-    _M_finish = __new_finish;
+-    _M_end_of_storage = __new_start + __len;
++    this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start);
++    this->_M_start = __new_start;
++    this->_M_finish = __new_finish;
++    this->_M_end_of_storage = __new_start + __len;
+   }
+ }
+ 
+@@ -651,42 +651,42 @@
+                                  const _Tp& __x)
+ {
+   if (__n != 0) {
+-    if (size_type(_M_end_of_storage - _M_finish) >= __n) {
++    if (size_type(this->_M_end_of_storage - this->_M_finish) >= __n) {
+       _Tp __x_copy = __x;
+-      const size_type __elems_after = _M_finish - __position;
+-      iterator __old_finish = _M_finish;
++      const size_type __elems_after = this->_M_finish - __position;
++      iterator __old_finish = this->_M_finish;
+       if (__elems_after > __n) {
+-        uninitialized_copy(_M_finish - __n, _M_finish, _M_finish);
+-        _M_finish += __n;
++        uninitialized_copy(this->_M_finish - __n, this->_M_finish, this->_M_finish);
++        this->_M_finish += __n;
+         copy_backward(__position, __old_finish - __n, __old_finish);
+         fill(__position, __position + __n, __x_copy);
+       }
+       else {
+-        uninitialized_fill_n(_M_finish, __n - __elems_after, __x_copy);
+-        _M_finish += __n - __elems_after;
+-        uninitialized_copy(__position, __old_finish, _M_finish);
+-        _M_finish += __elems_after;
++        uninitialized_fill_n(this->_M_finish, __n - __elems_after, __x_copy);
++        this->_M_finish += __n - __elems_after;
++        uninitialized_copy(__position, __old_finish, this->_M_finish);
++        this->_M_finish += __elems_after;
+         fill(__position, __old_finish, __x_copy);
+       }
+     }
+     else {
+       const size_type __old_size = size();        
+       const size_type __len = __old_size + max(__old_size, __n);
+-      iterator __new_start = _M_allocate(__len);
++      iterator __new_start = this->_M_allocate(__len);
+       iterator __new_finish = __new_start;
+       __STL_TRY {
+-        __new_finish = uninitialized_copy(_M_start, __position, __new_start);
++        __new_finish = uninitialized_copy(this->_M_start, __position, __new_start);
+         __new_finish = uninitialized_fill_n(__new_finish, __n, __x);
+         __new_finish
+-          = uninitialized_copy(__position, _M_finish, __new_finish);
++          = uninitialized_copy(__position, this->_M_finish, __new_finish);
+       }
+       __STL_UNWIND((destroy(__new_start,__new_finish), 
+-                    _M_deallocate(__new_start,__len)));
+-      destroy(_M_start, _M_finish);
+-      _M_deallocate(_M_start, _M_end_of_storage - _M_start);
+-      _M_start = __new_start;
+-      _M_finish = __new_finish;
+-      _M_end_of_storage = __new_start + __len;
++                    this->_M_deallocate(__new_start,__len)));
++      destroy(this->_M_start, this->_M_finish);
++      this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start);
++      this->_M_start = __new_start;
++      this->_M_finish = __new_finish;
++      this->_M_end_of_storage = __new_start + __len;
+     }
+   }
+ }
+@@ -716,43 +716,43 @@
+   if (__first != __last) {
+     size_type __n = 0;
+     distance(__first, __last, __n);
+-    if (size_type(_M_end_of_storage - _M_finish) >= __n) {
+-      const size_type __elems_after = _M_finish - __position;
+-      iterator __old_finish = _M_finish;
++    if (size_type(this->_M_end_of_storage - this->_M_finish) >= __n) {
++      const size_type __elems_after = this->_M_finish - __position;
++      iterator __old_finish = this->_M_finish;
+       if (__elems_after > __n) {
+-        uninitialized_copy(_M_finish - __n, _M_finish, _M_finish);
+-        _M_finish += __n;
++        uninitialized_copy(this->_M_finish - __n, this->_M_finish, this->_M_finish);
++        this->_M_finish += __n;
+         copy_backward(__position, __old_finish - __n, __old_finish);
+         copy(__first, __last, __position);
+       }
+       else {
+         _ForwardIterator __mid = __first;
+         advance(__mid, __elems_after);
+-        uninitialized_copy(__mid, __last, _M_finish);
+-        _M_finish += __n - __elems_after;
+-        uninitialized_copy(__position, __old_finish, _M_finish);
+-        _M_finish += __elems_after;
++        uninitialized_copy(__mid, __last, this->_M_finish);
++        this->_M_finish += __n - __elems_after;
++        uninitialized_copy(__position, __old_finish, this->_M_finish);
++        this->_M_finish += __elems_after;
+         copy(__first, __mid, __position);
+       }
+     }
+     else {
+       const size_type __old_size = size();
+       const size_type __len = __old_size + max(__old_size, __n);
+-      iterator __new_start = _M_allocate(__len);
++      iterator __new_start = this->_M_allocate(__len);
+       iterator __new_finish = __new_start;
+       __STL_TRY {
+-        __new_finish = uninitialized_copy(_M_start, __position, __new_start);
++        __new_finish = uninitialized_copy(this->_M_start, __position, __new_start);
+         __new_finish = uninitialized_copy(__first, __last, __new_finish);
+         __new_finish
+-          = uninitialized_copy(__position, _M_finish, __new_finish);
++          = uninitialized_copy(__position, this->_M_finish, __new_finish);
+       }
+       __STL_UNWIND((destroy(__new_start,__new_finish), 
+-                    _M_deallocate(__new_start,__len)));
+-      destroy(_M_start, _M_finish);
+-      _M_deallocate(_M_start, _M_end_of_storage - _M_start);
+-      _M_start = __new_start;
+-      _M_finish = __new_finish;
+-      _M_end_of_storage = __new_start + __len;
++                    this->_M_deallocate(__new_start,__len)));
++      destroy(this->_M_start, this->_M_finish);
++      this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start);
++      this->_M_start = __new_start;
++      this->_M_finish = __new_finish;
++      this->_M_end_of_storage = __new_start + __len;
+     }
+   }
+ }
+@@ -768,41 +768,41 @@
+   if (__first != __last) {
+     size_type __n = 0;
+     distance(__first, __last, __n);
+-    if (size_type(_M_end_of_storage - _M_finish) >= __n) {
+-      const size_type __elems_after = _M_finish - __position;
+-      iterator __old_finish = _M_finish;
++    if (size_type(this->_M_end_of_storage - this->_M_finish) >= __n) {
++      const size_type __elems_after = this->_M_finish - __position;
++      iterator __old_finish = this->_M_finish;
+       if (__elems_after > __n) {
+-        uninitialized_copy(_M_finish - __n, _M_finish, _M_finish);
+-        _M_finish += __n;
++        uninitialized_copy(this->_M_finish - __n, this->_M_finish, this->_M_finish);
++        this->_M_finish += __n;
+         copy_backward(__position, __old_finish - __n, __old_finish);
+         copy(__first, __last, __position);
+       }
+       else {
+-        uninitialized_copy(__first + __elems_after, __last, _M_finish);
+-        _M_finish += __n - __elems_after;
+-        uninitialized_copy(__position, __old_finish, _M_finish);
+-        _M_finish += __elems_after;
++        uninitialized_copy(__first + __elems_after, __last, this->_M_finish);
++        this->_M_finish += __n - __elems_after;
++        uninitialized_copy(__position, __old_finish, this->_M_finish);
++        this->_M_finish += __elems_after;
+         copy(__first, __first + __elems_after, __position);
+       }
+     }
+     else {
+       const size_type __old_size = size();
+       const size_type __len = __old_size + max(__old_size, __n);
+-      iterator __new_start = _M_allocate(__len);
++      iterator __new_start = this->_M_allocate(__len);
+       iterator __new_finish = __new_start;
+       __STL_TRY {
+-        __new_finish = uninitialized_copy(_M_start, __position, __new_start);
++        __new_finish = uninitialized_copy(this->_M_start, __position, __new_start);
+         __new_finish = uninitialized_copy(__first, __last, __new_finish);
+         __new_finish
+-          = uninitialized_copy(__position, _M_finish, __new_finish);
++          = uninitialized_copy(__position, this->_M_finish, __new_finish);
+       }
+       __STL_UNWIND((destroy(__new_start,__new_finish),
+-                    _M_deallocate(__new_start,__len)));
+-      destroy(_M_start, _M_finish);
+-      _M_deallocate(_M_start, _M_end_of_storage - _M_start);
+-      _M_start = __new_start;
+-      _M_finish = __new_finish;
+-      _M_end_of_storage = __new_start + __len;
++                    this->_M_deallocate(__new_start,__len)));
++      destroy(this->_M_start, this->_M_finish);
++      this->_M_deallocate(this->_M_start, this->_M_end_of_storage - this->_M_start);
++      this->_M_start = __new_start;
++      this->_M_finish = __new_finish;
++      this->_M_end_of_storage = __new_start + __len;
+     }
+   }
+ }
+--- a/include/stl/stl_deque.h	2026-11-07 12:20:16.252721454 -0100
++++ b/include/stl/stl_deque.h	2026-11-26 19:30:44.937675778 -0100
+@@ -139,14 +139,14 @@
+ #endif /* __SGI_STL_NO_ARROW_OPERATOR */
+ 
+   difference_type operator-(const _Self& __x) const {
+-    return difference_type(_S_buffer_size()) * (_M_node - __x._M_node - 1) +
++    return difference_type(_S_buffer_size()) * (this->_M_node - __x._M_node - 1) +
+       (_M_cur - _M_first) + (__x._M_last - __x._M_cur);
+   }
+ 
+   _Self& operator++() {
+     ++_M_cur;
+     if (_M_cur == _M_last) {
+-      _M_set_node(_M_node + 1);
++      _M_set_node(this->_M_node + 1);
+       _M_cur = _M_first;
+     }
+     return *this; 
+@@ -159,7 +159,7 @@
+ 
+   _Self& operator--() {
+     if (_M_cur == _M_first) {
+-      _M_set_node(_M_node - 1);
++      _M_set_node(this->_M_node - 1);
+       _M_cur = _M_last;
+     }
+     --_M_cur;
+@@ -180,7 +180,7 @@
+       difference_type __node_offset =
+         __offset > 0 ? __offset / difference_type(_S_buffer_size())
+                    : -difference_type((-__offset - 1) / _S_buffer_size()) - 1;
+-      _M_set_node(_M_node + __node_offset);
++      _M_set_node(this->_M_node + __node_offset);
+       _M_cur = _M_first + 
+         (__offset - __node_offset * difference_type(_S_buffer_size()));
+     }
+@@ -205,12 +205,12 @@
+   bool operator==(const _Self& __x) const { return _M_cur == __x._M_cur; }
+   bool operator!=(const _Self& __x) const { return !(*this == __x); }
+   bool operator<(const _Self& __x) const {
+-    return (_M_node == __x._M_node) ? 
+-      (_M_cur < __x._M_cur) : (_M_node < __x._M_node);
++    return (this->_M_node == __x._M_node) ? 
++      (_M_cur < __x._M_cur) : (this->_M_node < __x._M_node);
+   }
+ 
+   void _M_set_node(_Map_pointer __new_node) {
+-    _M_node = __new_node;
++    this->_M_node = __new_node;
+     _M_first = *__new_node;
+     _M_last = _M_first + difference_type(_S_buffer_size());
+   }
+@@ -346,7 +346,7 @@
+ 
+   _Deque_base(const allocator_type& __a, size_t __num_elements)
+     : _Base(__a), _M_start(), _M_finish()
+-    { _M_initialize_map(__num_elements); }
++    { this->_M_initialize_map(__num_elements); }
+   _Deque_base(const allocator_type& __a) 
+     : _Base(__a), _M_start(), _M_finish() {}
+   ~_Deque_base();    
+@@ -380,7 +380,7 @@
+ 
+   _Deque_base(const allocator_type&, size_t __num_elements)
+     : _M_map(0), _M_map_size(0),  _M_start(), _M_finish() {
+-    _M_initialize_map(__num_elements);
++    this->_M_initialize_map(__num_elements);
+   }
+   _Deque_base(const allocator_type&)
+     : _M_map(0), _M_map_size(0),  _M_start(), _M_finish() {}
+@@ -419,9 +419,9 @@
+ 
+ template <class _Tp, class _Alloc, size_t __bufsiz>
+ _Deque_base<_Tp,_Alloc,__bufsiz>::~_Deque_base() {
+-  if (_M_map) {
+-    _M_destroy_nodes(_M_start._M_node, _M_finish._M_node + 1);
+-    _M_deallocate_map(_M_map, _M_map_size);
++  if (this->_M_map) {
++    this->_M_destroy_nodes(this->_M_start._M_node, this->_M_finish._M_node + 1);
++    this->_M_deallocate_map(this->_M_map, this->_M_map_size);
+   }
+ }
+ 
+@@ -432,21 +432,21 @@
+   size_t __num_nodes = 
+     __num_elements / __deque_buf_size(__bufsiz, sizeof(_Tp)) + 1;
+ 
+-  _M_map_size = max((size_t) _S_initial_map_size, __num_nodes + 2);
+-  _M_map = _M_allocate_map(_M_map_size);
++  this->_M_map_size = max((size_t) _S_initial_map_size, __num_nodes + 2);
++  this->_M_map = this->_M_allocate_map(this->_M_map_size);
+ 
+-  _Tp** __nstart = _M_map + (_M_map_size - __num_nodes) / 2;
++  _Tp** __nstart = this->_M_map + (this->_M_map_size - __num_nodes) / 2;
+   _Tp** __nfinish = __nstart + __num_nodes;
+     
+   __STL_TRY {
+-    _M_create_nodes(__nstart, __nfinish);
++    this->_M_create_nodes(__nstart, __nfinish);
+   }
+-  __STL_UNWIND((_M_deallocate_map(_M_map, _M_map_size), 
+-                _M_map = 0, _M_map_size = 0));
+-  _M_start._M_set_node(__nstart);
+-  _M_finish._M_set_node(__nfinish - 1);
+-  _M_start._M_cur = _M_start._M_first;
+-  _M_finish._M_cur = _M_finish._M_first +
++  __STL_UNWIND((this->_M_deallocate_map(this->_M_map, this->_M_map_size), 
++                this->_M_map = 0, this->_M_map_size = 0));
++  this->_M_start._M_set_node(__nstart);
++  this->_M_finish._M_set_node(__nfinish - 1);
++  this->_M_start._M_cur = this->_M_start._M_first;
++  this->_M_finish._M_cur = this->_M_finish._M_first +
+                __num_elements % __deque_buf_size(__bufsiz, sizeof(_Tp));
+ }
+ 
+@@ -460,7 +460,7 @@
+     for (__cur = __nstart; __cur < __nfinish; ++__cur)
+       *__cur = _M_allocate_node();
+   }
+-  __STL_UNWIND(_M_destroy_nodes(__nstart, __cur));
++  __STL_UNWIND(this->_M_destroy_nodes(__nstart, __cur));
+ }
+ 
+ template <class _Tp, class _Alloc, size_t __bufsiz>
+@@ -469,7 +469,7 @@
+                                                    _Tp** __nfinish)
+ {
+   for (_Tp** __n = __nstart; __n < __nfinish; ++__n)
+-    _M_deallocate_node(*__n);
++    this->_M_deallocate_node(*__n);
+ }
+ 
+ // See __deque_buf_size().  The only reason that the default value is 0
+@@ -533,40 +533,40 @@
+   const_iterator begin() const { return _M_start; }
+   const_iterator end() const { return _M_finish; }
+ 
+-  reverse_iterator rbegin() { return reverse_iterator(_M_finish); }
+-  reverse_iterator rend() { return reverse_iterator(_M_start); }
++  reverse_iterator rbegin() { return reverse_iterator(this->_M_finish); }
++  reverse_iterator rend() { return reverse_iterator(this->_M_start); }
+   const_reverse_iterator rbegin() const 
+-    { return const_reverse_iterator(_M_finish); }
++    { return const_reverse_iterator(this->_M_finish); }
+   const_reverse_iterator rend() const 
+-    { return const_reverse_iterator(_M_start); }
++    { return const_reverse_iterator(this->_M_start); }
+ 
+   reference operator[](size_type __n)
+-    { return _M_start[difference_type(__n)]; }
++    { return this->_M_start[difference_type(__n)]; }
+   const_reference operator[](size_type __n) const 
+-    { return _M_start[difference_type(__n)]; }
++    { return this->_M_start[difference_type(__n)]; }
+ 
+   reference front() { return *_M_start; }
+   reference back() {
+-    iterator __tmp = _M_finish;
++    iterator __tmp = this->_M_finish;
+     --__tmp;
+     return *__tmp;
+   }
+   const_reference front() const { return *_M_start; }
+   const_reference back() const {
+-    const_iterator __tmp = _M_finish;
++    const_iterator __tmp = this->_M_finish;
+     --__tmp;
+     return *__tmp;
+   }
+ 
+-  size_type size() const { return _M_finish - _M_start;; }
++  size_type size() const { return this->_M_finish - this->_M_start;; }
+   size_type max_size() const { return size_type(-1); }
+-  bool empty() const { return _M_finish == _M_start; }
++  bool empty() const { return this->_M_finish == this->_M_start; }
+ 
+ public:                         // Constructor, destructor.
+   explicit deque(const allocator_type& __a = allocator_type()) 
+     : _Base(__a, 0) {}
+   deque(const deque& __x) : _Base(__x.get_allocator(), __x.size()) 
+-    { uninitialized_copy(__x.begin(), __x.end(), _M_start); }
++    { uninitialized_copy(__x.begin(), __x.end(), this->_M_start); }
+   deque(size_type __n, const value_type& __value,
+         const allocator_type& __a = allocator_type()) : _Base(__a, __n)
+     { _M_fill_initialize(__value); }
+@@ -585,7 +585,7 @@
+ 
+   template <class _Integer>
+   void _M_initialize_dispatch(_Integer __n, _Integer __x, __true_type) {
+-    _M_initialize_map(__n);
++    this->_M_initialize_map(__n);
+     _M_fill_initialize(__x);
+   }
+ 
+@@ -600,35 +600,35 @@
+   deque(const value_type* __first, const value_type* __last,
+         const allocator_type& __a = allocator_type()) 
+     : _Base(__a, __last - __first)
+-    { uninitialized_copy(__first, __last, _M_start); }
++    { uninitialized_copy(__first, __last, this->_M_start); }
+   deque(const_iterator __first, const_iterator __last,
+         const allocator_type& __a = allocator_type()) 
+     : _Base(__a, __last - __first)
+-    { uninitialized_copy(__first, __last, _M_start); }
++    { uninitialized_copy(__first, __last, this->_M_start); }
+ 
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+-  ~deque() { destroy(_M_start, _M_finish); }
++  ~deque() { destroy(this->_M_start, this->_M_finish); }
+ 
+   deque& operator= (const deque& __x) {
+     const size_type __len = size();
+     if (&__x != this) {
+       if (__len >= __x.size())
+-        erase(copy(__x.begin(), __x.end(), _M_start), _M_finish);
++        erase(copy(__x.begin(), __x.end(), this->_M_start), this->_M_finish);
+       else {
+         const_iterator __mid = __x.begin() + difference_type(__len);
+-        copy(__x.begin(), __mid, _M_start);
+-        insert(_M_finish, __mid, __x.end());
++        copy(__x.begin(), __mid, this->_M_start);
++        insert(this->_M_finish, __mid, __x.end());
+       }
+     }
+     return *this;
+   }        
+ 
+   void swap(deque& __x) {
+-    __STD::swap(_M_start, __x._M_start);
+-    __STD::swap(_M_finish, __x._M_finish);
+-    __STD::swap(_M_map, __x._M_map);
+-    __STD::swap(_M_map_size, __x._M_map_size);
++    __STD::swap(this->_M_start, __x._M_start);
++    __STD::swap(this->_M_finish, __x._M_finish);
++    __STD::swap(this->_M_map, __x._M_map);
++    __STD::swap(this->_M_map_size, __x._M_map_size);
+   }
+ 
+ public: 
+@@ -692,36 +692,36 @@
+ public:                         // push_* and pop_*
+   
+   void push_back(const value_type& __t) {
+-    if (_M_finish._M_cur != _M_finish._M_last - 1) {
+-      construct(_M_finish._M_cur, __t);
+-      ++_M_finish._M_cur;
++    if (this->_M_finish._M_cur != this->_M_finish._M_last - 1) {
++      construct(this->_M_finish._M_cur, __t);
++      ++this->_M_finish._M_cur;
+     }
+     else
+       _M_push_back_aux(__t);
+   }
+ 
+   void push_back() {
+-    if (_M_finish._M_cur != _M_finish._M_last - 1) {
+-      construct(_M_finish._M_cur);
+-      ++_M_finish._M_cur;
++    if (this->_M_finish._M_cur != this->_M_finish._M_last - 1) {
++      construct(this->_M_finish._M_cur);
++      ++this->_M_finish._M_cur;
+     }
+     else
+       _M_push_back_aux();
+   }
+ 
+   void push_front(const value_type& __t) {
+-    if (_M_start._M_cur != _M_start._M_first) {
+-      construct(_M_start._M_cur - 1, __t);
+-      --_M_start._M_cur;
++    if (this->_M_start._M_cur != this->_M_start._M_first) {
++      construct(this->_M_start._M_cur - 1, __t);
++      --this->_M_start._M_cur;
+     }
+     else
+       _M_push_front_aux(__t);
+   }
+ 
+   void push_front() {
+-    if (_M_start._M_cur != _M_start._M_first) {
+-      construct(_M_start._M_cur - 1);
+-      --_M_start._M_cur;
++    if (this->_M_start._M_cur != this->_M_start._M_first) {
++      construct(this->_M_start._M_cur - 1);
++      --this->_M_start._M_cur;
+     }
+     else
+       _M_push_front_aux();
+@@ -729,18 +729,18 @@
+ 
+ 
+   void pop_back() {
+-    if (_M_finish._M_cur != _M_finish._M_first) {
+-      --_M_finish._M_cur;
+-      destroy(_M_finish._M_cur);
++    if (this->_M_finish._M_cur != this->_M_finish._M_first) {
++      --this->_M_finish._M_cur;
++      destroy(this->_M_finish._M_cur);
+     }
+     else
+       _M_pop_back_aux();
+   }
+ 
+   void pop_front() {
+-    if (_M_start._M_cur != _M_start._M_last - 1) {
+-      destroy(_M_start._M_cur);
+-      ++_M_start._M_cur;
++    if (this->_M_start._M_cur != this->_M_start._M_last - 1) {
++      destroy(this->_M_start._M_cur);
++      ++this->_M_start._M_cur;
+     }
+     else 
+       _M_pop_front_aux();
+@@ -749,13 +749,13 @@
+ public:                         // Insert
+ 
+   iterator insert(iterator position, const value_type& __x) {
+-    if (position._M_cur == _M_start._M_cur) {
++    if (position._M_cur == this->_M_start._M_cur) {
+       push_front(__x);
+       return _M_start;
+     }
+-    else if (position._M_cur == _M_finish._M_cur) {
++    else if (position._M_cur == this->_M_finish._M_cur) {
+       push_back(__x);
+-      iterator __tmp = _M_finish;
++      iterator __tmp = this->_M_finish;
+       --__tmp;
+       return __tmp;
+     }
+@@ -803,9 +803,9 @@
+   void resize(size_type __new_size, const value_type& __x) {
+     const size_type __len = size();
+     if (__new_size < __len) 
+-      erase(_M_start + __new_size, _M_finish);
++      erase(this->_M_start + __new_size, this->_M_finish);
+     else
+-      insert(_M_finish, __new_size - __len, __x);
++      insert(this->_M_finish, __new_size - __len, __x);
+   }
+ 
+   void resize(size_type new_size) { resize(new_size, value_type()); }
+@@ -814,16 +814,16 @@
+   iterator erase(iterator __pos) {
+     iterator __next = __pos;
+     ++__next;
+-    difference_type __index = __pos - _M_start;
++    difference_type __index = __pos - this->_M_start;
+     if (static_cast<size_type>(__index) < (size() >> 1)) {
+-      copy_backward(_M_start, __pos, __next);
++      copy_backward(this->_M_start, __pos, __next);
+       pop_front();
+     }
+     else {
+-      copy(__next, _M_finish, __pos);
++      copy(__next, this->_M_finish, __pos);
+       pop_back();
+     }
+-    return _M_start + __index;
++    return this->_M_start + __index;
+   }
+ 
+   iterator erase(iterator __first, iterator __last);
+@@ -893,35 +893,35 @@
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+   iterator _M_reserve_elements_at_front(size_type __n) {
+-    size_type __vacancies = _M_start._M_cur - _M_start._M_first;
++    size_type __vacancies = this->_M_start._M_cur - this->_M_start._M_first;
+     if (__n > __vacancies) 
+       _M_new_elements_at_front(__n - __vacancies);
+-    return _M_start - difference_type(__n);
++    return this->_M_start - difference_type(__n);
+   }
+ 
+   iterator _M_reserve_elements_at_back(size_type __n) {
+-    size_type __vacancies = (_M_finish._M_last - _M_finish._M_cur) - 1;
++    size_type __vacancies = (this->_M_finish._M_last - this->_M_finish._M_cur) - 1;
+     if (__n > __vacancies)
+       _M_new_elements_at_back(__n - __vacancies);
+-    return _M_finish + difference_type(__n);
++    return this->_M_finish + difference_type(__n);
+   }
+ 
+   void _M_new_elements_at_front(size_type __new_elements);
+   void _M_new_elements_at_back(size_type __new_elements);
+ 
+-protected:                      // Allocation of _M_map and nodes
++protected:                      // Allocation of this->_M_map and nodes
+ 
+   // Makes sure the _M_map has space for new nodes.  Does not actually
+   //  add the nodes.  Can invalidate _M_map pointers.  (And consequently, 
+   //  deque iterators.)
+ 
+   void _M_reserve_map_at_back (size_type __nodes_to_add = 1) {
+-    if (__nodes_to_add + 1 > _M_map_size - (_M_finish._M_node - _M_map))
++    if (__nodes_to_add + 1 > this->_M_map_size - (this->_M_finish._M_node - this->_M_map))
+       _M_reallocate_map(__nodes_to_add, false);
+   }
+ 
+   void _M_reserve_map_at_front (size_type __nodes_to_add = 1) {
+-    if (__nodes_to_add > size_type(_M_start._M_node - _M_map))
++    if (__nodes_to_add > size_type(this->_M_start._M_node - this->_M_map))
+       _M_reallocate_map(__nodes_to_add, true);
+   }
+ 
+@@ -966,15 +966,15 @@
+ deque<_Tp, _Alloc, __bufsize>::insert(iterator __pos,
+                                       size_type __n, const value_type& __x)
+ {
+-  if (__pos._M_cur == _M_start._M_cur) {
++  if (__pos._M_cur == this->_M_start._M_cur) {
+     iterator __new_start = _M_reserve_elements_at_front(__n);
+-    uninitialized_fill(__new_start, _M_start, __x);
+-    _M_start = __new_start;
++    uninitialized_fill(__new_start, this->_M_start, __x);
++    this->_M_start = __new_start;
+   }
+-  else if (__pos._M_cur == _M_finish._M_cur) {
++  else if (__pos._M_cur == this->_M_finish._M_cur) {
+     iterator __new_finish = _M_reserve_elements_at_back(__n);
+-    uninitialized_fill(_M_finish, __new_finish, __x);
+-    _M_finish = __new_finish;
++    uninitialized_fill(this->_M_finish, __new_finish, __x);
++    this->_M_finish = __new_finish;
+   }
+   else 
+     _M_insert_aux(__pos, __n, __x);
+@@ -987,21 +987,21 @@
+                                            const value_type* __first,
+                                            const value_type* __last) {
+   size_type __n = __last - __first;
+-  if (__pos._M_cur == _M_start._M_cur) {
++  if (__pos._M_cur == this->_M_start._M_cur) {
+     iterator __new_start = _M_reserve_elements_at_front(__n);
+     __STL_TRY {
+       uninitialized_copy(__first, __last, __new_start);
+-      _M_start = __new_start;
++      this->_M_start = __new_start;
+     }
+-    __STL_UNWIND(_M_destroy_nodes(__new_start._M_node, _M_start._M_node));
++    __STL_UNWIND(this->_M_destroy_nodes(__new_start._M_node, this->_M_start._M_node));
+   }
+-  else if (__pos._M_cur == _M_finish._M_cur) {
++  else if (__pos._M_cur == this->_M_finish._M_cur) {
+     iterator __new_finish = _M_reserve_elements_at_back(__n);
+     __STL_TRY {
+-      uninitialized_copy(__first, __last, _M_finish);
+-      _M_finish = __new_finish;
++      uninitialized_copy(__first, __last, this->_M_finish);
++      this->_M_finish = __new_finish;
+     }
+-    __STL_UNWIND(_M_destroy_nodes(_M_finish._M_node + 1, 
++    __STL_UNWIND(this->_M_destroy_nodes(this->_M_finish._M_node + 1, 
+                                   __new_finish._M_node + 1));
+   }
+   else
+@@ -1014,21 +1014,21 @@
+                                          const_iterator __last)
+ {
+   size_type __n = __last - __first;
+-  if (__pos._M_cur == _M_start._M_cur) {
++  if (__pos._M_cur == this->_M_start._M_cur) {
+     iterator __new_start = _M_reserve_elements_at_front(__n);
+     __STL_TRY {
+       uninitialized_copy(__first, __last, __new_start);
+-      _M_start = __new_start;
++      this->_M_start = __new_start;
+     }
+-    __STL_UNWIND(_M_destroy_nodes(__new_start._M_node, _M_start._M_node));
++    __STL_UNWIND(this->_M_destroy_nodes(__new_start._M_node, this->_M_start._M_node));
+   }
+-  else if (__pos._M_cur == _M_finish._M_cur) {
++  else if (__pos._M_cur == this->_M_finish._M_cur) {
+     iterator __new_finish = _M_reserve_elements_at_back(__n);
+     __STL_TRY {
+-      uninitialized_copy(__first, __last, _M_finish);
+-      _M_finish = __new_finish;
++      uninitialized_copy(__first, __last, this->_M_finish);
++      this->_M_finish = __new_finish;
+     }
+-    __STL_UNWIND(_M_destroy_nodes(_M_finish._M_node + 1, 
++    __STL_UNWIND(this->_M_destroy_nodes(this->_M_finish._M_node + 1, 
+                  __new_finish._M_node + 1));
+   }
+   else
+@@ -1038,53 +1038,53 @@
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+ template <class _Tp, class _Alloc, size_t __bufsize>
+-deque<_Tp,_Alloc,__bufsize>::iterator 
++typename deque<_Tp,_Alloc,__bufsize>::iterator 
+ deque<_Tp,_Alloc,__bufsize>::erase(iterator __first, iterator __last)
+ {
+-  if (__first == _M_start && __last == _M_finish) {
++  if (__first == this->_M_start && __last == this->_M_finish) {
+     clear();
+     return _M_finish;
+   }
+   else {
+     difference_type __n = __last - __first;
+-    difference_type __elems_before = __first - _M_start;
++    difference_type __elems_before = __first - this->_M_start;
+     if (static_cast<size_type>(__elems_before) < (size() - __n) / 2) {
+-      copy_backward(_M_start, __first, __last);
+-      iterator __new_start = _M_start + __n;
+-      destroy(_M_start, __new_start);
+-      _M_destroy_nodes(__new_start._M_node, _M_start._M_node);
+-      _M_start = __new_start;
++      copy_backward(this->_M_start, __first, __last);
++      iterator __new_start = this->_M_start + __n;
++      destroy(this->_M_start, __new_start);
++      this->_M_destroy_nodes(__new_start._M_node, this->_M_start._M_node);
++      this->_M_start = __new_start;
+     }
+     else {
+-      copy(__last, _M_finish, __first);
+-      iterator __new_finish = _M_finish - __n;
+-      destroy(__new_finish, _M_finish);
+-      _M_destroy_nodes(__new_finish._M_node + 1, _M_finish._M_node + 1);
+-      _M_finish = __new_finish;
++      copy(__last, this->_M_finish, __first);
++      iterator __new_finish = this->_M_finish - __n;
++      destroy(__new_finish, this->_M_finish);
++      this->_M_destroy_nodes(__new_finish._M_node + 1, this->_M_finish._M_node + 1);
++      this->_M_finish = __new_finish;
+     }
+-    return _M_start + __elems_before;
++    return this->_M_start + __elems_before;
+   }
+ }
+ 
+ template <class _Tp, class _Alloc, size_t __bufsize>
+ void deque<_Tp,_Alloc,__bufsize>::clear()
+ {
+-  for (_Map_pointer __node = _M_start._M_node + 1;
+-       __node < _M_finish._M_node;
++  for (_Map_pointer __node = this->_M_start._M_node + 1;
++       __node < this->_M_finish._M_node;
+        ++__node) {
+     destroy(*__node, *__node + _S_buffer_size());
+-    _M_deallocate_node(*__node);
++    this->_M_deallocate_node(*__node);
+   }
+ 
+-  if (_M_start._M_node != _M_finish._M_node) {
+-    destroy(_M_start._M_cur, _M_start._M_last);
+-    destroy(_M_finish._M_first, _M_finish._M_cur);
+-    _M_deallocate_node(_M_finish._M_first);
++  if (this->_M_start._M_node != this->_M_finish._M_node) {
++    destroy(this->_M_start._M_cur, this->_M_start._M_last);
++    destroy(this->_M_finish._M_first, this->_M_finish._M_cur);
++    this->_M_deallocate_node(this->_M_finish._M_first);
+   }
+   else
+-    destroy(_M_start._M_cur, _M_finish._M_cur);
++    destroy(this->_M_start._M_cur, this->_M_finish._M_cur);
+ 
+-  _M_finish = _M_start;
++  this->_M_finish = this->_M_start;
+ }
+ 
+ // Precondition: _M_start and _M_finish have already been initialized,
+@@ -1094,11 +1094,11 @@
+ deque<_Tp,_Alloc,__bufsize>::_M_fill_initialize(const value_type& __value) {
+   _Map_pointer __cur;
+   __STL_TRY {
+-    for (__cur = _M_start._M_node; __cur < _M_finish._M_node; ++__cur)
++    for (__cur = this->_M_start._M_node; __cur < this->_M_finish._M_node; ++__cur)
+       uninitialized_fill(*__cur, *__cur + _S_buffer_size(), __value);
+-    uninitialized_fill(_M_finish._M_first, _M_finish._M_cur, __value);
++    uninitialized_fill(this->_M_finish._M_first, this->_M_finish._M_cur, __value);
+   }
+-  __STL_UNWIND(destroy(_M_start, iterator(*__cur, __cur)));
++  __STL_UNWIND(destroy(this->_M_start, iterator(*__cur, __cur)));
+ }
+ 
+ #ifdef __STL_MEMBER_TEMPLATES  
+@@ -1110,7 +1110,7 @@
+                                                  _InputIterator __last,
+                                                  input_iterator_tag)
+ {
+-  _M_initialize_map(0);
++  this->_M_initialize_map(0);
+   for ( ; __first != __last; ++__first)
+     push_back(*__first);
+ }
+@@ -1124,21 +1124,21 @@
+ {
+   size_type __n = 0;
+   distance(__first, __last, __n);
+-  _M_initialize_map(__n);
++  this->_M_initialize_map(__n);
+ 
+   _Map_pointer __cur_node;
+   __STL_TRY {
+-    for (__cur_node = _M_start._M_node; 
+-         __cur_node < _M_finish._M_node; 
++    for (__cur_node = this->_M_start._M_node; 
++         __cur_node < this->_M_finish._M_node; 
+ 	 ++__cur_node) {
+       _ForwardIterator __mid = __first;
+       advance(__mid, _S_buffer_size());
+       uninitialized_copy(__first, __mid, *__cur_node);
+       __first = __mid;
+     }
+-    uninitialized_copy(__first, __last, _M_finish._M_first);
++    uninitialized_copy(__first, __last, this->_M_finish._M_first);
+   }
+-  __STL_UNWIND(destroy(_M_start, iterator(*__cur_node, __cur_node)));
++  __STL_UNWIND(destroy(this->_M_start, iterator(*__cur_node, __cur_node)));
+ }
+ 
+ #endif /* __STL_MEMBER_TEMPLATES */
+@@ -1152,11 +1152,11 @@
+   _M_reserve_map_at_back();
+   *(_M_finish._M_node + 1) = _M_allocate_node();
+   __STL_TRY {
+-    construct(_M_finish._M_cur, __t_copy);
+-    _M_finish._M_set_node(_M_finish._M_node + 1);
+-    _M_finish._M_cur = _M_finish._M_first;
++    construct(this->_M_finish._M_cur, __t_copy);
++    this->_M_finish._M_set_node(this->_M_finish._M_node + 1);
++    this->_M_finish._M_cur = this->_M_finish._M_first;
+   }
+-  __STL_UNWIND(_M_deallocate_node(*(_M_finish._M_node + 1)));
++  __STL_UNWIND(this->_M_deallocate_node(*(this->_M_finish._M_node + 1)));
+ }
+ 
+ // Called only if _M_finish._M_cur == _M_finish._M_last - 1.
+@@ -1167,11 +1167,11 @@
+   _M_reserve_map_at_back();
+   *(_M_finish._M_node + 1) = _M_allocate_node();
+   __STL_TRY {
+-    construct(_M_finish._M_cur);
+-    _M_finish._M_set_node(_M_finish._M_node + 1);
+-    _M_finish._M_cur = _M_finish._M_first;
++    construct(this->_M_finish._M_cur);
++    this->_M_finish._M_set_node(this->_M_finish._M_node + 1);
++    this->_M_finish._M_cur = this->_M_finish._M_first;
+   }
+-  __STL_UNWIND(_M_deallocate_node(*(_M_finish._M_node + 1)));
++  __STL_UNWIND(this->_M_deallocate_node(*(this->_M_finish._M_node + 1)));
+ }
+ 
+ // Called only if _M_start._M_cur == _M_start._M_first.
+@@ -1183,11 +1183,11 @@
+   _M_reserve_map_at_front();
+   *(_M_start._M_node - 1) = _M_allocate_node();
+   __STL_TRY {
+-    _M_start._M_set_node(_M_start._M_node - 1);
+-    _M_start._M_cur = _M_start._M_last - 1;
+-    construct(_M_start._M_cur, __t_copy);
++    this->_M_start._M_set_node(this->_M_start._M_node - 1);
++    this->_M_start._M_cur = this->_M_start._M_last - 1;
++    construct(this->_M_start._M_cur, __t_copy);
+   }
+-  __STL_UNWIND((++_M_start, _M_deallocate_node(*(_M_start._M_node - 1))));
++  __STL_UNWIND((++this->_M_start, this->_M_deallocate_node(*(this->_M_start._M_node - 1))));
+ } 
+ 
+ // Called only if _M_start._M_cur == _M_start._M_first.
+@@ -1198,11 +1198,11 @@
+   _M_reserve_map_at_front();
+   *(_M_start._M_node - 1) = _M_allocate_node();
+   __STL_TRY {
+-    _M_start._M_set_node(_M_start._M_node - 1);
+-    _M_start._M_cur = _M_start._M_last - 1;
+-    construct(_M_start._M_cur);
++    this->_M_start._M_set_node(this->_M_start._M_node - 1);
++    this->_M_start._M_cur = this->_M_start._M_last - 1;
++    construct(this->_M_start._M_cur);
+   }
+-  __STL_UNWIND((++_M_start, _M_deallocate_node(*(_M_start._M_node - 1))));
++  __STL_UNWIND((++this->_M_start, this->_M_deallocate_node(*(this->_M_start._M_node - 1))));
+ } 
+ 
+ // Called only if _M_finish._M_cur == _M_finish._M_first.
+@@ -1210,10 +1210,10 @@
+ void 
+ deque<_Tp,_Alloc,__bufsize>::_M_pop_back_aux()
+ {
+-  _M_deallocate_node(_M_finish._M_first);
+-  _M_finish._M_set_node(_M_finish._M_node - 1);
+-  _M_finish._M_cur = _M_finish._M_last - 1;
+-  destroy(_M_finish._M_cur);
++  this->_M_deallocate_node(this->_M_finish._M_first);
++  this->_M_finish._M_set_node(this->_M_finish._M_node - 1);
++  this->_M_finish._M_cur = this->_M_finish._M_last - 1;
++  destroy(this->_M_finish._M_cur);
+ }
+ 
+ // Called only if _M_start._M_cur == _M_start._M_last - 1.  Note that 
+@@ -1224,10 +1224,10 @@
+ void 
+ deque<_Tp,_Alloc,__bufsize>::_M_pop_front_aux()
+ {
+-  destroy(_M_start._M_cur);
+-  _M_deallocate_node(_M_start._M_first);
+-  _M_start._M_set_node(_M_start._M_node + 1);
+-  _M_start._M_cur = _M_start._M_first;
++  destroy(this->_M_start._M_cur);
++  this->_M_deallocate_node(this->_M_start._M_first);
++  this->_M_start._M_set_node(this->_M_start._M_node + 1);
++  this->_M_start._M_cur = this->_M_start._M_first;
+ }      
+ 
+ #ifdef __STL_MEMBER_TEMPLATES  
+@@ -1252,21 +1252,21 @@
+                                     forward_iterator_tag) {
+   size_type __n = 0;
+   distance(__first, __last, __n);
+-  if (__pos._M_cur == _M_start._M_cur) {
++  if (__pos._M_cur == this->_M_start._M_cur) {
+     iterator __new_start = _M_reserve_elements_at_front(__n);
+     __STL_TRY {
+       uninitialized_copy(__first, __last, __new_start);
+-      _M_start = __new_start;
++      this->_M_start = __new_start;
+     }
+-    __STL_UNWIND(_M_destroy_nodes(__new_start._M_node, _M_start._M_node));
++    __STL_UNWIND(this->_M_destroy_nodes(__new_start._M_node, this->_M_start._M_node));
+   }
+-  else if (__pos._M_cur == _M_finish._M_cur) {
++  else if (__pos._M_cur == this->_M_finish._M_cur) {
+     iterator __new_finish = _M_reserve_elements_at_back(__n);
+     __STL_TRY {
+-      uninitialized_copy(__first, __last, _M_finish);
+-      _M_finish = __new_finish;
++      uninitialized_copy(__first, __last, this->_M_finish);
++      this->_M_finish = __new_finish;
+     }
+-    __STL_UNWIND(_M_destroy_nodes(_M_finish._M_node + 1, 
++    __STL_UNWIND(this->_M_destroy_nodes(this->_M_finish._M_node + 1, 
+                                   __new_finish._M_node + 1));
+   }
+   else
+@@ -1280,26 +1280,26 @@
+ deque<_Tp,_Alloc,__bufsize>::_M_insert_aux(iterator __pos,
+                                            const value_type& __x)
+ {
+-  difference_type __index = __pos - _M_start;
++  difference_type __index = __pos - this->_M_start;
+   value_type __x_copy = __x;
+   if (static_cast<size_type>(__index) < size() / 2) {
+     push_front(front());
+-    iterator __front1 = _M_start;
++    iterator __front1 = this->_M_start;
+     ++__front1;
+     iterator __front2 = __front1;
+     ++__front2;
+-    __pos = _M_start + __index;
++    __pos = this->_M_start + __index;
+     iterator __pos1 = __pos;
+     ++__pos1;
+     copy(__front2, __pos1, __front1);
+   }
+   else {
+     push_back(back());
+-    iterator __back1 = _M_finish;
++    iterator __back1 = this->_M_finish;
+     --__back1;
+     iterator __back2 = __back1;
+     --__back2;
+-    __pos = _M_start + __index;
++    __pos = this->_M_start + __index;
+     copy_backward(__pos, __back2, __back1);
+   }
+   *__pos = __x_copy;
+@@ -1310,25 +1310,25 @@
+ typename deque<_Tp,_Alloc,__bufsize>::iterator
+ deque<_Tp,_Alloc,__bufsize>::_M_insert_aux(iterator __pos)
+ {
+-  difference_type __index = __pos - _M_start;
++  difference_type __index = __pos - this->_M_start;
+   if (static_cast<size_type>(__index) < size() / 2) {
+     push_front(front());
+-    iterator __front1 = _M_start;
++    iterator __front1 = this->_M_start;
+     ++__front1;
+     iterator __front2 = __front1;
+     ++__front2;
+-    __pos = _M_start + __index;
++    __pos = this->_M_start + __index;
+     iterator __pos1 = __pos;
+     ++__pos1;
+     copy(__front2, __pos1, __front1);
+   }
+   else {
+     push_back(back());
+-    iterator __back1 = _M_finish;
++    iterator __back1 = this->_M_finish;
+     --__back1;
+     iterator __back2 = __back1;
+     --__back2;
+-    __pos = _M_start + __index;
++    __pos = this->_M_start + __index;
+     copy_backward(__pos, __back2, __back1);
+   }
+   *__pos = value_type();
+@@ -1341,52 +1341,52 @@
+                                            size_type __n,
+                                            const value_type& __x)
+ {
+-  const difference_type __elems_before = __pos - _M_start;
++  const difference_type __elems_before = __pos - this->_M_start;
+   size_type __length = size();
+   value_type __x_copy = __x;
+   if (static_cast<size_type>(__elems_before) < __length / 2) {
+     iterator __new_start = _M_reserve_elements_at_front(__n);
+-    iterator __old_start = _M_start;
+-    __pos = _M_start + __elems_before;
++    iterator __old_start = this->_M_start;
++    __pos = this->_M_start + __elems_before;
+     __STL_TRY {
+       if (__elems_before >= difference_type(__n)) {
+-        iterator __start_n = _M_start + difference_type(__n);
+-        uninitialized_copy(_M_start, __start_n, __new_start);
+-        _M_start = __new_start;
++        iterator __start_n = this->_M_start + difference_type(__n);
++        uninitialized_copy(this->_M_start, __start_n, __new_start);
++        this->_M_start = __new_start;
+         copy(__start_n, __pos, __old_start);
+         fill(__pos - difference_type(__n), __pos, __x_copy);
+       }
+       else {
+-        __uninitialized_copy_fill(_M_start, __pos, __new_start, 
+-	                          _M_start, __x_copy);
+-        _M_start = __new_start;
++        __uninitialized_copy_fill(this->_M_start, __pos, __new_start, 
++	                          this->_M_start, __x_copy);
++        this->_M_start = __new_start;
+         fill(__old_start, __pos, __x_copy);
+       }
+     }
+-    __STL_UNWIND(_M_destroy_nodes(__new_start._M_node, _M_start._M_node));
++    __STL_UNWIND(this->_M_destroy_nodes(__new_start._M_node, this->_M_start._M_node));
+   }
+   else {
+     iterator __new_finish = _M_reserve_elements_at_back(__n);
+-    iterator __old_finish = _M_finish;
++    iterator __old_finish = this->_M_finish;
+     const difference_type __elems_after = 
+       difference_type(__length) - __elems_before;
+-    __pos = _M_finish - __elems_after;
++    __pos = this->_M_finish - __elems_after;
+     __STL_TRY {
+       if (__elems_after > difference_type(__n)) {
+-        iterator __finish_n = _M_finish - difference_type(__n);
+-        uninitialized_copy(__finish_n, _M_finish, _M_finish);
+-        _M_finish = __new_finish;
++        iterator __finish_n = this->_M_finish - difference_type(__n);
++        uninitialized_copy(__finish_n, this->_M_finish, this->_M_finish);
++        this->_M_finish = __new_finish;
+         copy_backward(__pos, __finish_n, __old_finish);
+         fill(__pos, __pos + difference_type(__n), __x_copy);
+       }
+       else {
+-        __uninitialized_fill_copy(_M_finish, __pos + difference_type(__n),
+-                                  __x_copy, __pos, _M_finish);
+-        _M_finish = __new_finish;
++        __uninitialized_fill_copy(this->_M_finish, __pos + difference_type(__n),
++                                  __x_copy, __pos, this->_M_finish);
++        this->_M_finish = __new_finish;
+         fill(__pos, __old_finish, __x_copy);
+       }
+     }
+-    __STL_UNWIND(_M_destroy_nodes(_M_finish._M_node + 1, 
++    __STL_UNWIND(this->_M_destroy_nodes(this->_M_finish._M_node + 1, 
+                                   __new_finish._M_node + 1));
+   }
+ }
+@@ -1401,54 +1401,54 @@
+                                            _ForwardIterator __last,
+                                            size_type __n)
+ {
+-  const difference_type __elemsbefore = __pos - _M_start;
++  const difference_type __elemsbefore = __pos - this->_M_start;
+   size_type __length = size();
+   if (static_cast<size_type>(__elemsbefore) < __length / 2) {
+     iterator __new_start = _M_reserve_elements_at_front(__n);
+-    iterator __old_start = _M_start;
+-    __pos = _M_start + __elemsbefore;
++    iterator __old_start = this->_M_start;
++    __pos = this->_M_start + __elemsbefore;
+     __STL_TRY {
+       if (__elemsbefore >= difference_type(__n)) {
+-        iterator __start_n = _M_start + difference_type(__n); 
+-        uninitialized_copy(_M_start, __start_n, __new_start);
+-        _M_start = __new_start;
++        iterator __start_n = this->_M_start + difference_type(__n); 
++        uninitialized_copy(this->_M_start, __start_n, __new_start);
++        this->_M_start = __new_start;
+         copy(__start_n, __pos, __old_start);
+         copy(__first, __last, __pos - difference_type(__n));
+       }
+       else {
+         _ForwardIterator __mid = __first;
+         advance(__mid, difference_type(__n) - __elemsbefore);
+-        __uninitialized_copy_copy(_M_start, __pos, __first, __mid,
++        __uninitialized_copy_copy(this->_M_start, __pos, __first, __mid,
+                                   __new_start);
+-        _M_start = __new_start;
++        this->_M_start = __new_start;
+         copy(__mid, __last, __old_start);
+       }
+     }
+-    __STL_UNWIND(_M_destroy_nodes(__new_start._M_node, _M_start._M_node));
++    __STL_UNWIND(this->_M_destroy_nodes(__new_start._M_node, this->_M_start._M_node));
+   }
+   else {
+     iterator __new_finish = _M_reserve_elements_at_back(__n);
+-    iterator __old_finish = _M_finish;
++    iterator __old_finish = this->_M_finish;
+     const difference_type __elemsafter = 
+       difference_type(__length) - __elemsbefore;
+-    __pos = _M_finish - __elemsafter;
++    __pos = this->_M_finish - __elemsafter;
+     __STL_TRY {
+       if (__elemsafter > difference_type(__n)) {
+-        iterator __finish_n = _M_finish - difference_type(__n);
+-        uninitialized_copy(__finish_n, _M_finish, _M_finish);
+-        _M_finish = __new_finish;
++        iterator __finish_n = this->_M_finish - difference_type(__n);
++        uninitialized_copy(__finish_n, this->_M_finish, this->_M_finish);
++        this->_M_finish = __new_finish;
+         copy_backward(__pos, __finish_n, __old_finish);
+         copy(__first, __last, __pos);
+       }
+       else {
+         _ForwardIterator __mid = __first;
+         advance(__mid, __elemsafter);
+-        __uninitialized_copy_copy(__mid, __last, __pos, _M_finish, _M_finish);
+-        _M_finish = __new_finish;
++        __uninitialized_copy_copy(__mid, __last, __pos, this->_M_finish, this->_M_finish);
++        this->_M_finish = __new_finish;
+         copy(__first, __mid, __pos);
+       }
+     }
+-    __STL_UNWIND(_M_destroy_nodes(_M_finish._M_node + 1, 
++    __STL_UNWIND(this->_M_destroy_nodes(this->_M_finish._M_node + 1, 
+                                   __new_finish._M_node + 1));
+   }
+ }
+@@ -1462,53 +1462,53 @@
+                                            const value_type* __last,
+                                            size_type __n)
+ {
+-  const difference_type __elemsbefore = __pos - _M_start;
++  const difference_type __elemsbefore = __pos - this->_M_start;
+   size_type __length = size();
+   if (__elemsbefore < __length / 2) {
+     iterator __new_start = _M_reserve_elements_at_front(__n);
+-    iterator __old_start = _M_start;
+-    __pos = _M_start + __elemsbefore;
++    iterator __old_start = this->_M_start;
++    __pos = this->_M_start + __elemsbefore;
+     __STL_TRY {
+       if (__elemsbefore >= difference_type(__n)) {
+-        iterator __start_n = _M_start + difference_type(__n);
+-        uninitialized_copy(_M_start, __start_n, __new_start);
+-        _M_start = __new_start;
++        iterator __start_n = this->_M_start + difference_type(__n);
++        uninitialized_copy(this->_M_start, __start_n, __new_start);
++        this->_M_start = __new_start;
+         copy(__start_n, __pos, __old_start);
+         copy(__first, __last, __pos - difference_type(__n));
+       }
+       else {
+         const value_type* __mid = 
+ 	  __first + (difference_type(__n) - __elemsbefore);
+-        __uninitialized_copy_copy(_M_start, __pos, __first, __mid,
++        __uninitialized_copy_copy(this->_M_start, __pos, __first, __mid,
+                                   __new_start);
+-        _M_start = __new_start;
++        this->_M_start = __new_start;
+         copy(__mid, __last, __old_start);
+       }
+     }
+-    __STL_UNWIND(_M_destroy_nodes(__new_start._M_node, _M_start._M_node));
++    __STL_UNWIND(this->_M_destroy_nodes(__new_start._M_node, this->_M_start._M_node));
+   }
+   else {
+     iterator __new_finish = _M_reserve_elements_at_back(__n);
+-    iterator __old_finish = _M_finish;
++    iterator __old_finish = this->_M_finish;
+     const difference_type __elemsafter = 
+       difference_type(__length) - __elemsbefore;
+-    __pos = _M_finish - __elemsafter;
++    __pos = this->_M_finish - __elemsafter;
+     __STL_TRY {
+       if (__elemsafter > difference_type(__n)) {
+-        iterator __finish_n = _M_finish - difference_type(__n);
+-        uninitialized_copy(__finish_n, _M_finish, _M_finish);
+-        _M_finish = __new_finish;
++        iterator __finish_n = this->_M_finish - difference_type(__n);
++        uninitialized_copy(__finish_n, this->_M_finish, this->_M_finish);
++        this->_M_finish = __new_finish;
+         copy_backward(__pos, __finish_n, __old_finish);
+         copy(__first, __last, __pos);
+       }
+       else {
+         const value_type* __mid = __first + __elemsafter;
+-        __uninitialized_copy_copy(__mid, __last, __pos, _M_finish, _M_finish);
+-        _M_finish = __new_finish;
++        __uninitialized_copy_copy(__mid, __last, __pos, this->_M_finish, this->_M_finish);
++        this->_M_finish = __new_finish;
+         copy(__first, __mid, __pos);
+       }
+     }
+-    __STL_UNWIND(_M_destroy_nodes(_M_finish._M_node + 1, 
++    __STL_UNWIND(this->_M_destroy_nodes(this->_M_finish._M_node + 1, 
+                                   __new_finish._M_node + 1));
+   }
+ }
+@@ -1520,51 +1520,51 @@
+                                            const_iterator __last,
+                                            size_type __n)
+ {
+-  const difference_type __elemsbefore = __pos - _M_start;
++  const difference_type __elemsbefore = __pos - this->_M_start;
+   size_type __length = size();
+   if (__elemsbefore < __length / 2) {
+     iterator __new_start = _M_reserve_elements_at_front(__n);
+-    iterator __old_start = _M_start;
+-    __pos = _M_start + __elemsbefore;
++    iterator __old_start = this->_M_start;
++    __pos = this->_M_start + __elemsbefore;
+     __STL_TRY {
+       if (__elemsbefore >= __n) {
+-        iterator __start_n = _M_start + __n;
+-        uninitialized_copy(_M_start, __start_n, __new_start);
+-        _M_start = __new_start;
++        iterator __start_n = this->_M_start + __n;
++        uninitialized_copy(this->_M_start, __start_n, __new_start);
++        this->_M_start = __new_start;
+         copy(__start_n, __pos, __old_start);
+         copy(__first, __last, __pos - difference_type(__n));
+       }
+       else {
+         const_iterator __mid = __first + (__n - __elemsbefore);
+-        __uninitialized_copy_copy(_M_start, __pos, __first, __mid,
++        __uninitialized_copy_copy(this->_M_start, __pos, __first, __mid,
+                                   __new_start);
+-        _M_start = __new_start;
++        this->_M_start = __new_start;
+         copy(__mid, __last, __old_start);
+       }
+     }
+-    __STL_UNWIND(_M_destroy_nodes(__new_start._M_node, _M_start._M_node));
++    __STL_UNWIND(this->_M_destroy_nodes(__new_start._M_node, this->_M_start._M_node));
+   }
+   else {
+     iterator __new_finish = _M_reserve_elements_at_back(__n);
+-    iterator __old_finish = _M_finish;
++    iterator __old_finish = this->_M_finish;
+     const difference_type __elemsafter = __length - __elemsbefore;
+-    __pos = _M_finish - __elemsafter;
++    __pos = this->_M_finish - __elemsafter;
+     __STL_TRY {
+       if (__elemsafter > __n) {
+-        iterator __finish_n = _M_finish - difference_type(__n);
+-        uninitialized_copy(__finish_n, _M_finish, _M_finish);
+-        _M_finish = __new_finish;
++        iterator __finish_n = this->_M_finish - difference_type(__n);
++        uninitialized_copy(__finish_n, this->_M_finish, this->_M_finish);
++        this->_M_finish = __new_finish;
+         copy_backward(__pos, __finish_n, __old_finish);
+         copy(__first, __last, __pos);
+       }
+       else {
+         const_iterator __mid = __first + __elemsafter;
+-        __uninitialized_copy_copy(__mid, __last, __pos, _M_finish, _M_finish);
+-        _M_finish = __new_finish;
++        __uninitialized_copy_copy(__mid, __last, __pos, this->_M_finish, this->_M_finish);
++        this->_M_finish = __new_finish;
+         copy(__first, __mid, __pos);
+       }
+     }
+-    __STL_UNWIND(_M_destroy_nodes(_M_finish._M_node + 1, 
++    __STL_UNWIND(this->_M_destroy_nodes(this->_M_finish._M_node + 1, 
+                  __new_finish._M_node + 1));
+   }
+ }
+@@ -1586,7 +1586,7 @@
+ #       ifdef __STL_USE_EXCEPTIONS
+   catch(...) {
+     for (size_type __j = 1; __j < __i; ++__j)
+-      _M_deallocate_node(*(_M_start._M_node - __j));      
++      this->_M_deallocate_node(*(this->_M_start._M_node - __j));      
+     throw;
+   }
+ #       endif /* __STL_USE_EXCEPTIONS */
+@@ -1607,7 +1607,7 @@
+ #       ifdef __STL_USE_EXCEPTIONS
+   catch(...) {
+     for (size_type __j = 1; __j < __i; ++__j)
+-      _M_deallocate_node(*(_M_finish._M_node + __j));      
++      this->_M_deallocate_node(*(this->_M_finish._M_node + __j));      
+     throw;
+   }
+ #       endif /* __STL_USE_EXCEPTIONS */
+@@ -1618,35 +1618,35 @@
+ deque<_Tp,_Alloc,__bufsize>::_M_reallocate_map(size_type __nodes_to_add,
+                                               bool __add_at_front)
+ {
+-  size_type __old_num_nodes = _M_finish._M_node - _M_start._M_node + 1;
++  size_type __old_num_nodes = this->_M_finish._M_node - this->_M_start._M_node + 1;
+   size_type __new_num_nodes = __old_num_nodes + __nodes_to_add;
+ 
+   _Map_pointer __new_nstart;
+-  if (_M_map_size > 2 * __new_num_nodes) {
+-    __new_nstart = _M_map + (_M_map_size - __new_num_nodes) / 2 
++  if (this->_M_map_size > 2 * __new_num_nodes) {
++    __new_nstart = this->_M_map + (this->_M_map_size - __new_num_nodes) / 2 
+                      + (__add_at_front ? __nodes_to_add : 0);
+-    if (__new_nstart < _M_start._M_node)
+-      copy(_M_start._M_node, _M_finish._M_node + 1, __new_nstart);
++    if (__new_nstart < this->_M_start._M_node)
++      copy(this->_M_start._M_node, this->_M_finish._M_node + 1, __new_nstart);
+     else
+-      copy_backward(_M_start._M_node, _M_finish._M_node + 1, 
++      copy_backward(this->_M_start._M_node, this->_M_finish._M_node + 1, 
+                     __new_nstart + __old_num_nodes);
+   }
+   else {
+     size_type __new_map_size = 
+-      _M_map_size + max(_M_map_size, __nodes_to_add) + 2;
++      this->_M_map_size + max(this->_M_map_size, __nodes_to_add) + 2;
+ 
+-    _Map_pointer __new_map = _M_allocate_map(__new_map_size);
++    _Map_pointer __new_map = this->_M_allocate_map(__new_map_size);
+     __new_nstart = __new_map + (__new_map_size - __new_num_nodes) / 2
+                          + (__add_at_front ? __nodes_to_add : 0);
+-    copy(_M_start._M_node, _M_finish._M_node + 1, __new_nstart);
+-    _M_deallocate_map(_M_map, _M_map_size);
++    copy(this->_M_start._M_node, this->_M_finish._M_node + 1, __new_nstart);
++    this->_M_deallocate_map(this->_M_map, this->_M_map_size);
+ 
+-    _M_map = __new_map;
+-    _M_map_size = __new_map_size;
++    this->_M_map = __new_map;
++    this->_M_map_size = __new_map_size;
+   }
+ 
+-  _M_start._M_set_node(__new_nstart);
+-  _M_finish._M_set_node(__new_nstart + __old_num_nodes - 1);
++  this->_M_start._M_set_node(__new_nstart);
++  this->_M_finish._M_set_node(__new_nstart + __old_num_nodes - 1);
+ }
+ 
+ 
+--- a/include/stl/stl_list.h	2026-11-07 12:20:16.254721492 -0100
++++ b/include/stl/stl_list.h	2026-11-26 19:30:40.076612363 -0100
+@@ -66,16 +66,16 @@
+   _List_iterator() {}
+   _List_iterator(const iterator& __x) : _M_node(__x._M_node) {}
+ 
+-  bool operator==(const _Self& __x) const { return _M_node == __x._M_node; }
+-  bool operator!=(const _Self& __x) const { return _M_node != __x._M_node; }
+-  reference operator*() const { return (*_M_node)._M_data; }
++  bool operator==(const _Self& __x) const { return this->_M_node == __x._M_node; }
++  bool operator!=(const _Self& __x) const { return this->_M_node != __x._M_node; }
++  reference operator*() const { return (*this->_M_node)._M_data; }
+ 
+ #ifndef __SGI_STL_NO_ARROW_OPERATOR
+   pointer operator->() const { return &(operator*()); }
+ #endif /* __SGI_STL_NO_ARROW_OPERATOR */
+ 
+   _Self& operator++() { 
+-    _M_node = (_Node*)(_M_node->_M_next);
++    this->_M_node = (_Node*)(this->_M_node->_M_next);
+     return *this;
+   }
+   _Self operator++(int) { 
+@@ -84,7 +84,7 @@
+     return __tmp;
+   }
+   _Self& operator--() { 
+-    _M_node = (_Node*)(_M_node->_M_prev);
++    this->_M_node = (_Node*)(this->_M_node->_M_prev);
+     return *this;
+   }
+   _Self operator--(int) { 
+@@ -184,13 +184,13 @@
+   typedef typename _Base::allocator_type allocator_type;
+ 
+   _List_base(const allocator_type& __a) : _Base(__a) {
+-    _M_node = _M_get_node();
+-    _M_node->_M_next = _M_node;
+-    _M_node->_M_prev = _M_node;
++    this->_M_node = this->_M_get_node();
++    this->_M_node->_M_next = this->_M_node;
++    this->_M_node->_M_prev = this->_M_node;
+   }
+   ~_List_base() {
+     clear();
+-    _M_put_node(_M_node);
++    this->_M_put_node(this->_M_node);
+   }
+ 
+   void clear();
+@@ -206,13 +206,13 @@
+   allocator_type get_allocator() const { return allocator_type(); }
+ 
+   _List_base(const allocator_type&) {
+-    _M_node = _M_get_node();
+-    _M_node->_M_next = _M_node;
+-    _M_node->_M_prev = _M_node;
++    this->_M_node = this->_M_get_node();
++    this->_M_node->_M_next = this->_M_node;
++    this->_M_node->_M_prev = this->_M_node;
+   }
+   ~_List_base() {
+     clear();
+-    _M_put_node(_M_node);
++    this->_M_put_node(this->_M_node);
+   }
+ 
+   void clear();
+@@ -232,15 +232,15 @@
+ void 
+ _List_base<_Tp,_Alloc>::clear() 
+ {
+-  _List_node<_Tp>* __cur = (_List_node<_Tp>*) _M_node->_M_next;
+-  while (__cur != _M_node) {
++  _List_node<_Tp>* __cur = (_List_node<_Tp>*) this->_M_node->_M_next;
++  while (__cur != this->_M_node) {
+     _List_node<_Tp>* __tmp = __cur;
+     __cur = (_List_node<_Tp>*) __cur->_M_next;
+     destroy(&__tmp->_M_data);
+-    _M_put_node(__tmp);
++    this->_M_put_node(__tmp);
+   }
+-  _M_node->_M_next = _M_node;
+-  _M_node->_M_prev = _M_node;
++  this->_M_node->_M_next = this->_M_node;
++  this->_M_node->_M_prev = this->_M_node;
+ }
+ 
+ template <class _Tp, class _Alloc = __STL_DEFAULT_ALLOCATOR(_Tp) >
+@@ -288,29 +288,29 @@
+ protected:
+   _Node* _M_create_node(const _Tp& __x)
+   {
+-    _Node* __p = _M_get_node();
++    _Node* __p = this->_M_get_node();
+     __STL_TRY {
+       construct(&__p->_M_data, __x);
+     }
+-    __STL_UNWIND(_M_put_node(__p));
++    __STL_UNWIND(this->_M_put_node(__p));
+     return __p;
+   }
+ 
+   _Node* _M_create_node()
+   {
+-    _Node* __p = _M_get_node();
++    _Node* __p = this->_M_get_node();
+     __STL_TRY {
+       construct(&__p->_M_data);
+     }
+-    __STL_UNWIND(_M_put_node(__p));
++    __STL_UNWIND(this->_M_put_node(__p));
+     return __p;
+   }
+ 
+ public:
+   explicit list(const allocator_type& __a = allocator_type()) : _Base(__a) {}
+ 
+-  iterator begin()             { return (_Node*)(_M_node->_M_next); }
+-  const_iterator begin() const { return (_Node*)(_M_node->_M_next); }
++  iterator begin()             { return (_Node*)(this->_M_node->_M_next); }
++  const_iterator begin() const { return (_Node*)(this->_M_node->_M_next); }
+ 
+   iterator end()             { return _M_node; }
+   const_iterator end() const { return _M_node; }
+@@ -325,7 +325,7 @@
+   const_reverse_iterator rend() const
+     { return const_reverse_iterator(begin()); }
+ 
+-  bool empty() const { return _M_node->_M_next == _M_node; }
++  bool empty() const { return this->_M_node->_M_next == this->_M_node; }
+   size_type size() const {
+     size_type __result = 0;
+     distance(begin(), end(), __result);
+@@ -338,10 +338,10 @@
+   reference back() { return *(--end()); }
+   const_reference back() const { return *(--end()); }
+ 
+-  void swap(list<_Tp, _Alloc>& __x) { __STD::swap(_M_node, __x._M_node); }
++  void swap(list<_Tp, _Alloc>& __x) { __STD::swap(this->_M_node, __x._M_node); }
+ 
+   iterator insert(iterator __position, const _Tp& __x) {
+-    _Node* __tmp = _M_create_node(__x);
++    _Node* __tmp = this->_M_create_node(__x);
+     __tmp->_M_next = __position._M_node;
+     __tmp->_M_prev = __position._M_node->_M_prev;
+     ((_Node*) (__position._M_node->_M_prev))->_M_next = __tmp;
+@@ -387,7 +387,7 @@
+     __prev_node->_M_next = __next_node;
+     __next_node->_M_prev = __prev_node;
+     destroy(&__position._M_node->_M_data);
+-    _M_put_node(__position._M_node);
++    this->_M_put_node(__position._M_node);
+     return iterator(__next_node);
+   }
+   iterator erase(iterator __first, iterator __last);
+@@ -590,7 +590,7 @@
+ }
+ 
+ template <class _Tp, class _Alloc>
+-list<_Tp,_Alloc>::iterator list<_Tp, _Alloc>::erase(iterator __first, 
++typename list<_Tp,_Alloc>::iterator list<_Tp, _Alloc>::erase(iterator __first, 
+                                                     iterator __last)
+ {
+   while (__first != __last)
+@@ -710,8 +710,8 @@
+ void list<_Tp, _Alloc>::reverse() 
+ {
+   // Do nothing if the list has length 0 or 1.
+-  if (_M_node->_M_next != _M_node &&
+-      ((_Node*) (_M_node->_M_next))->_M_next != _M_node) {
++  if (this->_M_node->_M_next != this->_M_node &&
++      ((_Node*) (this->_M_node->_M_next))->_M_next != this->_M_node) {
+     iterator __first = begin();
+     ++__first;
+     while (__first != end()) {
+@@ -726,8 +726,8 @@
+ void list<_Tp, _Alloc>::sort()
+ {
+   // Do nothing if the list has length 0 or 1.
+-  if (_M_node->_M_next != _M_node &&
+-      ((_Node*) (_M_node->_M_next))->_M_next != _M_node) {
++  if (this->_M_node->_M_next != this->_M_node &&
++      ((_Node*) (this->_M_node->_M_next))->_M_next != this->_M_node) {
+     list<_Tp, _Alloc> __carry;
+     list<_Tp, _Alloc> __counter[64];
+     int __fill = 0;
+@@ -802,8 +802,8 @@
+ void list<_Tp, _Alloc>::sort(_StrictWeakOrdering __comp)
+ {
+   // Do nothing if the list has length 0 or 1.
+-  if (_M_node->_M_next != _M_node &&
+-      ((_Node*) (_M_node->_M_next))->_M_next != _M_node) {
++  if (this->_M_node->_M_next != this->_M_node &&
++      ((_Node*) (this->_M_node->_M_next))->_M_next != this->_M_node) {
+     list<_Tp, _Alloc> __carry;
+     list<_Tp, _Alloc> __counter[64];
+     int __fill = 0;
+--- a/include/stl/stl_slist.h	2026-11-07 12:20:16.257721550 -0100
++++ b/include/stl/stl_slist.h	2026-11-26 19:27:44.213313673 -0100
+@@ -109,13 +109,13 @@
+   _Slist_node_base* _M_node;
+ 
+   _Slist_iterator_base(_Slist_node_base* __x) : _M_node(__x) {}
+-  void _M_incr() { _M_node = _M_node->_M_next; }
++  void _M_incr() { this->_M_node = this->_M_node->_M_next; }
+ 
+   bool operator==(const _Slist_iterator_base& __x) const {
+-    return _M_node == __x._M_node;
++    return this->_M_node == __x._M_node;
+   }
+   bool operator!=(const _Slist_iterator_base& __x) const {
+-    return _M_node != __x._M_node;
++    return this->_M_node != __x._M_node;
+   }
+ };
+ 
+@@ -135,7 +135,7 @@
+   _Slist_iterator() : _Slist_iterator_base(0) {}
+   _Slist_iterator(const iterator& __x) : _Slist_iterator_base(__x._M_node) {}
+ 
+-  reference operator*() const { return ((_Node*) _M_node)->_M_data; }
++  reference operator*() const { return ((_Node*) this->_M_node)->_M_data; }
+ #ifndef __SGI_STL_NO_ARROW_OPERATOR
+   pointer operator->() const { return &(operator*()); }
+ #endif /* __SGI_STL_NO_ARROW_OPERATOR */
+@@ -191,9 +191,9 @@
+ 
+ protected:
+   _Slist_node<_Tp>* _M_get_node() 
+-    { return _M_node_allocator.allocate(1); }
++    { return this->_M_node_allocator.allocate(1); }
+   void _M_put_node(_Slist_node<_Tp>* __p) 
+-    { _M_node_allocator.deallocate(__p, 1); }
++    { this->_M_node_allocator.deallocate(__p, 1); }
+ 
+ protected:
+   typename _Alloc_traits<_Slist_node<_Tp>,_Allocator>::allocator_type
+@@ -232,8 +232,8 @@
+           _Base;
+   typedef typename _Base::allocator_type allocator_type;
+ 
+-  _Slist_base(const allocator_type& __a) : _Base(__a) { _M_head._M_next = 0; }
+-  ~_Slist_base() { _M_erase_after(&_M_head, 0); }
++  _Slist_base(const allocator_type& __a) : _Base(__a) { this->_M_head._M_next = 0; }
++  ~_Slist_base() { _M_erase_after(&this->_M_head, 0); }
+ 
+ protected:
+ 
+@@ -243,7 +243,7 @@
+     _Slist_node_base* __next_next = __next->_M_next;
+     __pos->_M_next = __next_next;
+     destroy(&__next->_M_data);
+-    _M_put_node(__next);
++    this->_M_put_node(__next);
+     return __next_next;
+   }
+   _Slist_node_base* _M_erase_after(_Slist_node_base*, _Slist_node_base*);
+@@ -256,8 +256,8 @@
+   typedef _Alloc allocator_type;
+   allocator_type get_allocator() const { return allocator_type(); }
+ 
+-  _Slist_base(const allocator_type&) { _M_head._M_next = 0; }
+-  ~_Slist_base() { _M_erase_after(&_M_head, 0); }
++  _Slist_base(const allocator_type&) { this->_M_head._M_next = 0; }
++  ~_Slist_base() { _M_erase_after(&this->_M_head, 0); }
+ 
+ protected:
+   typedef simple_alloc<_Slist_node<_Tp>, _Alloc> _Alloc_type;
+@@ -270,7 +270,7 @@
+     _Slist_node_base* __next_next = __next->_M_next;
+     __pos->_M_next = __next_next;
+     destroy(&__next->_M_data);
+-    _M_put_node(__next);
++    this->_M_put_node(__next);
+     return __next_next;
+   }
+   _Slist_node_base* _M_erase_after(_Slist_node_base*, _Slist_node_base*);
+@@ -290,7 +290,7 @@
+     _Slist_node<_Tp>* __tmp = __cur;
+     __cur = (_Slist_node<_Tp>*) __cur->_M_next;
+     destroy(&__tmp->_M_data);
+-    _M_put_node(__tmp);
++    this->_M_put_node(__tmp);
+   }
+   __before_first->_M_next = __last_node;
+   return __last_node;
+@@ -322,22 +322,22 @@
+   typedef _Slist_iterator_base  _Iterator_base;
+ 
+   _Node* _M_create_node(const value_type& __x) {
+-    _Node* __node = _M_get_node();
++    _Node* __node = this->_M_get_node();
+     __STL_TRY {
+       construct(&__node->_M_data, __x);
+       __node->_M_next = 0;
+     }
+-    __STL_UNWIND(_M_put_node(__node));
++    __STL_UNWIND(this->_M_put_node(__node));
+     return __node;
+   }
+   
+   _Node* _M_create_node() {
+-    _Node* __node = _M_get_node();
++    _Node* __node = this->_M_get_node();
+     __STL_TRY {
+       construct(&__node->_M_data);
+       __node->_M_next = 0;
+     }
+-    __STL_UNWIND(_M_put_node(__node));
++    __STL_UNWIND(this->_M_put_node(__node));
+     return __node;
+   }
+ 
+@@ -354,10 +354,10 @@
+ 
+   slist(size_type __n, const value_type& __x,
+         const allocator_type& __a =  allocator_type()) : _Base(__a)
+-    { _M_insert_after_fill(&_M_head, __n, __x); }
++    { _M_insert_after_fill(&this->_M_head, __n, __x); }
+ 
+   explicit slist(size_type __n) : _Base(allocator_type())
+-    { _M_insert_after_fill(&_M_head, __n, value_type()); }
++    { _M_insert_after_fill(&this->_M_head, __n, value_type()); }
+ 
+ #ifdef __STL_MEMBER_TEMPLATES
+   // We don't need any dispatching tricks here, because _M_insert_after_range
+@@ -365,19 +365,19 @@
+   template <class _InputIterator>
+   slist(_InputIterator __first, _InputIterator __last,
+         const allocator_type& __a =  allocator_type()) : _Base(__a)
+-    { _M_insert_after_range(&_M_head, __first, __last); }
++    { _M_insert_after_range(&this->_M_head, __first, __last); }
+ 
+ #else /* __STL_MEMBER_TEMPLATES */
+   slist(const_iterator __first, const_iterator __last,
+         const allocator_type& __a =  allocator_type()) : _Base(__a)
+-    { _M_insert_after_range(&_M_head, __first, __last); }
++    { _M_insert_after_range(&this->_M_head, __first, __last); }
+   slist(const value_type* __first, const value_type* __last,
+         const allocator_type& __a =  allocator_type()) : _Base(__a)
+-    { _M_insert_after_range(&_M_head, __first, __last); }
++    { _M_insert_after_range(&this->_M_head, __first, __last); }
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+   slist(const slist& __x) : _Base(__x.get_allocator())
+-    { _M_insert_after_range(&_M_head, __x.begin(), __x.end()); }
++    { _M_insert_after_range(&this->_M_head, __x.begin(), __x.end()); }
+ 
+   slist& operator= (const slist& __x);
+ 
+@@ -411,20 +411,20 @@
+ 
+ public:
+ 
+-  iterator begin() { return iterator((_Node*)_M_head._M_next); }
++  iterator begin() { return iterator((_Node*)this->_M_head._M_next); }
+   const_iterator begin() const 
+-    { return const_iterator((_Node*)_M_head._M_next);}
++    { return const_iterator((_Node*)this->_M_head._M_next);}
+ 
+   iterator end() { return iterator(0); }
+   const_iterator end() const { return const_iterator(0); }
+ 
+-  size_type size() const { return __slist_size(_M_head._M_next); }
++  size_type size() const { return __slist_size(this->_M_head._M_next); }
+   
+   size_type max_size() const { return size_type(-1); }
+ 
+-  bool empty() const { return _M_head._M_next == 0; }
++  bool empty() const { return this->_M_head._M_next == 0; }
+ 
+-  void swap(slist& __x) { __STD::swap(_M_head._M_next, __x._M_head._M_next); }
++  void swap(slist& __x) { __STD::swap(this->_M_head._M_next, __x._M_head._M_next); }
+ 
+ public:
+   friend bool operator== __STL_NULL_TMPL_ARGS (const slist<_Tp,_Alloc>& _SL1,
+@@ -432,40 +432,40 @@
+ 
+ public:
+ 
+-  reference front() { return ((_Node*) _M_head._M_next)->_M_data; }
++  reference front() { return ((_Node*) this->_M_head._M_next)->_M_data; }
+   const_reference front() const 
+-    { return ((_Node*) _M_head._M_next)->_M_data; }
++    { return ((_Node*) this->_M_head._M_next)->_M_data; }
+   void push_front(const value_type& __x)   {
+-    __slist_make_link(&_M_head, _M_create_node(__x));
++    __slist_make_link(&this->_M_head, this->_M_create_node(__x));
+   }
+-  void push_front() { __slist_make_link(&_M_head, _M_create_node());}
++  void push_front() { __slist_make_link(&this->_M_head, this->_M_create_node());}
+   void pop_front() {
+-    _Node* __node = (_Node*) _M_head._M_next;
+-    _M_head._M_next = __node->_M_next;
++    _Node* __node = (_Node*) this->_M_head._M_next;
++    this->_M_head._M_next = __node->_M_next;
+     destroy(&__node->_M_data);
+-    _M_put_node(__node);
++    this->_M_put_node(__node);
+   }
+ 
+   iterator previous(const_iterator __pos) {
+-    return iterator((_Node*) __slist_previous(&_M_head, __pos._M_node));
++    return iterator((_Node*) __slist_previous(&this->_M_head, __pos._M_node));
+   }
+   const_iterator previous(const_iterator __pos) const {
+-    return const_iterator((_Node*) __slist_previous(&_M_head, __pos._M_node));
++    return const_iterator((_Node*) __slist_previous(&this->_M_head, __pos._M_node));
+   }
+ 
+ private:
+   _Node* _M_insert_after(_Node_base* __pos, const value_type& __x) {
+-    return (_Node*) (__slist_make_link(__pos, _M_create_node(__x)));
++    return (_Node*) (__slist_make_link(__pos, this->_M_create_node(__x)));
+   }
+ 
+   _Node* _M_insert_after(_Node_base* __pos) {
+-    return (_Node*) (__slist_make_link(__pos, _M_create_node()));
++    return (_Node*) (__slist_make_link(__pos, this->_M_create_node()));
+   }
+ 
+   void _M_insert_after_fill(_Node_base* __pos,
+                             size_type __n, const value_type& __x) {
+     for (size_type __i = 0; __i < __n; ++__i)
+-      __pos = __slist_make_link(__pos, _M_create_node(__x));
++      __pos = __slist_make_link(__pos, this->_M_create_node(__x));
+   }
+ 
+ #ifdef __STL_MEMBER_TEMPLATES
+@@ -489,7 +489,7 @@
+                              _InIter __first, _InIter __last,
+                              __false_type) {
+     while (__first != __last) {
+-      __pos = __slist_make_link(__pos, _M_create_node(*__first));
++      __pos = __slist_make_link(__pos, this->_M_create_node(*__first));
+       ++__first;
+     }
+   }
+@@ -499,7 +499,7 @@
+   void _M_insert_after_range(_Node_base* __pos,
+                              const_iterator __first, const_iterator __last) {
+     while (__first != __last) {
+-      __pos = __slist_make_link(__pos, _M_create_node(*__first));
++      __pos = __slist_make_link(__pos, this->_M_create_node(*__first));
+       ++__first;
+     }
+   }
+@@ -507,7 +507,7 @@
+                              const value_type* __first,
+                              const value_type* __last) {
+     while (__first != __last) {
+-      __pos = __slist_make_link(__pos, _M_create_node(*__first));
++      __pos = __slist_make_link(__pos, this->_M_create_node(*__first));
+       ++__first;
+     }
+   }
+@@ -551,17 +551,17 @@
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+   iterator insert(iterator __pos, const value_type& __x) {
+-    return iterator(_M_insert_after(__slist_previous(&_M_head, __pos._M_node),
++    return iterator(_M_insert_after(__slist_previous(&this->_M_head, __pos._M_node),
+                     __x));
+   }
+ 
+   iterator insert(iterator __pos) {
+-    return iterator(_M_insert_after(__slist_previous(&_M_head, __pos._M_node),
++    return iterator(_M_insert_after(__slist_previous(&this->_M_head, __pos._M_node),
+                                     value_type()));
+   }
+ 
+   void insert(iterator __pos, size_type __n, const value_type& __x) {
+-    _M_insert_after_fill(__slist_previous(&_M_head, __pos._M_node), __n, __x);
++    _M_insert_after_fill(__slist_previous(&this->_M_head, __pos._M_node), __n, __x);
+   } 
+     
+ #ifdef __STL_MEMBER_TEMPLATES
+@@ -570,19 +570,19 @@
+   // already does them.
+   template <class _InIter>
+   void insert(iterator __pos, _InIter __first, _InIter __last) {
+-    _M_insert_after_range(__slist_previous(&_M_head, __pos._M_node), 
++    _M_insert_after_range(__slist_previous(&this->_M_head, __pos._M_node), 
+                           __first, __last);
+   }
+ 
+ #else /* __STL_MEMBER_TEMPLATES */
+ 
+   void insert(iterator __pos, const_iterator __first, const_iterator __last) {
+-    _M_insert_after_range(__slist_previous(&_M_head, __pos._M_node), 
++    _M_insert_after_range(__slist_previous(&this->_M_head, __pos._M_node), 
+                           __first, __last);
+   }
+   void insert(iterator __pos, const value_type* __first, 
+                               const value_type* __last) {
+-    _M_insert_after_range(__slist_previous(&_M_head, __pos._M_node), 
++    _M_insert_after_range(__slist_previous(&this->_M_head, __pos._M_node), 
+                           __first, __last);
+   }
+ 
+@@ -599,17 +599,17 @@
+   } 
+ 
+   iterator erase(iterator __pos) {
+-    return (_Node*) _M_erase_after(__slist_previous(&_M_head, 
++    return (_Node*) _M_erase_after(__slist_previous(&this->_M_head, 
+                                                     __pos._M_node));
+   }
+   iterator erase(iterator __first, iterator __last) {
+     return (_Node*) _M_erase_after(
+-      __slist_previous(&_M_head, __first._M_node), __last._M_node);
++      __slist_previous(&this->_M_head, __first._M_node), __last._M_node);
+   }
+ 
+   void resize(size_type new_size, const _Tp& __x);
+   void resize(size_type new_size) { resize(new_size, _Tp()); }
+-  void clear() { _M_erase_after(&_M_head, 0); }
++  void clear() { _M_erase_after(&this->_M_head, 0); }
+ 
+ public:
+   // Moves the range [__before_first + 1, __before_last + 1) to *this,
+@@ -634,13 +634,13 @@
+   // Linear in distance(begin(), __pos), and linear in __x.size().
+   void splice(iterator __pos, slist& __x) {
+     if (__x._M_head._M_next)
+-      __slist_splice_after(__slist_previous(&_M_head, __pos._M_node),
++      __slist_splice_after(__slist_previous(&this->_M_head, __pos._M_node),
+                            &__x._M_head, __slist_previous(&__x._M_head, 0));
+   }
+ 
+   // Linear in distance(begin(), __pos), and in distance(__x.begin(), __i).
+   void splice(iterator __pos, slist& __x, iterator __i) {
+-    __slist_splice_after(__slist_previous(&_M_head, __pos._M_node),
++    __slist_splice_after(__slist_previous(&this->_M_head, __pos._M_node),
+                          __slist_previous(&__x._M_head, __i._M_node),
+                          __i._M_node);
+   }
+@@ -650,15 +650,15 @@
+   void splice(iterator __pos, slist& __x, iterator __first, iterator __last)
+   {
+     if (__first != __last)
+-      __slist_splice_after(__slist_previous(&_M_head, __pos._M_node),
++      __slist_splice_after(__slist_previous(&this->_M_head, __pos._M_node),
+                            __slist_previous(&__x._M_head, __first._M_node),
+                            __slist_previous(__first._M_node, __last._M_node));
+   }
+ 
+ public:
+   void reverse() { 
+-    if (_M_head._M_next)
+-      _M_head._M_next = __slist_reverse(_M_head._M_next);
++    if (this->_M_head._M_next)
++      this->_M_head._M_next = __slist_reverse(this->_M_head._M_next);
+   }
+ 
+   void remove(const _Tp& __val); 
+@@ -686,7 +686,7 @@
+ {
+   if (&__x != this) {
+     _Node_base* __p1 = &_M_head;
+-    _Node* __n1 = (_Node*) _M_head._M_next;
++    _Node* __n1 = (_Node*) this->_M_head._M_next;
+     const _Node* __n2 = (const _Node*) __x._M_head._M_next;
+     while (__n1 && __n2) {
+       __n1->_M_data = __n2->_M_data;
+@@ -706,7 +706,7 @@
+ template <class _Tp, class _Alloc>
+ void slist<_Tp, _Alloc>::assign(size_type __n, const _Tp& __val) {
+   _Node_base* __prev = &_M_head;
+-  _Node* __node = (_Node*) _M_head._M_next;
++  _Node* __node = (_Node*) this->_M_head._M_next;
+   for ( ; __node != 0 && __n > 0 ; --__n) {
+     __node->_M_data = __val;
+     __prev = __node;
+@@ -726,7 +726,7 @@
+                                        __false_type)
+ {
+   _Node_base* __prev = &_M_head;
+-  _Node* __node = (_Node*) _M_head._M_next;
++  _Node* __node = (_Node*) this->_M_head._M_next;
+   while (__node != 0 && __first != __last) {
+     __node->_M_data = *__first;
+     __prev = __node;
+@@ -802,7 +802,7 @@
+ template <class _Tp, class _Alloc> 
+ void slist<_Tp,_Alloc>::unique()
+ {
+-  _Node_base* __cur = _M_head._M_next;
++  _Node_base* __cur = this->_M_head._M_next;
+   if (__cur) {
+     while (__cur->_M_next) {
+       if (((_Node*)__cur)->_M_data == 
+@@ -833,12 +833,12 @@
+ template <class _Tp, class _Alloc>
+ void slist<_Tp,_Alloc>::sort()
+ {
+-  if (_M_head._M_next && _M_head._M_next->_M_next) {
++  if (this->_M_head._M_next && this->_M_head._M_next->_M_next) {
+     slist __carry;
+     slist __counter[64];
+     int __fill = 0;
+     while (!empty()) {
+-      __slist_splice_after(&__carry._M_head, &_M_head, _M_head._M_next);
++      __slist_splice_after(&__carry._M_head, &this->_M_head, this->_M_head._M_next);
+       int __i = 0;
+       while (__i < __fill && !__counter[__i].empty()) {
+         __counter[__i].merge(__carry);
+@@ -874,7 +874,7 @@
+ template <class _Tp, class _Alloc> template <class _BinaryPredicate> 
+ void slist<_Tp,_Alloc>::unique(_BinaryPredicate __pred)
+ {
+-  _Node* __cur = (_Node*) _M_head._M_next;
++  _Node* __cur = (_Node*) this->_M_head._M_next;
+   if (__cur) {
+     while (__cur->_M_next) {
+       if (__pred(((_Node*)__cur)->_M_data, 
+@@ -906,12 +906,12 @@
+ template <class _Tp, class _Alloc> template <class _StrictWeakOrdering> 
+ void slist<_Tp,_Alloc>::sort(_StrictWeakOrdering __comp)
+ {
+-  if (_M_head._M_next && _M_head._M_next->_M_next) {
++  if (this->_M_head._M_next && this->_M_head._M_next->_M_next) {
+     slist __carry;
+     slist __counter[64];
+     int __fill = 0;
+     while (!empty()) {
+-      __slist_splice_after(&__carry._M_head, &_M_head, _M_head._M_next);
++      __slist_splice_after(&__carry._M_head, &this->_M_head, this->_M_head._M_next);
+       int __i = 0;
+       while (__i < __fill && !__counter[__i].empty()) {
+         __counter[__i].merge(__carry, __comp);
+--- a/include/stl/stl_bvector.h	2026-11-07 12:20:16.251721435 -0100
++++ b/include/stl/stl_bvector.h	2026-11-26 19:27:44.210313634 -0100
+@@ -259,11 +259,11 @@
+ 
+ protected:
+   unsigned int* _M_bit_alloc(size_t __n) 
+-    { return _M_data_allocator.allocate((__n + __WORD_BIT - 1)/__WORD_BIT); }
++    { return this->_M_data_allocator.allocate((__n + __WORD_BIT - 1)/__WORD_BIT); }
+   void _M_deallocate() {
+-    if (_M_start._M_p)
+-      _M_data_allocator.deallocate(_M_start._M_p, 
+-                                   _M_end_of_storage - _M_start._M_p);
++    if (this->_M_start._M_p)
++      this->_M_data_allocator.deallocate(this->_M_start._M_p, 
++                                   this->_M_end_of_storage - this->_M_start._M_p);
+   }  
+ 
+   typename _Alloc_traits<unsigned int, _Allocator>::allocator_type 
+@@ -291,9 +291,9 @@
+   unsigned int* _M_bit_alloc(size_t __n) 
+     { return _Alloc_type::allocate((__n + __WORD_BIT - 1)/__WORD_BIT); }
+   void _M_deallocate() {
+-    if (_M_start._M_p)
+-      _Alloc_type::deallocate(_M_start._M_p,
+-                              _M_end_of_storage - _M_start._M_p);
++    if (this->_M_start._M_p)
++      _Alloc_type::deallocate(this->_M_start._M_p,
++                              this->_M_end_of_storage - this->_M_start._M_p);
+   }  
+ 
+   _Bit_iterator _M_start;
+@@ -327,7 +327,7 @@
+ 
+   _Bvector_base(const allocator_type&)
+     : _M_start(), _M_finish(), _M_end_of_storage(0) {}
+-  ~_Bvector_base() { _M_deallocate(); }
++  ~_Bvector_base() { this->_M_deallocate(); }
+ 
+ protected:
+   typedef simple_alloc<unsigned int, _Alloc> _Alloc_type;
+@@ -335,9 +335,9 @@
+   unsigned int* _M_bit_alloc(size_t __n) 
+     { return _Alloc_type::allocate((__n + __WORD_BIT - 1)/__WORD_BIT); }
+   void _M_deallocate() {
+-    if (_M_start._M_p)
+-      _Alloc_type::deallocate(_M_start._M_p,
+-                              _M_end_of_storage - _M_start._M_p);
++    if (this->_M_start._M_p)
++      _Alloc_type::deallocate(this->_M_start._M_p,
++                              this->_M_end_of_storage - this->_M_start._M_p);
+   }
+ 
+   _Bit_iterator _M_start;
+@@ -412,26 +412,26 @@
+ 
+ protected:
+   void _M_initialize(size_type __n) {
+-    unsigned int* __q = _M_bit_alloc(__n);
+-    _M_end_of_storage = __q + (__n + __WORD_BIT - 1)/__WORD_BIT;
+-    _M_start = iterator(__q, 0);
+-    _M_finish = _M_start + difference_type(__n);
++    unsigned int* __q = this->_M_bit_alloc(__n);
++    this->_M_end_of_storage = __q + (__n + __WORD_BIT - 1)/__WORD_BIT;
++    this->_M_start = iterator(__q, 0);
++    this->_M_finish = this->_M_start + difference_type(__n);
+   }
+   void _M_insert_aux(iterator __position, bool __x) {
+-    if (_M_finish._M_p != _M_end_of_storage) {
+-      copy_backward(__position, _M_finish, _M_finish + 1);
++    if (this->_M_finish._M_p != this->_M_end_of_storage) {
++      copy_backward(__position, this->_M_finish, this->_M_finish + 1);
+       *__position = __x;
+-      ++_M_finish;
++      ++this->_M_finish;
+     }
+     else {
+       size_type __len = size() ? 2 * size() : __WORD_BIT;
+-      unsigned int* __q = _M_bit_alloc(__len);
++      unsigned int* __q = this->_M_bit_alloc(__len);
+       iterator __i = copy(begin(), __position, iterator(__q, 0));
+       *__i++ = __x;
+-      _M_finish = copy(__position, end(), __i);
+-      _M_deallocate();
+-      _M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
+-      _M_start = iterator(__q, 0);
++      this->_M_finish = copy(__position, end(), __i);
++      this->_M_deallocate();
++      this->_M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
++      this->_M_start = iterator(__q, 0);
+     }
+   }
+ 
+@@ -439,9 +439,9 @@
+   template <class _InputIterator>
+   void _M_initialize_range(_InputIterator __first, _InputIterator __last,
+                            input_iterator_tag) {
+-    _M_start = iterator();
+-    _M_finish = iterator();
+-    _M_end_of_storage = 0;
++    this->_M_start = iterator();
++    this->_M_finish = iterator();
++    this->_M_end_of_storage = 0;
+     for ( ; __first != __last; ++__first) 
+       push_back(*__first);
+   }
+@@ -452,7 +452,7 @@
+     size_type __n = 0;
+     distance(__first, __last, __n);
+     _M_initialize(__n);
+-    copy(__first, __last, _M_start);
++    copy(__first, __last, this->_M_start);
+   }
+ 
+   template <class _InputIterator>
+@@ -473,19 +473,19 @@
+       size_type __n = 0;
+       distance(__first, __last, __n);
+       if (capacity() - size() >= __n) {
+-        copy_backward(__position, end(), _M_finish + difference_type(__n));
++        copy_backward(__position, end(), this->_M_finish + difference_type(__n));
+         copy(__first, __last, __position);
+-        _M_finish += difference_type(__n);
++        this->_M_finish += difference_type(__n);
+       }
+       else {
+         size_type __len = size() + max(size(), __n);
+-        unsigned int* __q = _M_bit_alloc(__len);
++        unsigned int* __q = this->_M_bit_alloc(__len);
+         iterator __i = copy(begin(), __position, iterator(__q, 0));
+         __i = copy(__first, __last, __i);
+-        _M_finish = copy(__position, end(), __i);
+-        _M_deallocate();
+-        _M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
+-        _M_start = iterator(__q, 0);
++        this->_M_finish = copy(__position, end(), __i);
++        this->_M_deallocate();
++        this->_M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
++        this->_M_start = iterator(__q, 0);
+       }
+     }
+   }      
+@@ -510,7 +510,7 @@
+   size_type size() const { return size_type(end() - begin()); }
+   size_type max_size() const { return size_type(-1); }
+   size_type capacity() const {
+-    return size_type(const_iterator(_M_end_of_storage, 0) - begin());
++    return size_type(const_iterator(this->_M_end_of_storage, 0) - begin());
+   }
+   bool empty() const { return begin() == end(); }
+   reference operator[](size_type __n) {
+@@ -528,19 +528,19 @@
+     : _Base(__a)
+   {
+     _M_initialize(__n);
+-    fill(_M_start._M_p, _M_end_of_storage, __value ? ~0 : 0);
++    fill(this->_M_start._M_p, this->_M_end_of_storage, __value ? ~0 : 0);
+   }
+ 
+   explicit __BVECTOR(size_type __n)
+     : _Base(allocator_type())
+   {
+     _M_initialize(__n);
+-    fill(_M_start._M_p, _M_end_of_storage, 0);
++    fill(this->_M_start._M_p, this->_M_end_of_storage, 0);
+   }
+ 
+   __BVECTOR(const __BVECTOR& __x) : _Base(__x.get_allocator()) {
+     _M_initialize(__x.size());
+-    copy(__x.begin(), __x.end(), _M_start);
++    copy(__x.begin(), __x.end(), this->_M_start);
+   }
+ 
+ #ifdef __STL_MEMBER_TEMPLATES
+@@ -557,7 +557,7 @@
+   template <class _Integer>
+   void _M_initialize_dispatch(_Integer __n, _Integer __x, __true_type) {
+     _M_initialize(__n);
+-    fill(_M_start._M_p, _M_end_of_storage, __x ? ~0 : 0);
++    fill(this->_M_start._M_p, this->_M_end_of_storage, __x ? ~0 : 0);
+   }
+     
+   template <class _InputIterator>
+@@ -573,7 +573,7 @@
+     size_type __n = 0;
+     distance(__first, __last, __n);
+     _M_initialize(__n);
+-    copy(__first, __last, _M_start);
++    copy(__first, __last, this->_M_start);
+   }
+   __BVECTOR(const bool* __first, const bool* __last,
+             const allocator_type& __a = allocator_type())
+@@ -582,7 +582,7 @@
+     size_type __n = 0;
+     distance(__first, __last, __n);
+     _M_initialize(__n);
+-    copy(__first, __last, _M_start);
++    copy(__first, __last, this->_M_start);
+   }
+ #endif /* __STL_MEMBER_TEMPLATES */
+ 
+@@ -591,11 +591,11 @@
+   __BVECTOR& operator=(const __BVECTOR& __x) {
+     if (&__x == this) return *this;
+     if (__x.size() > capacity()) {
+-      _M_deallocate();
++      this->_M_deallocate();
+       _M_initialize(__x.size());
+     }
+     copy(__x.begin(), __x.end(), begin());
+-    _M_finish = begin() + difference_type(__x.size());
++    this->_M_finish = begin() + difference_type(__x.size());
+     return *this;
+   }
+ 
+@@ -606,12 +606,12 @@
+ 
+   void assign(size_t __n, bool __x) {
+     if (__n > size()) {
+-      fill(_M_start._M_p, _M_end_of_storage, __x ? ~0 : 0);
++      fill(this->_M_start._M_p, this->_M_end_of_storage, __x ? ~0 : 0);
+       insert(end(), __n - size(), __x);
+     }
+     else {
+       erase(begin() + __n, end());
+-      fill(_M_start._M_p, _M_end_of_storage, __x ? ~0 : 0);
++      fill(this->_M_start._M_p, this->_M_end_of_storage, __x ? ~0 : 0);
+     }
+   }
+ 
+@@ -662,11 +662,11 @@
+ 
+   void reserve(size_type __n) {
+     if (capacity() < __n) {
+-      unsigned int* __q = _M_bit_alloc(__n);
+-      _M_finish = copy(begin(), end(), iterator(__q, 0));
+-      _M_deallocate();
+-      _M_start = iterator(__q, 0);
+-      _M_end_of_storage = __q + (__n + __WORD_BIT - 1)/__WORD_BIT;
++      unsigned int* __q = this->_M_bit_alloc(__n);
++      this->_M_finish = copy(begin(), end(), iterator(__q, 0));
++      this->_M_deallocate();
++      this->_M_start = iterator(__q, 0);
++      this->_M_end_of_storage = __q + (__n + __WORD_BIT - 1)/__WORD_BIT;
+     }
+   }
+ 
+@@ -675,19 +675,19 @@
+   reference back() { return *(end() - 1); }
+   const_reference back() const { return *(end() - 1); }
+   void push_back(bool __x) {
+-    if (_M_finish._M_p != _M_end_of_storage)
++    if (this->_M_finish._M_p != this->_M_end_of_storage)
+       *_M_finish++ = __x;
+     else
+       _M_insert_aux(end(), __x);
+   }
+   void swap(__BVECTOR& __x) {
+-    __STD::swap(_M_start, __x._M_start);
+-    __STD::swap(_M_finish, __x._M_finish);
+-    __STD::swap(_M_end_of_storage, __x._M_end_of_storage);
++    __STD::swap(this->_M_start, __x._M_start);
++    __STD::swap(this->_M_finish, __x._M_finish);
++    __STD::swap(this->_M_end_of_storage, __x._M_end_of_storage);
+   }
+   iterator insert(iterator __position, bool __x = bool()) {
+     difference_type __n = __position - begin();
+-    if (_M_finish._M_p != _M_end_of_storage && __position == end())
++    if (this->_M_finish._M_p != this->_M_end_of_storage && __position == end())
+       *_M_finish++ = __x;
+     else
+       _M_insert_aux(__position, __x);
+@@ -722,19 +722,19 @@
+     size_type __n = 0;
+     distance(__first, __last, __n);
+     if (capacity() - size() >= __n) {
+-      copy_backward(__position, end(), _M_finish + __n);
++      copy_backward(__position, end(), this->_M_finish + __n);
+       copy(__first, __last, __position);
+-      _M_finish += __n;
++      this->_M_finish += __n;
+     }
+     else {
+       size_type __len = size() + max(size(), __n);
+-      unsigned int* __q = _M_bit_alloc(__len);
++      unsigned int* __q = this->_M_bit_alloc(__len);
+       iterator __i = copy(begin(), __position, iterator(__q, 0));
+       __i = copy(__first, __last, __i);
+-      _M_finish = copy(__position, end(), __i);
+-      _M_deallocate();
+-      _M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
+-      _M_start = iterator(__q, 0);
++      this->_M_finish = copy(__position, end(), __i);
++      this->_M_deallocate();
++      this->_M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
++      this->_M_start = iterator(__q, 0);
+     }
+   }
+ 
+@@ -743,19 +743,19 @@
+     size_type __n = 0;
+     distance(__first, __last, __n);
+     if (capacity() - size() >= __n) {
+-      copy_backward(__position, end(), _M_finish + __n);
++      copy_backward(__position, end(), this->_M_finish + __n);
+       copy(__first, __last, __position);
+-      _M_finish += __n;
++      this->_M_finish += __n;
+     }
+     else {
+       size_type __len = size() + max(size(), __n);
+-      unsigned int* __q = _M_bit_alloc(__len);
++      unsigned int* __q = this->_M_bit_alloc(__len);
+       iterator __i = copy(begin(), __position, iterator(__q, 0));
+       __i = copy(__first, __last, __i);
+-      _M_finish = copy(__position, end(), __i);
+-      _M_deallocate();
+-      _M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
+-      _M_start = iterator(__q, 0);
++      this->_M_finish = copy(__position, end(), __i);
++      this->_M_deallocate();
++      this->_M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
++      this->_M_start = iterator(__q, 0);
+     }
+   }
+ #endif /* __STL_MEMBER_TEMPLATES */
+@@ -763,31 +763,31 @@
+   void insert(iterator __position, size_type __n, bool __x) {
+     if (__n == 0) return;
+     if (capacity() - size() >= __n) {
+-      copy_backward(__position, end(), _M_finish + difference_type(__n));
++      copy_backward(__position, end(), this->_M_finish + difference_type(__n));
+       fill(__position, __position + difference_type(__n), __x);
+-      _M_finish += difference_type(__n);
++      this->_M_finish += difference_type(__n);
+     }
+     else {
+       size_type __len = size() + max(size(), __n);
+-      unsigned int* __q = _M_bit_alloc(__len);
++      unsigned int* __q = this->_M_bit_alloc(__len);
+       iterator __i = copy(begin(), __position, iterator(__q, 0));
+       fill_n(__i, __n, __x);
+-      _M_finish = copy(__position, end(), __i + difference_type(__n));
+-      _M_deallocate();
+-      _M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
+-      _M_start = iterator(__q, 0);
++      this->_M_finish = copy(__position, end(), __i + difference_type(__n));
++      this->_M_deallocate();
++      this->_M_end_of_storage = __q + (__len + __WORD_BIT - 1)/__WORD_BIT;
++      this->_M_start = iterator(__q, 0);
+     }
+   }
+ 
+-  void pop_back() { --_M_finish; }
++  void pop_back() { --this->_M_finish; }
+   iterator erase(iterator __position) {
+     if (__position + 1 != end())
+       copy(__position + 1, end(), __position);
+-      --_M_finish;
++      --this->_M_finish;
+     return __position;
+   }
+   iterator erase(iterator __first, iterator __last) {
+-    _M_finish = copy(__last, end(), __first);
++    this->_M_finish = copy(__last, end(), __first);
+     return __first;
+   }
+   void resize(size_type __new_size, bool __x = bool()) {
