@@ -2036,3 +2036,26 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   `unit_XXXX(c, block, 0)` and return `v0`, if `g_ram` is made the identity mapping (PS2 RAM mapped at its own
   addresses in the Linux32 process, which it already is). (2) would remove the whole 1,222-function gap at once
   but couples the two runtimes; try it on one function first (func_00578968).
+
+- **Native build, 2026-11-26 night (native/linux32): 996 compile failures -> 34, static init + ADHOC init run clean.**
+  What it took, in the order found (each is a tool in native/linux32/tools, run by `pipeline.sh N` / `relink.sh N`):
+  1. *PS2-only inline asm* (hostfix.py): sqrt/abs/min/max/rsqrt/cvt/mtc1/mfc1, sync/ei/di/nop, gp moves, mfc0/cfc2 ->
+     plain C; 128-bit `mode(TI)` typedefs -> the port's 16-byte struct; `__builtin_stdarg_start` -> `va_start`;
+     duplicate libc prototypes dropped; `throw()` on virtual destructors dropped. Compiles a rewritten copy
+     (build/port/hostsrc), the decomp sources stay untouched.
+  2. *SGI STL headers* (stlfix.py + the map/set/list forward declarations): modern g++ needs `this->` for members of a
+     dependent base, `typename` in two out-of-line definitions, and the friend `operator==<>` templates declared first.
+  3. *void functions whose PS2 callers read $v0* (retuse.py finds them from the disassembly, retfix.py makes 185 of
+     them `return` their last call).
+  4. *Constructors with an `__asm__("func_ADDR")` label* (ctorlabels.py): g++ ignores asm labels on constructors, so
+     each object's undefined `_ZN7ManagerC1Ev` is renamed to the label its own source gives (class names repeat).
+  5. *ODR clash* (localweak.py): hundreds of sources declare their own `struct Base/Elem/Container/Str`; the linker
+     merged the inline members, so func_00327A80 ran another file's Container constructor and left the pool object
+     without a vtable. Weak functions nobody else references are made local, COMDAT groups dissolved. A 3-file test
+     reproduces it (11 instead of 12).
+  6. *Missing arguments* (native/tools/arity_fix.py with arity.json, 272 files): `func_005779C8(void)` called
+     `func_00577A90()` without the pointer that on the PS2 is still in $a0.
+  7. *SDK functions without C* (runtime/sdk_host.c, from Ghidra): thread object creation, SIF init, a few helpers.
+  Run 12: all static constructors and the ADHOC pool init pass with no stub hit; the next crash was fixed by step 6.
+  Remaining compile failures: ~14 sources with VU0 macro-mode asm (lqc2/sqc2/vmadd*), 4 C++ exception sources.
+  Iteration is slow (a relink is ~15 min: nm over 30,000 objects; now cached) - batch changes.
