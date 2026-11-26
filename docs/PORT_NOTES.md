@@ -2003,3 +2003,13 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   (b) make host virtual calls PS2-style (a compiler plugin / source rewrite of `virtual` calls to
   `CALL_VIRT(obj, idx)` reading the PS2 table) and keep the PS2 data tables; (b) is more
   mechanical and keeps pointers in game data valid. Not started.
+
+- **B-vtables, size of the problem (2026-11-26):** the decomp has 490 `__vtable` data symbols, and 1,726 source
+  files hold hand-written PS2-layout dispatch (`struct VEntry {s16 delta; s16 index; fn}`), against ~2,300
+  files that use real `virtual`. So the manual style is the common one: the least work is option (b), keep the
+  PS2 tables and make the few real-`virtual` call sites read them, not (a) rewriting 1,726 files.
+- **Renderer map:** see docs/RENDERER_MAP.md (first static pass: only 89 of 3,641 render-unit functions touch
+  DMA/VIF/GIF/GS registers).
+- **Movie B-skip freeze:** not solved. Needs a PC run (recipe: games/gt4 + disc.iso rebuilt from the card's
+  gt4.iso.0-2, `PS2_MOVIE_SKIP_B=force`, `--frames-dir`) that prints the buffers at 0x654D70/74/7C while
+  skipping. Not done because the PC has no disc image and disk was nearly full.

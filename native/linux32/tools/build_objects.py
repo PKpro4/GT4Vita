@@ -36,10 +36,10 @@ def build(path, timeout):
     if cpp:
         # modern g++ ends a non-void function that falls off its end with ud2; the PS2 code (and
         # ee-gcc 2.96) just returns whatever is in the result register. Compile to assembly,
-        # turn those ud2 into ret, assemble.
+        # turn those ud2 into leave+ret, assemble.
         asm = o[:-2] + ".s"
         cmd = " ".join(shlex.quote(x) for x in cmd[:-3] + [path, "-S", "-o", asm])
-        cmd += " && sed -i 's/^\\tud2$/\\tret/' " + shlex.quote(asm) + " && gcc -m32 -c " + shlex.quote(asm) + " -o " + shlex.quote(o) + " && rm -f " + shlex.quote(asm)
+        cmd += " && sed -i 's/^\\tud2$/\\tleave\\n\\tret/' " + shlex.quote(asm) + " && gcc -m32 -c " + shlex.quote(asm) + " -o " + shlex.quote(o) + " && rm -f " + shlex.quote(asm)
         cmd = ["sh", "-c", cmd]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     try:

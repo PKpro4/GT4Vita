@@ -108,6 +108,21 @@ def main():
             if a is not None and TEXT_START <= a < DATA_START:
                 host_fn.setdefault(a, s)
 
+    # C++ methods/constructors defined in a func_ADDR.cpp: the object's own name carries the address
+    file_fn = 0
+    for o, d, _ in res:
+        m = re.search(r"func_([0-9A-Fa-f]{8})\.o$", o)
+        if not m:
+            continue
+        a = int(m.group(1), 16)
+        if a in host_fn or not (TEXT_START <= a < DATA_START):
+            continue
+        cand = sorted((x for x, k in d.items() if k in "TW" and x.startswith("_Z")
+                       and (address(x, dmn(x), provide) is None or address(x, dmn(x), provide) >= DATA_START)), key=lambda x: ("C1" not in x and "D1" not in x, x))
+        if cand:
+            host_fn[a] = cand[0]
+            file_fn += 1
+    print("methods located by their file name:", file_fn)
     crt = host_runtime_symbols()
     lines, stubs, kinds = [], {}, collections.Counter()
     for s in sorted(undefined):
