@@ -11,8 +11,9 @@ vitaGL on GXM; libshacccg shaders; clocks 444/222 MHz (host/vita.cpp); shader ca
 ## Worth trying in ours (none done yet, each is a switchable Vita test)
 1. **Shaders that can `discard` turn off the GPU's hidden-surface removal** (PowerVR). They make a plain variant
    (no discard) for opaque draws. Our PS2 shader has alpha-test variants (`atst`); if opaque draws use the
-   discard variant, overdraw costs more than needed. Check how many of the ~290 passes per race frame are
-   opaque with atst off but still use a shader containing `discard`.
+   discard variant, overdraw costs more than needed. Checked in hw.cpp: `discard` is emitted only for ATST 1-6 and DATE 1-2, so
+   opaque draws without those are already discard-free. What remains to count is how many race draws carry
+   ATST (alpha test) or use FBFETCH/framebuffer reads, which also cost on a tile GPU.
 2. **vitaGL build flags**: `HAVE_GC_ON_FINISH=1` (glFinish also frees the GPU queue), and their patches:
    16-bit packed attribute offsets (vertex data past 64 KB read wrong), mip stride, unchecked
    `sceGxmReserveVertexDefaultUniformBuffer` (crash). Our cyan/green stripe glitch (test 46 screenshot)
