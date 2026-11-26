@@ -179,3 +179,17 @@ draw lists".
 Next steps: per-frame kick counts for menu vs race (add the frame number to `[dmawho]`; `g_frames` is
 private to system.cpp), then a dump of one race frame's list with the packet types, to see how many
 draws use the post-effects (page 11936/12576/12224 buffers).
+
+## What one frame costs (PC scripted run, `PS2_GS=hw`; run to 6,500 frames minus run to 9,500: the last 3,000 frames, mostly race)
+
+Per frame: **239 GL batches, 291 passes, 7,450 primitives**; 47 texture decodes (of which 192 palette draws,
+i.e. 8-bit CLUT textures, are the commonest kind of draw: **192 of 291 passes**), 6 downloads (GPU to RAM,
+87 k pixels) and 4.8 uploads (170 k pixels).
+
+So a race frame is about 290 draws of which two thirds read a palette (CLUT) texture. On the Vita each
+CLUT draw is a shader doing a palette lookup, and each download/upload is a GPU sync. Candidate wins for
+track A phase 2/3, to be checked against the Vita numbers: (1) convert CLUT textures to RGBA once per
+(texture, palette) pair and cache them (the game re-sends the same 545 to 679 palettes), so most draws
+become plain textured draws; (2) remove the 6 downloads per frame (what reads them back?); (3) batch
+consecutive draws with the same state (239 batches for 7,450 primitives is already low, so this is
+mostly done).
