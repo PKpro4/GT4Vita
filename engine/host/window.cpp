@@ -100,6 +100,28 @@ bool start_vitagl() {
         setenv("PS2_DRAW_EVERY", "60", 0);  // the software renderer is far too slow for every frame
         return false;
     }
+    // Room for 8 scenes in flight on each framebuffer's GXM render target. vitaGL's default is 1,
+    // and with 1 a new scene on a target waits until the GPU has finished that target's previous
+    // scene; GT4 draws its effect buffers several times a frame (tests 40-48: ~18 switches a race
+    // frame, 20-35 ms each, "the switch, not the pixels"). PS2_FBO_SCENES=1 brings the old way back.
+    {
+        // What a render target costs in driver memory (GXM's own figure, a 640 x 448 target).
+        unsigned kb[9] = {};
+        for (const unsigned scenes : {1u, 4u, 8u}) {
+            SceGxmRenderTargetParams p{};
+            p.width = 640, p.height = 448, p.scenesPerFrame = static_cast<uint16_t>(scenes);
+            p.multisampleMode = SCE_GXM_MULTISAMPLE_NONE, p.driverMemBlock = -1;
+            unsigned bytes = 0;
+            if (sceGxmGetRenderTargetMemSize(&p, &bytes) == 0) kb[scenes] = bytes / 1024;
+        }
+        std::fprintf(stderr, "[window] a 640x448 render target needs %u / %u / %u KB of driver memory with 1 / 4 / 8 scenes (0: GXM would not say)\n", kb[1], kb[4], kb[8]);
+        const char *e = std::getenv("PS2_FBO_SCENES");
+        // hw.cpp keeps up to 40 render targets: 8 scenes unless that would take more than 32 MB.
+        int n = kb[8] && kb[8] * 40 > 32 * 1024 ? 4 : 8;
+        if (e) n = std::max(1, std::min(8, std::atoi(e)));
+        vglSetupRenderTargetScenesNum(1, static_cast<uint8_t>(n));
+        std::fprintf(stderr, "[window] framebuffer render targets: %d scenes in flight%s\n", n, e ? " (PS2_FBO_SCENES)" : "");
+    }
     // Textures in CDRAM; leave 64 MB of user RAM to the runtime. The result only says whether
     // vitaGL lowered the resolution (vgl.c returns res_fallback), not whether it started.
     if (vglInitExtended(0, 960, 544, 64 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE)) std::fprintf(stderr, "[window] vitaGL lowered the resolution\n");

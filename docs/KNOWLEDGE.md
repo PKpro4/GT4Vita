@@ -118,6 +118,9 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
 
 ## 7. Tricks found, ranked (what to try next)
 
+0. **Render targets with more scenes in flight** (window.cpp, test 49+): vitaGL's default of
+   1 scene per framebuffer render target makes each new scene on a target wait for the GPU;
+   now 8 (`PS2_FBO_SCENES=1` = old). Likely the cause of the 20-35 ms switches.
 1. **Measure the GPU per target first** (done in code, test 49+): the GPU time line says
    which targets the GPU spends its time on, from the GPU's own completion writes.
 2. **Palette textures converted on the GPU once**: 2/3 of race passes do a palette lookup in

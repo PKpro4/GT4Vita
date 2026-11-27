@@ -2179,3 +2179,13 @@ Changes (each switchable from options.txt):
   into the target holding each page; it picked the 1024-wide bp 0 bw 16 view, not the 640 x 448 frame.
   The glitch is on the same 64 x 32 page grid and looks like a destination-alpha crossfade with wrong
   alpha. Needs a PS2_TRACE_FRAME trace of the transition frames to confirm.
+- **Lead for the 20-35 ms framebuffer switches (2026-11-27, from the vitaGL source, not yet on
+  the Vita):** vitaGL creates every framebuffer's GXM render target with `scenesPerFrame = 1`
+  (gxm.c `gxm_fbo_rt_size`). That value is how many scenes on one render target GXM can have
+  in flight; with 1, a new scene on a target has to wait for the GPU to finish that target's
+  previous scene. GT4 draws into its effect buffers several times a frame, so each hop would
+  drain the GPU pipeline, which fits "the cost is the switch, not the pixels" (tests 40-48).
+  window.cpp now calls `vglSetupRenderTargetScenesNum(1, 8)` before vglInitExtended (4 if 40
+  targets at 8 scenes would need more than 32 MB; the log prints GXM's figure), and
+  `PS2_FBO_SCENES=1` gives the old behaviour for an A/B run. This is a hypothesis to measure:
+  compare race fps and "GPU wait" with and without it.
