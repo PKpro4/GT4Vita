@@ -22,9 +22,14 @@ found = defaultdict(Counter)
 for i in range(e_phnum):
     p_type, p_off, p_vaddr, _, p_filesz, _, p_flags, _ = struct.unpack_from('<8I', data, e_phoff + i * e_phentsize)
     if p_type != 1 or not (p_flags & 1): continue
-    val = {}
+    val, clear_next = {}, False
     for k in range(0, p_filesz - 3, 4):
         w, = struct.unpack_from('<I', data, p_off + k)
+        if clear_next:  # this is the delay slot of a jump/call: it runs before the jump
+            clear_next = False
+            after = True
+        else:
+            after = False
         op, rs, rt, imm = w >> 26, (w >> 21) & 31, (w >> 16) & 31, w & 0xFFFF
         simm = imm - 0x10000 if imm & 0x8000 else imm
         if op == 0x0F:  # lui
@@ -35,12 +40,15 @@ for i in range(e_phnum):
         elif op == 0x2B:  # sw
             v = val.get(rt)
             if v in vt: found[vt[v]][simm] += 1
-        elif op in (0x02, 0x03) or (op == 0 and (w & 63) in (8, 9)):  # j, jal, jr, jalr
-            val.clear()
+        elif op in (0x02, 0x03) or (op == 0 and (w & 63) in (8, 9)):  # j, jal, jr, jalr: forget all
+            clear_next = True                                          # after the delay slot
+            continue
         elif op == 0 or op in (0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x20, 0x21, 0x23, 0x24, 0x25, 0x27, 0x37, 0x19, 0x18):
             # register writes we do not follow: forget the destination
             dst = ((w >> 11) & 31) if op == 0 else rt
             val.pop(dst, None)
+        if after:
+            val.clear()
 for cls in sorted(found):
     k, n = found[cls].most_common(1)[0]
     print(cls, k, n, ' '.join(f'{o}:{c}' for o, c in found[cls].items() if o != k))

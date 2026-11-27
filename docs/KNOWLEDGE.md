@@ -174,3 +174,17 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
   perspective too; the GS interpolates them linearly on screen), so only for flat/sprite draws.
 - Idea: palette textures converted to RGBA on the GPU once per (texture, CLUT) and sampled with
   hardware bilinear: 8 dependent reads become 1. Needs reuse counts.
+
+## 11. Track B: vtables at link time (2026-11-27)
+
+- 157 `_ZTV` references in 142 objects (GCC_PS2_VTABLE=1), all in GCC constructors/destructors;
+  everything else in the game reaches vtables through the game's own data. 142 of 157 are mapped
+  to the game's table (native/tools/vtable_links.py); the 15 left are the old iostream classes
+  (virtual bases).
+- MIPS scanning rule learnt the hard way: the instruction after `jal`/`jr` (delay slot) runs
+  before the jump; ee-gcc often puts the vptr store there. retail_vptr.py had this bug (12
+  classes missed, none of the earlier results changed).
+- Two waimate network sources (func_004A2B10, func_004A2B58) hang the x86 linux32 compile
+  (MIPS `max.s` asm with `"+f"`, which on x86 means the x87 stack; hostfix.py's regex only
+  knows the 3-operand form). The ARM rewrite handles them. Two RaceCarModel virtuals fail to
+  assemble for ARM (`qmfc2.ni` inline asm not rewritten yet).

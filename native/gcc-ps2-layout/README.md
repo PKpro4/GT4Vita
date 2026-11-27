@@ -40,3 +40,19 @@ decomp writes them) and `host.cpp` (real virtuals) and runs them as an ARM progr
 qemu-arm user mode; it checks host objects through the PS2 tables, PS2-made objects through
 host virtual calls, the vptr offset, the delta, and `delete` reaching the PS2 slot with flags 3.
 qemu-arm without root: `apt-get download qemu-user` and `dpkg-deb -x` (static binary).
+
+## Which PS2 table each `_ZTV` is (native/tools/vtable_links.py)
+
+Compiled in this mode (native/arm-compile/build_vita2.py, 1,489 of the 1,495 waimate sources
+with `virtual`), 142 objects reference 157 `_ZTV` symbols, all from GCC-made constructors and
+destructors. The decomp's local classes reuse names (`Base` is 0x00687070 in one file and
+0x006792C0 in another; `B0` likewise), so each object gets its own answer. vtable_links.py reads
+it from the original executable the way the decomp's PS2 build does: the stores of
+`lui/addiu/sw` constants in the retail function each source matches.
+
+Result (2026-11-27): 131 confirmed by name and scan (`D_XXXXXXXX` classes are named after their
+table; `<class>__vtable` symbols), 6 found by the scan alone, 4 by the name alone (bases whose
+own store is overwritten), 1 dead store (any table works), 15 unresolved: all the old iostream
+classes, which have virtual bases (not supported here; libstream needs its own handling).
+The link then renames each object's `_ZTV<class>` to a per-object name and defines it as the
+game-memory base + (PS2 table - 8).
