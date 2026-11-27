@@ -635,6 +635,7 @@ void sample_emulation() {
         };
         thread_line("[gs] render thread", render, render_waits, render_free);
         thread_line("[vu] VU1 thread", vu, vu_waits, vu_free);
+        ps2::report_vu_time();
         iop_pcs.clear();
         pcs.clear();
         waits.clear();

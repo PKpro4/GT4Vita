@@ -1,4 +1,5 @@
 #include "queue.hpp"
+namespace ps2 { void vu_charge(); }
 
 #include "ps2/platform.hpp"
 
@@ -42,12 +43,14 @@ struct WaitTimer {  // platform::clock_us: steady_clock is a slow system call on
     std::uint64_t start = platform::clock_us();
     explicit WaitTimer(const char *what, const std::atomic<std::uint32_t> *value = nullptr, std::uint32_t seen = 0) {
         const int r = static_cast<int>(g_role);
+        if (g_role == Role::Vu) vu_charge();
         g_waiting_seen[r].store(seen);
         g_waiting_value[r].store(value);
         g_waiting_on[r].store(what);
     }
     ~WaitTimer() {
         const int r = static_cast<int>(g_role);
+        if (g_role == Role::Vu) vu_charge();
         g_waiting_on[r].store(nullptr);
         g_waited_us[r].fetch_add(platform::clock_us() - start, std::memory_order_relaxed);
     }

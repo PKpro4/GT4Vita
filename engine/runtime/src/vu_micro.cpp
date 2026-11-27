@@ -6,6 +6,7 @@
 #include "hw.hpp"
 #include "ps2/fpu.hpp"
 #include "ps2/system.hpp"
+#include "ps2/platform.hpp"
 #include "ps2/vu.hpp"
 #include "ps2/vu_ops.hpp"
 
@@ -983,9 +984,13 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
                 return;
             }
-            const VuDoing doing("VU1 microcode");
-            if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
-            else fn(g_vu1, g_vu1_mem);
+            const std::uint64_t t0 = platform::clock_us(), w0 = vu_waited_us();
+            {
+                const VuDoing doing("VU1 microcode");
+                if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
+                else fn(g_vu1, g_vu1_mem);
+            }
+            vu_note_program(pc, false, platform::clock_us() - t0 - (vu_waited_us() - w0));
             return;
         }
     }
@@ -1007,8 +1012,12 @@ void run_entry(int unit, std::uint32_t pc) {
         }
     }
     if (unit == 1) {
-        const VuDoing doing("VU1 microcode, interpreted");
-        run_fast(unit, pc);
+        const std::uint64_t t0 = platform::clock_us(), w0 = vu_waited_us();
+        {
+            const VuDoing doing("VU1 microcode, interpreted");
+            run_fast(unit, pc);
+        }
+        vu_note_program(pc, true, platform::clock_us() - t0 - (vu_waited_us() - w0));
         return;
     }
     run_fast(unit, pc);

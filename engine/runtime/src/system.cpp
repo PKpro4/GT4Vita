@@ -36,6 +36,9 @@
 #include <cstdlib>
 #include <iterator>
 #include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include <stdexcept>
 
 namespace ps2 {
@@ -586,6 +589,85 @@ const char *render_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Re
 std::atomic<const char *> g_vu_doing{nullptr}, g_ipu_doing{nullptr};
 const char *vu_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Vu); }
 std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
+
+namespace {
+// Timed profile of the VU1 thread (test 49: the race waits on it, and the sampler, which only
+// runs when the VU1 thread's core is free, only ever saw its waits).
+struct VuPart {
+    const char *what;
+    bool wait;
+    std::uint64_t us;
+};
+std::mutex g_vu_time_mutex;
+std::vector<VuPart> g_vu_parts;
+struct VuProgram {
+    std::uint64_t calls, us;
+};
+std::unordered_map<std::uint32_t, VuProgram> g_vu_programs;  // entry | 0x80000000 when interpreted
+std::uint64_t g_vu_time_last = 0, g_vu_time_since = 0;
+std::atomic<std::uint64_t> g_vu_wait_us{0};
+}  // namespace
+
+void vu_charge() {
+    const std::uint64_t now = platform::clock_us();
+    const char *waiting = gs::queue::waiting_on(gs::queue::Role::Vu);
+    const char *doing = g_vu_doing.load(std::memory_order_relaxed);
+    if (g_vu_time_last) {
+        const std::uint64_t us = now - g_vu_time_last;
+        if (waiting) g_vu_wait_us.fetch_add(us, std::memory_order_relaxed);
+        const char *what = waiting ? waiting : doing ? doing : "between jobs";
+        std::lock_guard<std::mutex> lock(g_vu_time_mutex);
+        auto it = std::find_if(g_vu_parts.begin(), g_vu_parts.end(), [&](const VuPart &p) { return p.what == what && p.wait == (waiting != nullptr); });
+        if (it == g_vu_parts.end()) g_vu_parts.push_back({what, waiting != nullptr, us});
+        else it->us += us;
+    }
+    g_vu_time_last = now;
+}
+
+std::uint64_t vu_waited_us() { return g_vu_wait_us.load(std::memory_order_relaxed); }
+
+void vu_note_program(std::uint32_t pc, bool interpreted, std::uint64_t us) {
+    std::lock_guard<std::mutex> lock(g_vu_time_mutex);
+    VuProgram &p = g_vu_programs[(pc & 0x3FFFu) | (interpreted ? 0x80000000u : 0u)];
+    ++p.calls;
+    p.us += us;
+}
+
+void report_vu_time() {
+    std::vector<VuPart> parts;
+    std::vector<std::pair<std::uint32_t, VuProgram>> programs;
+    {
+        std::lock_guard<std::mutex> lock(g_vu_time_mutex);
+        parts.swap(g_vu_parts);
+        programs.assign(g_vu_programs.begin(), g_vu_programs.end());
+        g_vu_programs.clear();
+    }
+    const std::uint64_t now = platform::clock_us();
+    const double span = g_vu_time_since ? static_cast<double>(now - g_vu_time_since) / 1e3 : 0.0;
+    g_vu_time_since = now;
+    std::sort(parts.begin(), parts.end(), [](const VuPart &a, const VuPart &b) { return a.us > b.us; });
+    std::string line;
+    char part[160];
+    for (const VuPart &p : parts) {
+        std::snprintf(part, sizeof part, "%s%s%s %.0f", line.empty() ? "" : ", ", p.wait ? "waits on " : "", p.what, static_cast<double>(p.us) / 1e3);
+        line += part;
+    }
+    std::fprintf(stderr, "[vu] VU1 thread ms since last (timed, over %.0f ms): %s\n", span, line.empty() ? "nothing" : line.c_str());
+    std::sort(programs.begin(), programs.end(), [](const auto &a, const auto &b) { return a.second.us > b.second.us; });
+    line.clear();
+    std::uint64_t total = 0, calls = 0;
+    for (const auto &p : programs) total += p.second.us, calls += p.second.calls;
+    for (std::size_t i = 0; i < programs.size() && i < 10; ++i) {
+        const auto &p = programs[i];
+        std::snprintf(part, sizeof part, "%sentry %04X%s %.0f ms in %llu calls (%.0f us each)", i ? "; " : "", p.first & 0x3FFFu, p.first & 0x80000000u ? " interpreted" : "",
+                      static_cast<double>(p.second.us) / 1e3, static_cast<unsigned long long>(p.second.calls),
+                      static_cast<double>(p.second.us) / static_cast<double>(p.second.calls));
+        line += part;
+    }
+    if (!programs.empty())
+        std::fprintf(stderr, "[vu] VU1 programs since last (own time, waits taken out): %.0f ms in %llu calls; slowest: %s\n", static_cast<double>(total) / 1e3,
+                     static_cast<unsigned long long>(calls), line.c_str());
+}
 
 void run_vu_thread() {
     gs::queue::role() = gs::queue::Role::Vu;

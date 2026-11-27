@@ -143,11 +143,23 @@ const char *render_waits_on();
 // The same for the VU1 thread (VIF1 data, VU1 microcode, GIF packets) and for the IPU's work
 // on the emulation thread (commands, input and output), for the sampler.
 extern std::atomic<const char *> g_vu_doing, g_ipu_doing;
+// VU1 thread timed profile (not sampled): each change of what the thread does or waits on
+// charges the time since the previous change to the innermost part (report_vu_time).
+void vu_charge();
+std::uint64_t vu_waited_us();  // the VU1 thread's waits so far (to take them out of a program's time)
+void vu_note_program(std::uint32_t pc, bool interpreted, std::uint64_t us);
+void report_vu_time();
 template <std::atomic<const char *> &Slot>
 struct Doing {
     const char *was;
-    explicit Doing(const char *what) : was(Slot.load(std::memory_order_relaxed)) { Slot.store(what, std::memory_order_relaxed); }
-    ~Doing() { Slot.store(was, std::memory_order_relaxed); }
+    explicit Doing(const char *what) : was(Slot.load(std::memory_order_relaxed)) {
+        if constexpr (&Slot == &g_vu_doing) vu_charge();
+        Slot.store(what, std::memory_order_relaxed);
+    }
+    ~Doing() {
+        if constexpr (&Slot == &g_vu_doing) vu_charge();
+        Slot.store(was, std::memory_order_relaxed);
+    }
     Doing(const Doing &) = delete;
     Doing &operator=(const Doing &) = delete;
 };
