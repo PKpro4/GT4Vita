@@ -144,3 +144,14 @@ track A is not wasted: it is the renderer of track B, proven inside the working 
 3. Native post-effects one by one (phase 2), one per test, each switchable.
 4. In parallel, the B0 feasibility spike (no Vita test needed until it works on the PC).
 5. Then phases 3–5 and B1–B3, ordered by what phase 0 measures.
+
+## After test 49 (2026-11-27): replace VU1 work
+
+Test 49 proved the race is held by the VU1 thread (same fps with no drawing; core 2 at 100%).
+GT4 has 86 VU1 program entries (72 microcode images). Plan, in order:
+1. Hand-written NEON natives for the hottest programs (named by test 50's "VU1 programs" line),
+   checked on the Vita against the translated program every N-th call (log differences).
+2. Spread VU1 batches over core 3 (11-14% busy in test 49), outputs kept in order.
+3. Later (track B renderer): the transform/lighting maths in GXM vertex shaders.
+Also allowed by the owner: fewer effects / shorter draw distance (less geometry for VU1); the
+pass skips need natives (render_reflection 0x003411D0, projection shadow, back mirror).
