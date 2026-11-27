@@ -127,6 +127,7 @@ double thread_waited_ms(int role);
 const char *emulation_waits_on();
 // What the emulation thread does besides game code, for the Vita's sampling profile.
 enum EePhase : int { kPhaseGame, kPhaseIpu, kPhaseIop, kPhaseSpu };
+std::uint32_t iop_thread_entry();  // for the sampler: entry point of the IOP thread that runs now (0: none)
 std::uint32_t iop_pc();  // for the sampler: where the IOP runs now
 
 // What the render thread is doing, for the sampler (a name; nullptr between jobs). Set by
@@ -143,6 +144,8 @@ const char *render_waits_on();
 // The same for the VU1 thread (VIF1 data, VU1 microcode, GIF packets) and for the IPU's work
 // on the emulation thread (commands, input and output), for the sampler.
 extern std::atomic<const char *> g_vu_doing, g_ipu_doing;
+// platform::clock_us() of the last race frame the GS side recognised (its colour filter), 0: none yet.
+extern std::atomic<std::uint64_t> g_race_seen_us;
 // VU1 thread timed profile (not sampled): each change of what the thread does or waits on
 // charges the time since the previous change to the innermost part (report_vu_time).
 void vu_charge();

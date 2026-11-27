@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <unordered_map>
 #include <deque>
 #include <map>
 #include <memory>
@@ -21,6 +22,8 @@ namespace ps2::iop {
 void execute(Cpu &c, std::int64_t &budget);
 
 namespace kernel {
+
+std::uint32_t g_current_entry = 0;  // entry point of the running thread, for the sampler
 
 bool g_trace_hle = false;
 bool g_trace_modules = false;
@@ -129,10 +132,12 @@ void do_switch() {
     if (next) {
         next->status = kRun;
         g_current = next->id;
+        __atomic_store_n(&g_current_entry, next->entry, __ATOMIC_RELAXED);
         g_cpu = next->context;
         g_suspended = next->suspended;
     } else {
         g_current = 0;
+        __atomic_store_n(&g_current_entry, 0u, __ATOMIC_RELAXED);
         g_suspended = false;
     }
 }
@@ -537,6 +542,31 @@ void deliver_interrupts() {
 }
 
 void trace_hle(const char *library, const char *function, const Cpu &c) {
+    // Which IOP library functions are called most: top ones printed every 100000 calls
+    // (from this thread, so nothing races).
+    {
+        struct Count { const char *library; std::uint64_t calls; };
+        static std::unordered_map<const char *, Count> counts;
+        static std::uint64_t total = 0;
+        static std::uint64_t first_now = 0;
+        auto &e = counts[function];
+        e.library = library;
+        ++e.calls;
+        if (++total == 1) first_now = g_now;
+        if (total % 100000 == 0) {
+            std::vector<std::pair<const char *, Count>> v(counts.begin(), counts.end());
+            std::sort(v.begin(), v.end(), [](const auto &x, const auto &y) { return x.second.calls > y.second.calls; });
+            std::string line;
+            for (std::size_t i = 0; i < v.size() && i < 12; ++i) {
+                char part[96];
+                std::snprintf(part, sizeof part, "%s%s:%s %llu", i ? ", " : "", v[i].second.library, v[i].first, static_cast<unsigned long long>(v[i].second.calls));
+                line += part;
+            }
+            std::fprintf(stderr, "[iop] 100000 library calls in %llu ms of IOP time, most called: %s\n", static_cast<unsigned long long>((g_now - first_now) / 36864u), line.c_str());
+            counts.clear();
+            first_now = g_now;
+        }
+    }
     if (!g_trace_hle) return;
     std::fprintf(stderr, "[iop-hle] %s:%s(%08X, %08X, %08X, %08X) ra 0x%08X thread %d\n", library, function,
                  c.r[4], c.r[5], c.r[6], c.r[7], c.r[31], g_current);

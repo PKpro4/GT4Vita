@@ -7,6 +7,7 @@
 #include "gs/queue.hpp"
 #include "hw.hpp"
 #include "iop/iop.hpp"
+#include "iop/kernel.hpp"
 #include "iop/sif.hpp"
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
@@ -205,8 +206,42 @@ void apply_patches(bool boot) {
     }
 }
 
+std::atomic<std::uint64_t> g_race_seen_us{0};
+
+namespace {
+// Menus at 30 Hz: the game's main loop waits for D_006186E4 vblanks per turn ("flip cycle", 1 at
+// start; the game sets 2 itself in its media scenes and in 30 Hz races). At 1 a menu turn costs
+// 100+ ms on the Vita but the game wants 16.7 ms of emulated time, so it runs at a seventh of its
+// speed; at 2 each turn spans two vblanks, so the game's own timers, animations and the music
+// run twice as fast in real time for the same cost per turn (the number of new pictures per
+// second stays the number of turns per second). The UI scales its steps by the flip cycle
+// (PlayStation3::RenderLoopGetFlipCycle), as in the game's own 30 Hz scenes. Not in races
+// (the GS side saw a race frame in the last 2 s): there the game's value stays. PS2_MENU_FLIP2=0
+// turns this off.
+void menu_flip_cycle() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("PS2_MENU_FLIP2");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    if (!enabled) return;
+    constexpr std::uint32_t kFlipCycle = 0x006186E4u;
+    static bool forced = false;
+    const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
+    const bool race = seen && platform::clock_us() - seen < 2000000u;
+    const std::uint32_t now_value = ld32(kFlipCycle);
+    if (race) {
+        if (forced && now_value == 2) st32(kFlipCycle, 1);  // back to the game's own value
+        forced = false;
+    } else if (now_value == 1) {
+        st32(kFlipCycle, 2);
+        forced = true;
+    }
+}
+}
+
 void vblank() {
     ++g_frames;
+    menu_flip_cycle();
     time_frames();
     apply_presses();
     apply_patches(false);
@@ -583,6 +618,7 @@ double thread_waited_ms(int role) { return gs::queue::waited_ms(static_cast<gs::
 std::string thread_waits() { return gs::queue::describe_waits(); }
 const char *emulation_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Emulation); }
 std::atomic<int> g_ee_phase{kPhaseGame};
+std::uint32_t iop_thread_entry() { return __atomic_load_n(&iop::kernel::g_current_entry, __ATOMIC_RELAXED); }
 std::uint32_t iop_pc() { return __atomic_load_n(&iop::g_cpu.pc, __ATOMIC_RELAXED); }
 std::atomic<const char *> g_render_doing{nullptr};
 const char *render_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Render); }

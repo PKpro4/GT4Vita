@@ -529,7 +529,7 @@ void watch_for_stalls() {
 // runtime saw last (a call target or a return address), so a hot function shows as itself
 // or as the spots it calls from.
 void sample_emulation() {
-    std::unordered_map<std::uint32_t, std::uint32_t> pcs, iop_pcs;
+    std::unordered_map<std::uint32_t, std::uint32_t> pcs, iop_pcs, iop_exact, iop_threads;
     std::unordered_map<const char *, std::uint32_t> waits, render, render_waits, vu, vu_waits, ipu_parts;
     std::uint64_t samples = 0, paced = 0, ipu = 0, iop = 0, spu = 0, idle = 0, game = 0, render_free = 0, vu_free = 0;
     std::uint64_t last = ps2::frame_count();
@@ -554,7 +554,10 @@ void sample_emulation() {
         }
         else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseIop) {
             ++iop;
-            ++iop_pcs[ps2::iop_pc() & ~0x3Fu];  // 64-byte spans of IOP code
+            const std::uint32_t ipc = ps2::iop_pc();
+            ++iop_pcs[ipc & ~0x3Fu];  // 64-byte spans of IOP code
+            ++iop_exact[ipc & ~3u];
+            ++iop_threads[ps2::iop_thread_entry()];
         } else if (ps2::g_ee_phase.load(std::memory_order_relaxed) == ps2::kPhaseSpu) ++spu;
         else if ((__atomic_load_n(&ps2::g_cpu.pc, __ATOMIC_RELAXED) & ~ps2::kUnwind) == ps2::kIdle) ++idle;
         else {
@@ -606,6 +609,16 @@ void sample_emulation() {
             line += part;
         }
         if (!line.empty()) std::fprintf(stderr, "[ee] IOP code by 64-byte span (%% of all samples): %s\n", line.c_str());
+        for (int which = 0; which < 2; ++which) {
+            v.assign((which ? iop_threads : iop_exact).begin(), (which ? iop_threads : iop_exact).end());
+            std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+            line.clear();
+            for (std::size_t i = 0; i < v.size() && i < 12; ++i) {
+                std::snprintf(part, sizeof part, "%s%08X %.1f%%", i ? ", " : "", v[i].first, v[i].second * k);
+                line += part;
+            }
+            if (!line.empty()) std::fprintf(stderr, which ? "[ee] IOP code by thread entry (%% of all samples): %s\n" : "[ee] IOP code by exact PC (%% of all samples): %s\n", line.c_str());
+        }
         std::vector<std::pair<const char *, std::uint32_t>> parts(ipu_parts.begin(), ipu_parts.end());
         std::sort(parts.begin(), parts.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
         line.clear();
@@ -637,6 +650,8 @@ void sample_emulation() {
         thread_line("[vu] VU1 thread", vu, vu_waits, vu_free);
         ps2::report_vu_time();
         iop_pcs.clear();
+        iop_exact.clear();
+        iop_threads.clear();
         pcs.clear();
         waits.clear();
         samples = paced = ipu = iop = spu = idle = game = 0;

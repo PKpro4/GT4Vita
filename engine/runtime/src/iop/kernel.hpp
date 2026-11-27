@@ -47,6 +47,7 @@ void syscall(Cpu &c, std::uint32_t pc);
 void set_status(Cpu &c, std::uint32_t value);
 // The interpreter asks this after every instruction, so it is inline: as a call into
 // kernel.cpp it took a tenth of the IOP interpreter's time (the build has no LTO).
+extern std::uint32_t g_current_entry;
 extern bool g_switch;
 extern int g_nesting;
 extern bool g_nested_done;

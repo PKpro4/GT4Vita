@@ -16,6 +16,7 @@ std::vector<UnitInfo> g_units;
 std::vector<const UnitInfo *> g_index;
 std::uint32_t g_origin = 0;
 std::uint32_t g_unit_size = 1;
+int g_unit_shift = -1;  // log2 of g_unit_size when that is a power of two (it is 16384): a shift instead of a software divide on every indirect call
 std::set<std::uint32_t> g_misses;
 std::set<std::string> g_module_misses;
 
@@ -99,8 +100,9 @@ const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset) {
 }
 
 const UnitInfo *unit_for(std::uint32_t pc) {
-    const std::uint32_t slot = (pc - g_origin) / g_unit_size;
-    if (pc < g_origin || slot >= g_index.size()) return nullptr;
+    if (pc < g_origin) return nullptr;
+    const std::uint32_t slot = g_unit_shift >= 0 ? (pc - g_origin) >> g_unit_shift : (pc - g_origin) / g_unit_size;
+    if (slot >= g_index.size()) return nullptr;
     return g_index[slot];
 }
 
@@ -125,6 +127,7 @@ void register_units(const UnitInfo *units, std::uint32_t count) {
     std::sort(g_units.begin(), g_units.end(), [](const UnitInfo &a, const UnitInfo &b) { return a.base < b.base; });
     g_origin = g_units.front().base;
     g_unit_size = g_units.front().size;
+    g_unit_shift = (g_unit_size & (g_unit_size - 1)) == 0 ? __builtin_ctz(g_unit_size) : -1;
     g_index.assign((g_units.back().base - g_origin) / g_unit_size + 1, nullptr);
     for (const UnitInfo &u : g_units) g_index[(u.base - g_origin) / g_unit_size] = &u;
 }

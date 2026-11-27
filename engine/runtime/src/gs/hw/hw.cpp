@@ -3426,6 +3426,7 @@ bool filter_draw(const State &st, const Vertex *v) {
         g_filter.temp = s.fbp;
         g_filter.page = s.tbp;
         if (!g_race_from) g_race_from = g_frames + 1;  // PS2_BENCH_RACE counts from here
+        g_race_seen_us.store(platform::clock_us(), std::memory_order_relaxed);
         std::memcpy(g_filter.lut, g_state.clut, sizeof g_filter.lut);
     }
     ++g_count.filter_dropped;
