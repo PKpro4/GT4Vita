@@ -206,8 +206,6 @@ void apply_patches(bool boot) {
     }
 }
 
-std::atomic<std::uint64_t> g_race_seen_us{0};
-
 namespace {
 // Menus at 30 Hz: the game's main loop waits for D_006186E4 vblanks per turn ("flip cycle", 1 at
 // start; the game sets 2 itself in its media scenes and in 30 Hz races). At 1 a menu turn costs
@@ -625,6 +623,7 @@ std::uint32_t iop_thread_entry() { return __atomic_load_n(&iop::kernel::g_curren
 std::uint32_t iop_pc() { return __atomic_load_n(&iop::g_cpu.pc, __ATOMIC_RELAXED); }
 std::atomic<const char *> g_render_doing{nullptr};
 const char *render_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Render); }
+std::atomic<std::uint64_t> g_race_seen_us{0};
 std::atomic<const char *> g_vu_doing{nullptr}, g_ipu_doing{nullptr};
 const char *vu_waits_on() { return gs::queue::waiting_on(gs::queue::Role::Vu); }
 std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
