@@ -2189,3 +2189,9 @@ Changes (each switchable from options.txt):
   targets at 8 scenes would need more than 32 MB; the log prints GXM's figure), and
   `PS2_FBO_SCENES=1` gives the old behaviour for an A/B run. This is a hypothesis to measure:
   compare race fps and "GPU wait" with and without it.
+  **Correction (same day):** test 48's render-thread lines show "GL draw calls" (where a
+  vitaGL scene-start wait would be counted) at only 0.8-3.2 s per 30 s, against GPU waits
+  (glFinish) of 8.8-16.8 s and uploads of 3-12 s. So this can only be a small gain; the 20-35 ms
+  per switch of test 40 was measured on page hand-offs, which wait for the GPU themselves. The
+  main question stays what the GPU spends its time on (every glFinish waits for all of it):
+  test 49's GPU time line (per target) and the flat-shader benchmark answer it.
