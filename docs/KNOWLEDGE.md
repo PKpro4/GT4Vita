@@ -130,3 +130,16 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
 4. **Fewer scenes**: effect-buffer ping-pong (bp 12576/11936 <-> 12224/9984) is a scene per hop;
    a native post-effect chain (PLAN.md phase 2) does it in a few passes.
 5. Track B pointer map from the decomp's own relocations (pointer_map.py, after build.py).
+
+## 8. Menus: where the EE time goes (test 48 log, 15.6 fps stretch)
+
+- Game code 62%, IPU (movie) 12%, IOP 15%, waiting on the render thread 9%.
+- Hot area 0x563000 (17%) is the menu background movie: libstream's software MPEG decoder
+  (mpeg2decode-style, driving the IPU register by register: func_00563420 picture loop,
+  func_00563F30 slice loop, func_005637A8 header scan). The slice decoder (0x563F98) and the
+  bit readers are already natives (natives.txt), so the time sampled at 005634B0/00563F78/
+  00563890 is native decode work booked at the caller's PC, not spinning.
+- PC 00000000 (10.4%) is time with no guest PC (natives or kernel HLE without one); worth
+  splitting in the profiler before guessing.
+- Remaining menu levers: the movie (decode cost is real; a whole-picture native or a lower
+  decode rate), the IOP (15%), the interpreter (0x2EA548-0x32F028 shows only ~1-3% per spot).
