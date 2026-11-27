@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds arm-vita-eabi cc1plus (GCC 15.2.0, vitasdk's patches) with the PS2 class layout patch.
+# Builds arm-vita-eabi cc1plus (GCC 15.2.0, vitasdk's patches) with the PS2 class layout and vtable-call patches.
 # usage: native/gcc-ps2-layout/build.sh [workdir]   (default ~/tools/gcc-vptr; needs ~3 GB)
 # Then compile game C++ with:  GCC_PS2_VPTR=1 arm-vita-eabi-g++ -B<workdir>/build/gcc/ ...
 # (-B makes the vitasdk driver use this cc1plus; everything else stays the vitasdk's).
@@ -11,7 +11,7 @@ mkdir -p "$work" && cd "$work"
 [ -d buildscripts ] || git clone -q --depth 1 https://github.com/vitasdk/buildscripts.git
 cd gcc-15.2.0
 if [ ! -f .patched ]; then
-    for p in ../buildscripts/patches/gcc/*.patch "$here"/0001-ps2-vptr-layout.patch; do patch -p1 -s < "$p"; done
+    for p in ../buildscripts/patches/gcc/*.patch "$here"/0001-ps2-vptr-layout.patch "$here"/0002-ps2-vtable-calls.patch; do patch -p1 -s < "$p"; done
     touch .patched
 fi
 mkdir -p ../build && cd ../build

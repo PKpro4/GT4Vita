@@ -65,7 +65,8 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
 ## 4. Track B (native build)
 
 - Status: linux32 build runs static init + ADHOC init; patched GCC (native/gcc-ps2-layout,
-  `GCC_PS2_VPTR=1`) gives ee-gcc's vptr layout; 1,491 of 1,495 virtual sources compile for ARM;
+  `GCC_PS2_VPTR=1`) gives ee-gcc's vptr layout, and with `GCC_PS2_VTABLE=1` (patch 0002) virtual
+  calls read the game's own PS2 tables (tested as ARM code under qemu-arm, tests/run.sh); 1,491 of 1,495 virtual sources compile for ARM;
   only istream/ostream (virtual bases, 49 libstream files) differ.
 - The Vita refuses the PS2 address range (test 44, kuKernelMemReserve 0x80024804), so game
   pointers must be relocated. Plan: link the decomp's PS2 build with relocations kept
@@ -133,7 +134,10 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
    scenes with many draws; costs memory we have (CDRAM 112 MB free).
 4. **Fewer scenes**: effect-buffer ping-pong (bp 12576/11936 <-> 12224/9984) is a scene per hop;
    a native post-effect chain (PLAN.md phase 2) does it in a few passes.
-5. Track B pointer map from the decomp's own relocations (pointer_map.py, after build.py).
+5. Testing ARM code on the PC without the Vita or the game: qemu-arm user mode
+   (~/tools/qemu, unpacked .deb) runs freestanding ARM programs from the Vita compiler
+   (native/gcc-ps2-layout/tests). Usable for compiler checks and single game functions.
+6. Track B pointer map from the decomp's own relocations (pointer_map.py, after build.py).
 
 ## 8. Menus: where the EE time goes (test 48 log, 15.6 fps stretch)
 

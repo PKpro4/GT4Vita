@@ -2203,3 +2203,11 @@ Changes (each switchable from options.txt):
   (`kMaskBits`, bit 30); the others do `o = mix(o, d, u_mask / 255.0)`, which gives the same bytes.
   Plus a debug line "pixels shaded by program": the triangle area each program covered in the
   last 30 s, so the next log says which shaders the GPU spends its time on.
+- **Native build: the compiler now reads PS2 vtables (2026-11-27, native/gcc-ps2-layout patch
+  0002, `GCC_PS2_VTABLE=1`).** Virtual calls on game classes load the 8-byte ee-gcc entry
+  (vptr + 8 * (K + 1)), pass this + delta, and destructors take (this, flags); GCC no longer
+  emits its own tables for those classes, so `_ZTV<class>` can be linked to the game's table - 8.
+  This removes the need for the linux32 start-up tables (genvt.py), which could not be right for
+  an object made by host code and then dispatched by hand-written code (both styles touch the
+  same classes). Checked by running ARM code under qemu-arm (tests/run.sh): all 8 checks pass.
+  Left: generated `func_ADDR(this, flags)` destructor entry points, the link-time `_ZTV` aliases.

@@ -1,0 +1,163 @@
+diff -ru a/gcc/cp/call.cc b/gcc/cp/call.cc
+--- a/gcc/cp/call.cc	2026-11-27 18:52:19.883932472 -0100
++++ b/gcc/cp/call.cc	2026-11-27 18:52:19.897385432 -0100
+@@ -10931,9 +10931,40 @@
+ 				     complain);
+       if (TREE_SIDE_EFFECTS (argarray[0]))
+ 	argarray[0] = save_expr (argarray[0]);
+-      t = build_pointer_type (TREE_TYPE (fn));
+-      fn = build_vfn_ref (argarray[0], DECL_VINDEX (fn));
+-      TREE_TYPE (fn) = t;
++      if (ps2_vtable_p (DECL_CONTEXT (fn)))
++	{
++	  /* GT4Vita: an ee-gcc 2.96 vtable entry (class.cc, ps2_vfn_ref).  */
++	  tree adjusted;
++	  argarray[0] = save_expr (argarray[0]);
++	  tree target = ps2_vfn_ref (argarray[0], fn, &adjusted);
++	  if (DECL_DESTRUCTOR_P (fn))
++	    {
++	      /* One slot taking (this, flags): 3 deletes, 2 only destroys.  */
++	      tree ftype = build_function_type_list (void_type_node,
++						     TREE_TYPE (argarray[0]),
++						     integer_type_node, NULL_TREE);
++	      tree *args2 = XALLOCAVEC (tree, nargs + 1);
++	      for (int i = 0; i < nargs; ++i)
++		args2[i] = argarray[i];
++	      args2[0] = adjusted;
++	      args2[nargs] = build_int_cst (integer_type_node,
++					    DECL_DELETING_DESTRUCTOR_P (fn) ? 3 : 2);
++	      argarray = args2;
++	      nargs++;
++	      fn = fold_convert (build_pointer_type (ftype), target);
++	    }
++	  else
++	    {
++	      argarray[0] = adjusted;
++	      fn = target;
++	    }
++	}
++      else
++	{
++	  t = build_pointer_type (TREE_TYPE (fn));
++	  fn = build_vfn_ref (argarray[0], DECL_VINDEX (fn));
++	  TREE_TYPE (fn) = t;
++	}
+     }
+   else
+     {
+diff -ru a/gcc/cp/class.cc b/gcc/cp/class.cc
+--- a/gcc/cp/class.cc	2026-11-27 18:52:19.855433361 -0100
++++ b/gcc/cp/class.cc	2026-11-27 18:52:19.868433537 -0100
+@@ -785,6 +785,74 @@
+   return aref;
+ }
+ 
++static bool ps2_layout_p (tree t);
++
++/* GT4Vita: GCC_PS2_VTABLE=1 (with GCC_PS2_VPTR=1) makes virtual calls on game classes read
++   ee-gcc 2.96 (PS2) vtables: 8-byte entries { short delta; short index; fn }, entry 0 for
++   the RTTI function, so virtual K is at vptr + 8 * (K + 1); the call passes
++   this + delta, and a destructor has one slot taking (this, flags) with flags 3 for
++   delete and 2 to destroy only.  The game's own tables can then be used as they are:
++   link _ZTV<class> to the PS2 table minus 8 (the constructors store _ZTV + 8).  */
++
++bool
++ps2_vtable_p (tree t)
++{
++  static int on = -1;
++  if (on < 0)
++    on = getenv ("GCC_PS2_VTABLE") != NULL;
++  return on && ps2_layout_p (t);
++}
++
++/* The PS2 slot of virtual function FN (a member of a ps2_vtable_p class): its
++   position among the class's virtuals, where the deleting destructor shares the
++   complete destructor's slot.  -1 if FN is not found.  */
++
++int
++ps2_vtable_slot (tree fn)
++{
++  tree binfo = TYPE_BINFO (DECL_CONTEXT (fn));
++  HOST_WIDE_INT want = tree_to_shwi (DECL_VINDEX (fn));
++  HOST_WIDE_INT vindex = 0;
++  int slot = -1;
++  for (tree v = BINFO_VIRTUALS (binfo); v; v = TREE_CHAIN (v), ++vindex)
++    {
++      tree f = BV_FN (v);
++      if (!(DECL_DESTRUCTOR_P (f) && DECL_DELETING_DESTRUCTOR_P (f)))
++	++slot;
++      if (vindex == want)
++	return slot;
++    }
++  return -1;
++}
++
++/* For a virtual call of FN on INSTANCE_PTR (a stable pointer to FN's class): the
++   function pointer from the PS2 vtable entry, and in *THIS_OUT the adjusted this.  */
++
++tree
++ps2_vfn_ref (tree instance_ptr, tree fn, tree *this_out)
++{
++  int slot = ps2_vtable_slot (fn);
++  if (slot < 0)
++    {
++      error ("PS2 vtable: no slot for %qD", fn);
++      slot = 0;
++    }
++  tree basetype = TREE_TYPE (TREE_TYPE (instance_ptr));
++  tree vtbl = build_vfield_ref (cp_build_fold_indirect_ref (instance_ptr), basetype);
++  tree entry = fold_build_pointer_plus_hwi (fold_convert (ptr_type_node, vtbl),
++					    8 * (slot + 1));
++  entry = save_expr (entry);
++  tree delta = build1 (INDIRECT_REF, short_integer_type_node,
++		       fold_convert (build_pointer_type (short_integer_type_node), entry));
++  *this_out = fold_build_pointer_plus (instance_ptr,
++				       fold_convert (sizetype,
++						     fold_convert (ssizetype, delta)));
++  tree fnptr = build_pointer_type (TREE_TYPE (fn));
++  return build1 (INDIRECT_REF, fnptr,
++		 fold_convert (build_pointer_type (fnptr),
++			       fold_build_pointer_plus_hwi (entry, 4)));
++}
++
+ /* Return the name of the virtual function table (as an IDENTIFIER_NODE)
+    for the given TYPE.  */
+ 
+diff -ru a/gcc/cp/cp-tree.h b/gcc/cp/cp-tree.h
+--- a/gcc/cp/cp-tree.h	2026-11-27 18:52:19.911090757 -0100
++++ b/gcc/cp/cp-tree.h	2026-11-27 18:52:19.923779887 -0100
+@@ -7006,6 +7006,9 @@
+ extern bool is_empty_base_ref			(tree);
+ extern tree build_vtbl_ref			(tree, tree);
+ extern tree build_vfn_ref			(tree, tree);
++extern bool ps2_vtable_p			(tree);
++extern int ps2_vtable_slot			(tree);
++extern tree ps2_vfn_ref			(tree, tree, tree *);
+ extern tree get_vtable_decl			(tree, int);
+ extern bool object_parms_correspond		(tree, tree, tree);
+ extern bool iobj_parm_corresponds_to		(tree, tree, tree);
+diff -ru a/gcc/cp/decl2.cc b/gcc/cp/decl2.cc
+--- a/gcc/cp/decl2.cc	2026-11-27 18:52:19.935908069 -0100
++++ b/gcc/cp/decl2.cc	2026-11-27 18:52:19.946898595 -0100
+@@ -2684,6 +2684,21 @@
+   if (TREE_TYPE (primary_vtbl) == void_type_node)
+     return false;
+ 
++  /* GT4Vita: a game class's vtables are the game's own (PS2 format, see
++     ps2_vfn_ref): never emitted, only referenced; the link points _ZTV<class> at
++     the PS2 table minus 8.  */
++  if (ps2_vtable_p (ctype))
++    {
++      for (vtbl = CLASSTYPE_VTABLES (ctype); vtbl; vtbl = DECL_CHAIN (vtbl))
++	{
++	  DECL_EXTERNAL (vtbl) = 1;
++	  DECL_NOT_REALLY_EXTERN (vtbl) = 0;
++	  DECL_COMDAT (vtbl) = 0;
++	  TREE_PUBLIC (vtbl) = 1;
++	}
++      return false;
++    }
++
+   /* On some targets, we cannot determine the key method until the end
+      of the translation unit -- which is when this function is
+      called.  */
