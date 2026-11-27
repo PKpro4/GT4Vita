@@ -157,3 +157,16 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
   0x00024C00 MCMAN. Test 40 showed these are where IOP threads wait; the cost is our host work
   around them. Candidate: not starting the network/USB modules (or answering their RPCs from
   the HLE) if they wake up periodically; needs a check that the game does not wait for them.
+
+## 10. The fragment shader, read for GPU cost (2026-11-27)
+
+- All texture reads are dependent (coordinates computed in the shader: STQ divide, wrap, page
+  remaps), so the SGX cannot fetch them ahead of the shader. Palette + bilinear = 4 index reads + 4
+  CLUT reads; PSMT4 in place = 3 reads per tap (12 + 4).
+- FETCH programs ran 8 `band()` loops (10 steps each) for FBMSK on every pixel: now only when a
+  mask byte is partial (kMaskBits); otherwise one mix (exact).
+- Idea, not done: let the hardware do the GS perspective (gl_Position.w = 1/Q, varyings S/Q, T/Q),
+  so plain textured draws read without a dependency. Not exact for Gouraud colours (they would get
+  perspective too; the GS interpolates them linearly on screen), so only for flat/sprite draws.
+- Idea: palette textures converted to RGBA on the GPU once per (texture, CLUT) and sampled with
+  hardware bilinear: 8 dependent reads become 1. Needs reuse counts.
