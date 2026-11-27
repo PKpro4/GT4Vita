@@ -1,5 +1,5 @@
 --- a/gcc/cp/class.cc	2026-11-27 15:05:02.811096092 -0100
-+++ b/gcc/cp/class.cc	2026-11-27 15:05:02.871520136 -0100
++++ b/gcc/cp/class.cc	2026-11-27 15:40:46.593790741 -0100
 @@ -2150,6 +2150,23 @@
     other base in the hierarchy.  Determines CLASSTYPE_PRIMARY_BASE for
     T.  */
@@ -50,7 +50,7 @@
      {
        DECL_CHAIN (vptr) = TYPE_FIELDS (t);
        TYPE_FIELDS (t) = vptr;
-@@ -7217,6 +7242,25 @@
+@@ -7217,6 +7242,30 @@
        last_field_was_bitfield = DECL_C_BIT_FIELD (field);
      }
  
@@ -71,6 +71,11 @@
 +	  normalize_rli (rli);
 +	}
 +      place_field (rli, vptr);
++      if (getenv ("GCC_PS2_VPTR_REPORT"))
++	fprintf (stderr, "PS2 vptr: %s at %ld\n",
++		 type_as_string (t, TFF_PLAIN_IDENTIFIER),
++		 (long) (tree_to_shwi (DECL_FIELD_OFFSET (vptr)) * BITS_PER_UNIT
++			 + tree_to_shwi (DECL_FIELD_BIT_OFFSET (vptr))) / BITS_PER_UNIT);
 +    }
 +
    if (!integer_zerop (rli->bitpos))
