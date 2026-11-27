@@ -2211,3 +2211,11 @@ Changes (each switchable from options.txt):
   an object made by host code and then dispatched by hand-written code (both styles touch the
   same classes). Checked by running ARM code under qemu-arm (tests/run.sh): all 8 checks pass.
   Left: generated `func_ADDR(this, flags)` destructor entry points, the link-time `_ZTV` aliases.
+- **Test 49 VPK on the card (2026-11-27 19:09).** The options.txt on the card is the self-running
+  benchmark (copy in options_bench49.txt; options_normal.txt is the normal one): menu path as in
+  test 48, then from the race start (`PS2_BENCH_RACE=1`) a switch every 100 race frames: flat
+  shader, back, no draws, effect buffers skipped, back, PSMT4 read off, back. What to read in
+  log.txt: `[bench]` lines (fps of each stretch), "GPU time since last" (busy ms per target, from
+  the GPU's own scene-done writes), "pixels shaded by program", "[window] framebuffer render
+  targets: N scenes" and the GXM render-target sizes. Contains everything listed under test 48's
+  changes plus the vitaGL scene hook, 8 scenes per render target, and the band()-free fetch shaders.
