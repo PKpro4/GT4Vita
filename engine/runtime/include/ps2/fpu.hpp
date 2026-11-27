@@ -21,7 +21,9 @@ inline std::uint32_t pack(std::uint32_t sign, int e, std::uint32_t m) {
     return sign | (static_cast<std::uint32_t>(e) << 23) | (m & 0x7FFFFFu);
 }
 
-inline std::uint32_t add(std::uint32_t a, std::uint32_t b) {
+// The bit-exact PS2 operations (integer code). add/sub/mul below use the host FPU instead
+// when it is in PS2 mode (see fast_mode).
+inline std::uint32_t add_exact(std::uint32_t a, std::uint32_t b) {
     a = flush(a);
     b = flush(b);
     std::uint32_t aa = a & kAbs, ba = b & kAbs;
@@ -51,9 +53,7 @@ inline std::uint32_t add(std::uint32_t a, std::uint32_t b) {
     return pack(a & kSign, e, ma >> 1);
 }
 
-inline std::uint32_t sub(std::uint32_t a, std::uint32_t b) { return add(a, b ^ kSign); }
-
-inline std::uint32_t mul(std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t mul_exact(std::uint32_t a, std::uint32_t b) {
     const std::uint32_t sign = (a ^ b) & kSign;
     const int ea = static_cast<int>(exponent(a)), eb = static_cast<int>(exponent(b));
     if (!ea || !eb) return sign;
@@ -66,6 +66,59 @@ inline std::uint32_t mul(std::uint32_t a, std::uint32_t b) {
         m >>= 23;
     }
     return pack(sign, e, static_cast<std::uint32_t>(m));
+}
+
+// Vita (32-bit ARM): the emulation and VU1 threads run their VFP unit in round-toward-zero
+// with flush-to-zero (enter_ps2_mode), the PS2 FPU's own rounding, as PCSX2 does for the EE.
+// Then a hardware add or multiply gives the PS2 result: multiplies always, adds except the
+// subtractions where the PS2 drops low bits of the smaller operand first (those take the exact
+// path, see add). Inputs with exponent 255 (the
+// PS2's largest numbers, NaN or infinity on the host) and results that reach the largest float
+// take the exact path. fast_mode is set by the host before those threads start; a thread that
+// did not call enter_ps2_mode must not run game code while it is set (PS2_EXACT_FPU=1: never).
+inline bool g_fast = false;
+inline bool fast_mode() {
+#if defined(__arm__)
+    return g_fast;
+#else
+    return false;
+#endif
+}
+inline void enter_ps2_mode() {
+#if defined(__arm__)
+    std::uint32_t fpscr;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+    fpscr |= (1u << 24) | (3u << 22);  // FZ, RMode = round toward zero
+    __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
+#endif
+}
+inline bool big(std::uint32_t x) { return (x & 0x7F800000u) == 0x7F800000u; }
+
+inline std::uint32_t add(std::uint32_t a, std::uint32_t b) {
+    if (fast_mode() && !big(a) && !big(b)) {
+        // Opposite signs: the PS2 keeps one guard bit of the smaller operand and drops the
+        // rest before subtracting; when that drops any 1 bit, the hardware's result (exact,
+        // then rounded) can be one step smaller, so the exact code answers (1.0 - 1e-30 is 1.0
+        // on the PS2). Otherwise both give the exact difference rounded toward zero.
+        if ((a ^ b) & kSign) {
+            const int ea = static_cast<int>(exponent(a)), eb = static_cast<int>(exponent(b));
+            const int d = ea > eb ? ea - eb : eb - ea;
+            if (d >= 2 && ea && eb && (d > 25 || (mantissa(ea < eb ? a : b) & ((1u << (d - 1)) - 1u)))) return add_exact(a, b);
+        }
+        const std::uint32_t x = std::bit_cast<std::uint32_t>(std::bit_cast<float>(a) + std::bit_cast<float>(b));
+        if ((x & kAbs) < 0x7F7FFFFFu) return x;
+    }
+    return add_exact(a, b);
+}
+
+inline std::uint32_t sub(std::uint32_t a, std::uint32_t b) { return add(a, b ^ kSign); }
+
+inline std::uint32_t mul(std::uint32_t a, std::uint32_t b) {
+    if (fast_mode() && !big(a) && !big(b)) {
+        const std::uint32_t x = std::bit_cast<std::uint32_t>(std::bit_cast<float>(a) * std::bit_cast<float>(b));
+        if ((x & kAbs) < 0x7F7FFFFFu) return x;
+    }
+    return mul_exact(a, b);
 }
 
 inline double to_double(std::uint32_t x) {

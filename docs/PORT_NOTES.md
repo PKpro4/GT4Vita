@@ -2115,3 +2115,49 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   dropped (`skip=12224+12576+11936`), the PSMT4 read off (`remap4=0`). `[bench]` lines in log.txt carry the frame and clock
   (ms) of each change; the speed of a stretch = frames / clock difference. `--run 6000` ends it. On the PC the same timetable ran
   (flat 12.2 s, normal 12.4 s, no draws 8.2 s per 150 frames, one-thread replay).
+
+### Hardware test 48 (2026-11-27) and the changes for test 49 (not run on the PC, by the owner's rule)
+
+Test 48: the benchmark never started. Its timetable counted shown frames from boot (5250+), the
+race was on screen by about frame 1650, and the run was stopped at 1750. Race 1.3-1.5 fps. The
+cyan striped frame at the race start (screenshots of tests 47 and 48) is older than the PSMT4 change.
+Render thread per 30 s in the race: draw 15.1 s, upload 7.3 s (1,341 uploads, mostly small
+targets bp 16064 and 15872), GPU wait 8.8 s, download 2.5 s.
+
+Changes (each switchable from options.txt):
+- **Uploads without a GPU wait.** A target that has its framebuffer gets RAM's pixels by a draw
+  from a staging texture instead of glFinish + a CPU write into its texture memory
+  (`PS2_UPLOAD_WAIT=1`: the old way). The log line "uploads since last" ends with how many went
+  this way.
+- **Small CPU writes without a read-back** (`PS2_NO_PARTIAL=1` off): a PSMCT32 image transfer of
+  at most 64 x 64 pixels over a page a 32-bit target drew on, forming one rectangle in it, is
+  sent to GL as those pixels once RAM has them (apply_written). Log: "small CPU writes sent to GL".
+- **PSMT4 in place from PSMZ32 targets** (the race's effect buffer bp 12224): `u_rp.w = 2` and
+  columns 64-127 of the remap4 table. **CLUTs kept on the GPU in PSMZ32 targets** (bp 13664).
+- **CLUT loads:** 256-entry 32-bit CSM1 loads read a fixed table of 256 offsets.
+- **Game float maths on the VFP unit** (ps2/fpu.hpp, `PS2_EXACT_FPU=1` turns it off). The EE
+  and VU1 threads set FPSCR to round toward zero + flush to zero (the PS2's rounding; PCSX2
+  does the same) and fp::add/sub/mul use one hardware operation, falling back to the exact
+  integer code for exponent-255 inputs, results at the largest float, and subtractions where
+  the PS2 drops 1 bits of the smaller operand (it keeps one guard bit). Checked on the PC with
+  SSE in the same mode: 40 million random pairs (26.5 million adds on the fast path), 0
+  differences from the exact code for add and mul; without the subtraction rule 11 million adds
+  differ, so the test sees them. The render thread (vitaGL) keeps the normal mode.
+- `PS2_BENCH_RACE=1` makes PS2_BENCH frames count from the first race colour filter draw;
+  `PS2_TRACE_FRAME=N` logs every GS event of frames N and N+1 (with GPU waits and framebuffer
+  switches).
+- Vita link: vita-elf-create failed with "Cannot allocate 4392 bytes for SCE data at end of
+  segment 0". Fixed by linking with 64 KB pages and an 8 KB pad (engine/host/vita.cpp).
+
+### Native build: the C++ layout compiler (2026-11-27)
+
+- ee-gcc 2.96 (decompme's build, `~/tools/ee-gcc2.96`) on small test classes: the vtable pointer
+  goes after ALL data members of the class that introduces virtuals, wherever the first virtual is
+  declared (`struct{int a; virtual f(); int b;}` -> vptr at 8; `struct{virtual f(); int a;}` -> 4;
+  `struct D: P {int d; virtual f(); int e;}` -> 12). Bases are laid out in declaration order, and a
+  later polymorphic base shares its vptr (`struct F: P, A` -> A at 4, vptr at 12).
+- GCC 15.2 with vitasdk's patches plus a class.cc change (`~/tools/gcc-vptr`): with
+  `GCC_PS2_VPTR=1` in the environment, cc1plus places the vptr after the data members, and only the
+  first direct base may be the primary base. Classes from system headers keep the Itanium layout.
+  It warns ("PS2 layout: ...") for the two cases that still differ from ee-gcc: a polymorphic base
+  that is not the first base, and virtual bases.

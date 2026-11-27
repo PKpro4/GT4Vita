@@ -1,3 +1,4 @@
+#include "ps2/fpu.hpp"
 #include "window.hpp"
 
 #include "ps2/stall.hpp"
@@ -657,9 +658,16 @@ int run_window(const std::function<int()> &emulate) {
     ps2::start_render_thread();
 #ifdef __vita__
     sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_0);
+    // The game's float maths on the VFP unit in the PS2's rounding (ps2/fpu.hpp, fast_mode):
+    // only the emulation and VU1 threads switch to it; this thread (vitaGL) keeps its own.
+    ps2::fp::g_fast = !std::getenv("PS2_EXACT_FPU");
+    std::fprintf(stderr, "[fpu] game float maths: %s\n", ps2::fp::g_fast ? "on the VFP unit, round toward zero (PS2_EXACT_FPU=1: exact integer code)" : "exact integer code");
     if (!std::getenv("PS2_NO_VU_THREAD")) {
         ps2::start_vu_thread();
-        pthread_detach(spawn(ps2::run_vu_thread, 2));
+        pthread_detach(spawn([] {
+            ps2::fp::enter_ps2_mode();
+            ps2::run_vu_thread();
+        }, 2));
     }
 #else
     if (!std::getenv("PS2_NO_VU_THREAD")) {
@@ -670,6 +678,7 @@ int run_window(const std::function<int()> &emulate) {
     std::atomic<bool> done{false};
     int result = 0;
     const auto run_emulation = [&] {
+        ps2::fp::enter_ps2_mode();
         result = emulate();
         done.store(true);
         ps2::wake_render_thread();
