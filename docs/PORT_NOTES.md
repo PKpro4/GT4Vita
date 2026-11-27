@@ -2219,3 +2219,36 @@ Changes (each switchable from options.txt):
   the GPU's own scene-done writes), "pixels shaded by program", "[window] framebuffer render
   targets: N scenes" and the GXM render-target sizes. Contains everything listed under test 48's
   changes plus the vitaGL scene hook, 8 scenes per render target, and the band()-free fetch shaders.
+
+### Hardware test 49 (2026-11-27): the race is held by the VU1 thread, not the GPU
+
+Self-running benchmark from the race start, 100 race frames per stretch:
+
+| stretch | time | fps |
+|---|---|---|
+| flat shader | 77.6 s | 1.29 (41 new shaders built during it, 9 s) |
+| normal | 68.5 s | 1.46 |
+| **no drawing at all** (`all=1`) | 68.5 s | **1.46** |
+| effect buffers skipped | 68.8 s | 1.45 |
+| normal | 68.5 s | 1.46 |
+| PSMT4 read off | 69.2 s | 1.45 |
+
+- Drawing nothing gives the same speed, so GPU shading and the render thread do not set the
+  pace. Without drawing, the render thread is idle 64% (normal: 23%) and its timed work falls
+  from ~25 s to ~8 s per 33 s.
+- `[speed]`: emulation idle 78% (it waits on space in the VU ring), **VU1 idle 0%**. PSVshell
+  shows core 2 (the VU1 thread) at 100%, the others at 26-69%. So the VU1 thread (VIF unpacks +
+  VU1 microprograms + GIF output) is the limit.
+- The sampled lines are misleading here: the sampler only gets the CPU when the threads on its
+  core block, so it saw the VU1 thread "waiting on the render ring 100%" and the render thread
+  "in present 90%". Timed counters are needed (added for test 50: `[vu] VU1 thread ms since last
+  (timed ...)` and `[vu] VU1 programs since last`, per entry address, waits taken out).
+- GPU time line works: 10.7-16.8 s busy per 33 s, 60-70% of it on the 640 x 448 frame (bp 6720).
+  Pixels by program: palette programs (bits ..0AB9) shade the most, about 650 Mpx per 33 s.
+- The 8-scene render targets cost 624 KB each (GXM's figure; 1 scene: 140 KB).
+- Still visible: the red/cyan striped frame at the race start and a smeared block in the
+  bottom-left corner of the race (by the fuel gauge).
+- **Cause found for the slow VU1 code:** the VU float helpers (`vu_ops.hpp`, GCC vector types)
+  compiled to 4 scalar VFP instructions per 4-lane op, because GCC only uses NEON for float
+  vectors with -funsafe-math-optimizations. vu1_002.cpp: 2,971 scalar float instructions,
+  339 KB of code.

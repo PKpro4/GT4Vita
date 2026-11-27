@@ -5,6 +5,9 @@
 #include "vu.hpp"
 
 #include <algorithm>
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(PS2_VU_NO_NEON)
+#include <arm_neon.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -387,6 +390,32 @@ typedef std::uint32_t v4u __attribute__((vector_size(16)));
 typedef std::int32_t v4i __attribute__((vector_size(16)));
 typedef float v4f __attribute__((vector_size(16)));
 
+// Four-lane float arithmetic. GCC only uses NEON for generic float vectors with
+// -funsafe-math-optimizations (NEON flushes denormals and always rounds to nearest), and
+// otherwise splits every lane op into a scalar VFP instruction (vu1_002.cpp: 2,971 scalar
+// float instructions, 850 with NEON, code 339 KB -> 149 KB). Denormals never reach these
+// (vfix flushes them, as the VU does), so NEON's flushing changes nothing; its rounding is to
+// nearest (the VU rounds toward zero; tests up to 47 ran the VU code with round to nearest).
+// Intrinsics, not the compiler flag, so nothing else in the code is reordered.
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(PS2_VU_NO_NEON)
+PS2_VU_INLINE v4f fadd4(v4f a, v4f b) { return (v4f)vaddq_f32((float32x4_t)a, (float32x4_t)b); }
+PS2_VU_INLINE v4f fsub4(v4f a, v4f b) { return (v4f)vsubq_f32((float32x4_t)a, (float32x4_t)b); }
+PS2_VU_INLINE v4f fmul4(v4f a, v4f b) { return (v4f)vmulq_f32((float32x4_t)a, (float32x4_t)b); }
+PS2_VU_INLINE v4i fge4(v4f a, v4f b) { return (v4i)vcgeq_f32((float32x4_t)a, (float32x4_t)b); }
+PS2_VU_INLINE v4i flt4(v4f a, v4f b) { return (v4i)vcltq_f32((float32x4_t)a, (float32x4_t)b); }
+PS2_VU_INLINE v4i ftoi4(v4f a) { return (v4i)vcvtq_s32_f32((float32x4_t)a); }  // truncates, like C
+PS2_VU_INLINE v4f itof4(v4i a) { return (v4f)vcvtq_f32_s32((int32x4_t)a); }    // to nearest; vitof corrects
+#else
+PS2_VU_INLINE v4f fadd4(v4f a, v4f b) { return a + b; }
+PS2_VU_INLINE v4f fsub4(v4f a, v4f b) { return a - b; }
+PS2_VU_INLINE v4f fmul4(v4f a, v4f b) { return a * b; }
+PS2_VU_INLINE v4i fge4(v4f a, v4f b) { return a >= b; }
+PS2_VU_INLINE v4i flt4(v4f a, v4f b) { return a < b; }
+PS2_VU_INLINE v4i ftoi4(v4f a) { return __builtin_convertvector(a, v4i); }
+PS2_VU_INLINE v4f itof4(v4i a) { return __builtin_convertvector(a, v4f); }
+#endif
+PS2_VU_INLINE v4f vsplatf(float x) { return v4f{x, x, x, x}; }
+
 PS2_VU_INLINE v4u vload(const Reg128 &r) {
     v4u v;
     std::memcpy(&v, &r, 16);
@@ -399,18 +428,19 @@ PS2_VU_INLINE v4u vfix(v4u x) {
     const v4i magnitude = (v4i)(x & 0x7FFFFFFFu), largest = {0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF};
     const v4i below = magnitude < largest;
     const v4i clamped = (magnitude & below) | (largest & ~below);
-    const v4i normal = (v4f)clamped >= (v4f)(v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
+    // Non-negative float bit patterns order like the floats: an integer compare, exact.
+    const v4i normal = clamped >= (v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
     return (x & 0x80000000u) | (v4u)(clamped & normal);
 }
 PS2_VU_INLINE v4f vin(v4u x) { return (v4f)vfix(x); }
 PS2_VU_INLINE v4u vout(v4f f) { return vfix((v4u)f); }
 PS2_VU_INLINE v4f vnorm(v4f f) { return (v4f)vfix((v4u)f); }
 // The n variants take operands that already went through vfix.
-PS2_VU_INLINE v4u vaddn(v4u a, v4u b) { return vout((v4f)a + (v4f)b); }
-PS2_VU_INLINE v4u vsubn(v4u a, v4u b) { return vout((v4f)a - (v4f)b); }
-PS2_VU_INLINE v4u vmuln(v4u a, v4u b) { return vout((v4f)a * (v4f)b); }
-PS2_VU_INLINE v4u vmaddn(v4u acc, v4u a, v4u b) { return vout((v4f)acc + vnorm((v4f)a * (v4f)b)); }
-PS2_VU_INLINE v4u vmsubn(v4u acc, v4u a, v4u b) { return vout((v4f)acc - vnorm((v4f)a * (v4f)b)); }
+PS2_VU_INLINE v4u vaddn(v4u a, v4u b) { return vout(fadd4((v4f)a, (v4f)b)); }
+PS2_VU_INLINE v4u vsubn(v4u a, v4u b) { return vout(fsub4((v4f)a, (v4f)b)); }
+PS2_VU_INLINE v4u vmuln(v4u a, v4u b) { return vout(fmul4((v4f)a, (v4f)b)); }
+PS2_VU_INLINE v4u vmaddn(v4u acc, v4u a, v4u b) { return vout(fadd4((v4f)acc, vnorm(fmul4((v4f)a, (v4f)b)))); }
+PS2_VU_INLINE v4u vmsubn(v4u acc, v4u a, v4u b) { return vout(fsub4((v4f)acc, vnorm(fmul4((v4f)a, (v4f)b)))); }
 PS2_VU_INLINE v4u vadd(v4u a, v4u b) { return vaddn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vsub(v4u a, v4u b) { return vsubn(vfix(a), vfix(b)); }
 PS2_VU_INLINE v4u vmul(v4u a, v4u b) { return vmuln(vfix(a), vfix(b)); }
@@ -433,24 +463,24 @@ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
 }
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
-    const v4f f = (v4f)vfix(x) * static_cast<float>(1u << fraction);
-    const v4i big = f >= 2147483648.0f;
-    const v4i small = f < -2147483648.0f;
+    const v4f f = fmul4((v4f)vfix(x), vsplatf(static_cast<float>(1u << fraction)));
+    const v4i big = fge4(f, vsplatf(2147483648.0f));
+    const v4i small = flt4(f, vsplatf(-2147483648.0f));
     const v4i out = big | small;
-    const v4i t = __builtin_convertvector((v4f)((v4i)f & ~out), v4i);
+    const v4i t = ftoi4((v4f)((v4i)f & ~out));
     return (v4u)((t & ~out) | (big & 0x7FFFFFFF) | (small & (v4i)vsplat(0x80000000u)));
 }
 PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
     const v4i v = (v4i)x;
-    v4f f = __builtin_convertvector(v, v4f);
+    v4f f = itof4(v);
     const v4i inexact = (v4i)(x + 0x01000000u > 0x02000000u);
     if (inexact[0] | inexact[1] | inexact[2] | inexact[3]) {
-        const v4i big = f >= 2147483648.0f;
-        const v4i back = __builtin_convertvector((v4f)((v4i)f & ~big), v4i);
+        const v4i big = fge4(f, vsplatf(2147483648.0f));
+        const v4i back = ftoi4((v4f)((v4i)f & ~big));
         const v4i over = big | ((v >= 0) & (back > v)) | ((v < 0) & (back < v));
         f = (v4f)((v4i)f + over);
     }
-    return (v4u)(f * (1.0f / static_cast<float>(1u << fraction)));
+    return (v4u)fmul4(f, vsplatf(1.0f / static_cast<float>(1u << fraction)));
 }
 
 PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
