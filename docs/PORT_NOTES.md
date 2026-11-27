@@ -2252,3 +2252,42 @@ Self-running benchmark from the race start, 100 race frames per stretch:
   compiled to 4 scalar VFP instructions per 4-lane op, because GCC only uses NEON for float
   vectors with -funsafe-math-optimizations. vu1_002.cpp: 2,971 scalar float instructions,
   339 KB of code.
+
+## Test 50 results (VU1 in NEON), test 51 and test 52 builds (2026-11-27)
+
+Test 50 (NEON VU1 maths + VU1 timing), race benchmark, 100 race frames per stretch:
+
+| stretch | time | fps |
+|---|---|---|
+| flat shader (built during it) | 42.8 s | 2.34 |
+| normal | 43.0 s | 2.32 |
+| no drawing at all | 31.2 s | 3.21 |
+| effect buffers skipped | 29.4 s | 3.41 |
+| normal | 38.0 s | 2.63 |
+| PSVshell/remap4 off | 33.6 s | 2.98 |
+
+- The NEON change took the race from 1.46 to 2.3-3.4 fps. The race screenshots are intact.
+- The race is now limited by the render thread (GPU 17.5 s busy per 30 s, 891 Mpx shaded: about 50 Mpx/s,
+  so the fragment shaders are the cost) and, with no drawing, by the VU1 thread (about 3.2 fps).
+- VU1 programs by time (30 s window): entry 27A8 3.4-5.0 s (140 us a call), 1C78 1.2-2.6 s,
+  2978, 2908, 10A8, 2058, 2300, 0B48, 1C50, 0080. They are 12 variants of one mesh program.
+- Menus (no movie): the emulation thread is the limit: game code 57%, IOP 15%, GS download waits 15%,
+  waits on present 8%. The profile is flat. See docs/STUDY_MENUS.md for the study agent's analysis.
+
+Test 51 (built, on the Vita, backup GT4Vita_test51.vpk): cheaper NEON clamp (`vclamp`), lane broadcast
+(`vlane`), `vftoi` in NEON, scheduling and GCSE on for the VU1 units. The hottest VU1 loop (entry 10A8)
+went from 803 to 507 ARM instructions. Plumbing for hand-written VU1 programs, checked on the Vita
+against the translated ones every PS2_VU_NATIVE_CHECK-th call (default 64), exists but no program is
+registered yet (a second hand-generated version would gain about 1.5x on a VU1 that is no longer the
+race limit).
+
+Test 52: flip cycle 2 outside races (PS2_MENU_FLIP2=0 turns it off; only on the retail GT4
+executable: the setter at 0x107AB8 is checked), `dispatch.cpp` shifts instead of dividing, and new
+log lines for the IOP: `[ee] IOP code by exact PC`, `[ee] IOP code by thread entry` and
+`[iop] 100000 library calls ... most called`. They tell which IOP thread keeps the IOP busy
+(about 40% of its time in menus).
+
+What the flip cycle does: the game waits for 2 vblanks per turn instead of 1 (as it does itself in
+its media scenes). The vblank counter ("fps" on the overlay) roughly doubles because each picture is
+shown for two vblanks; the number of new pictures per second does NOT go up, and IOP work per turn
+doubles (it follows emulated time). Game speed relative to real time goes up.
