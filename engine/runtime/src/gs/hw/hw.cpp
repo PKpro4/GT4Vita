@@ -826,7 +826,8 @@ float pal_index(vec2 texel) {
         float rm_pn = floor(rm_t / 2048.0);
         float rm_wd = rm_t - rm_pn * 2048.0;
         float rm_r = floor(rm_wd / 64.0);
-        vec4 rm_xy = floor(texture2D(u_remap, vec2(rm_wd - rm_r * 64.0 + 0.5, 128.5 + rm_r) / vec2(128.0, 160.0)) * 255.0 + 0.5);
+        float rm_zc = u_rp.w > 1.5 ? 64.0 : 0.0;  // PSMZ32 target: its columns of the table
+        vec4 rm_xy = floor(texture2D(u_remap, vec2(rm_wd - rm_r * 64.0 + 0.5 + rm_zc, 128.5 + rm_r) / vec2(128.0, 160.0)) * 255.0 + 0.5);
         float rm_ty = floor((rm_pn + 0.5) / u_rp.z);
         vec2 rm_q = vec2((rm_pn - rm_ty * u_rp.z) * 64.0 + rm_xy.r + 0.5, rm_ty * 32.0 + rm_xy.g + 0.5);
         vec4 rm_c = floor(texture2D(u_tex, rm_q * u_st.zw) * 255.0 + 0.5);
@@ -2172,7 +2173,7 @@ void make_remap_table() {
 
 // For a PSMT4 texture read from a 32-bit target at any block offset: 128 x 160, rows 0-127 give per texel of a
 // PSMT4 page its word in the 8 KB page (r + 256 g) and byte + 4 * nibble (b); rows 128-159, columns 0-63, give per word
-// of a PSMCT32 page its pixel (r, g). The shader adds the texture's offset in the target and walks through both.
+// of a PSMCT32 page its pixel (r, g), columns 64-127 the same for a PSMZ32 page. The shader adds the texture's offset in the target and walks through both.
 GLuint g_remap4 = 0;
 void make_remap4_table() {
     if (g_remap4) return;
@@ -2186,6 +2187,9 @@ void make_remap4_table() {
         for (std::uint32_t x = 0; x < 64; ++x) {
             const std::uint32_t word = (address32(0, 1, x, y) & 8191u) / 4;
             table[(128 + word / 64) * 128 + word % 64] = x | y << 8 | 0xFF000000u;
+            // columns 64-127: the same for a PSMZ32 page (test 49: GT4's race effect buffer bp 12224 is one)
+            const std::uint32_t zword = (pixel_address(PSMZ32, 0, 1, x, y) & 8191u) / 4;
+            table[(128 + zword / 64) * 128 + 64 + zword % 64] = x | y << 8 | 0xFF000000u;
         }
     glGenTextures(1, &g_remap4);
     glBindTexture(GL_TEXTURE_2D, g_remap4);
@@ -2434,7 +2438,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             continue;
         }
         // PSMT4 likewise, at any block offset (PS2_NO_REMAP4=1 turns it off).
-        if (palette && !remap && s.tpsm == PSMT4 && t.psm == PSMCT32 && s.tbp >= t.bp && span.first >= t.span.first && span.end <= t.span.end &&
+        if (palette && !remap && s.tpsm == PSMT4 && (t.psm == PSMCT32 || t.psm == PSMZ32) && s.tbp >= t.bp && span.first >= t.span.first && span.end <= t.span.end &&
             !g_no_remap4) {
             remap = &t;
             remap_four = true;
@@ -2507,7 +2511,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         out.rp[0] = remap_four ? static_cast<float>((s.tbp - t.bp) * 64) : static_cast<float>((s.tbp - t.bp) / 32);
         out.rp[1] = static_cast<float>(std::max<std::uint32_t>(1, s.tbw / 2));  // pages per row, as page_address counts them
         out.rp[2] = static_cast<float>(t.bw);
-        out.rp[3] = remap_four ? 1.0f : 0.0f;
+        out.rp[3] = remap_four ? (t.psm == PSMZ32 ? 2.0f : 1.0f) : 0.0f;  // 2: the target is PSMZ32 (its own word order)
         use_palette(s, into, out);
         ++g_count.remapped;
         return true;
