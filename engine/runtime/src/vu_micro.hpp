@@ -19,5 +19,10 @@ void set_tops(int unit, std::uint32_t top, std::uint32_t itop);
 void code_changed(int unit);
 Vu0Regs &regs(int unit);
 std::uint64_t interpreted_calls();
+// Hand-written VU1 programs (vu1_natives.cpp) and their checks against the translated ones.
+void register_native_program(std::uint64_t key, void (*fn)(Vu0Regs &, std::uint8_t *));
+std::uint64_t native_calls();
+std::uint64_t native_checks();
+std::uint64_t native_mismatches();
 
 }

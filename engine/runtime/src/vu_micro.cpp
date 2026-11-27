@@ -739,6 +739,7 @@ struct Candidate {
     std::uint64_t key = 0;
     ProgramFn function = nullptr;
     ProgramFn jit = nullptr;
+    ProgramFn reference = nullptr;  // the translated program when `function` is a hand-written one
 };
 
 struct EntryCache {
@@ -746,6 +747,7 @@ struct EntryCache {
     std::uint64_t key = 0;
     ProgramFn function = nullptr;
     ProgramFn jit = nullptr;
+    ProgramFn reference = nullptr;
     std::vector<Candidate> candidates;
     std::uint32_t next = 0;
 };
@@ -795,8 +797,19 @@ void register_programs(const Program *programs, std::uint32_t count) {
         if (programs[i].function) g_programs[programs[i].key] = programs[i].function;
 }
 
+// Hand-written VU1 programs (vu1_natives.cpp), by program key: they replace the translated
+// program with the same key; PS2_VU_NO_NATIVE turns them off.
+std::unordered_map<std::uint64_t, ProgramFn> &native_programs() {
+    static std::unordered_map<std::uint64_t, ProgramFn> m;
+    return m;
+}
+void register_native_program(std::uint64_t key, ProgramFn fn) { native_programs()[key] = fn; }
+bool g_kick_dry = false;  // a checked run: kicks are logged, not sent
+std::atomic<std::uint64_t> g_native_calls{0}, g_native_checks{0}, g_native_mismatches{0};
+
 void kick(int unit, std::uint32_t address) {
     if (g_kick_log && unit == 1) g_kick_log->push_back(address);
+    if (g_kick_dry) return;
     Unit u = unit_of(unit);
     xgkick(u, address);
 }
@@ -809,6 +822,54 @@ ProgramFn lookup(std::uint32_t address);
 std::atomic<std::uint64_t> g_interpreted_calls{0};
 
 std::uint64_t interpreted_calls() { return g_interpreted_calls.load(std::memory_order_relaxed); }
+
+// A hand-written program against the translated one, from the same state: the hand-written one
+// runs first with its kicks only logged, then the translated one for real (its results stay).
+// Registers, flags, VU1 memory, kick addresses and where each left for the interpreter must agree.
+void check_native(ProgramFn reference, ProgramFn native) {
+    static std::uint8_t before_mem[16384], native_mem[16384];
+    const Vu0Regs before = g_vu1;
+    std::memcpy(before_mem, g_vu1_mem, sizeof before_mem);
+    std::vector<std::uint32_t> native_kicks, kicks;
+    std::int64_t native_escape = -1, escape = -1;
+    g_kick_log = &native_kicks;
+    g_kick_dry = true;
+    g_capture = &native_escape;
+    native(g_vu1, g_vu1_mem);
+    g_kick_dry = false;
+    const Vu0Regs after = g_vu1;
+    std::memcpy(native_mem, g_vu1_mem, sizeof native_mem);
+    g_vu1 = before;
+    std::memcpy(g_vu1_mem, before_mem, sizeof before_mem);
+    g_kick_log = &kicks;
+    g_capture = &escape;
+    reference(g_vu1, g_vu1_mem);
+    g_capture = nullptr;
+    g_kick_log = nullptr;
+    g_native_checks.fetch_add(1, std::memory_order_relaxed);
+    if (escape != native_escape || std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(native_mem, g_vu1_mem, sizeof native_mem) != 0 || kicks != native_kicks) {
+        if (g_native_mismatches.fetch_add(1, std::memory_order_relaxed) < 10) {
+            int vf = -1, word = -1;
+            for (int i = 0; i < 32 && vf < 0; ++i)
+                if (std::memcmp(&after.vf[i], &g_vu1.vf[i], 16) != 0) vf = i;
+            for (int i = 0; i < 16384 && word < 0; ++i)
+                if (native_mem[i] != g_vu1_mem[i]) word = i;
+            std::fprintf(stderr, "[vu-native] mismatch at entry 0x%X: vf%d acc %d vi %d q/p/i/r %d flags %d mem byte %d (hand-written %08X, translated %08X) kicks %llu/%llu escape %lld/%lld\n",
+                         before.tpc, vf, std::memcmp(&after.acc, &g_vu1.acc, 16) != 0, std::memcmp(after.vi, g_vu1.vi, sizeof after.vi) != 0,
+                         after.q != g_vu1.q || after.p != g_vu1.p || after.i != g_vu1.i || after.r != g_vu1.r,
+                         after.mac != g_vu1.mac || after.status != g_vu1.status || after.clip != g_vu1.clip, word,
+                         word >= 0 ? static_cast<unsigned>(native_mem[word & ~3]) | native_mem[(word & ~3) + 1] << 8 | native_mem[(word & ~3) + 2] << 16 | static_cast<unsigned>(native_mem[(word & ~3) + 3]) << 24 : 0u,
+                         word >= 0 ? static_cast<unsigned>(g_vu1_mem[word & ~3]) | g_vu1_mem[(word & ~3) + 1] << 8 | g_vu1_mem[(word & ~3) + 2] << 16 | static_cast<unsigned>(g_vu1_mem[(word & ~3) + 3]) << 24 : 0u,
+                         static_cast<unsigned long long>(native_kicks.size()), static_cast<unsigned long long>(kicks.size()),
+                         static_cast<long long>(native_escape), static_cast<long long>(escape));
+        }
+    }
+    if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
+}
+
+std::uint64_t native_calls() { return g_native_calls.load(std::memory_order_relaxed); }
+std::uint64_t native_checks() { return g_native_checks.load(std::memory_order_relaxed); }
+std::uint64_t native_mismatches() { return g_native_mismatches.load(std::memory_order_relaxed); }
 
 void check_jit(ProgramFn compiled, ProgramFn jit) {
     static std::uint64_t calls = 0, escapes = 0, mismatches = 0;
@@ -985,9 +1046,16 @@ void run_entry(int unit, std::uint32_t pc) {
                 return;
             }
             const std::uint64_t t0 = platform::clock_us(), w0 = vu_waited_us();
+            const ProgramFn reference = g_entries[(pc & 16383u) >> 3].reference;
             {
-                const VuDoing doing("VU1 microcode");
-                if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
+                const VuDoing doing(reference ? "VU1 microcode, hand-written" : "VU1 microcode");
+                static const std::uint64_t check_every = [] {
+                    const char *v = std::getenv("PS2_VU_NATIVE_CHECK");
+                    return v ? std::strtoull(v, nullptr, 10) : 64ull;
+                }();
+                if (reference) g_native_calls.fetch_add(1, std::memory_order_relaxed);
+                if (reference && check_every && g_native_calls.load(std::memory_order_relaxed) % check_every == 0) check_native(reference, fn);
+                else if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
                 else fn(g_vu1, g_vu1_mem);
             }
             vu_note_program(pc, false, platform::clock_us() - t0 - (vu_waited_us() - w0));
@@ -1032,6 +1100,7 @@ ProgramFn lookup(std::uint32_t address) {
         if (candidate_matches(c)) {
             e.function = c.function;
             e.jit = c.jit;
+            e.reference = c.reference;
             e.key = c.key;
             return e.function;
         }
@@ -1042,6 +1111,15 @@ ProgramFn lookup(std::uint32_t address) {
     const auto it = g_programs.find(key);
     e.function = it == g_programs.end() ? nullptr : it->second;
     e.jit = nullptr;
+    e.reference = nullptr;
+    static const bool no_native = std::getenv("PS2_VU_NO_NATIVE") != nullptr;
+    if (!no_native) {
+        const auto n = native_programs().find(key);
+        if (n != native_programs().end()) {
+            e.reference = e.function;
+            e.function = n->second;
+        }
+    }
     const int jit_mode = jit::mode();
     if (jit_mode == 2 || (jit_mode >= 1 && jit_mode != 3 && !e.function)) e.function = jit_program(key, address);
     else if (jit_mode == 3) e.jit = jit_program(key, address);
@@ -1049,6 +1127,7 @@ ProgramFn lookup(std::uint32_t address) {
     c.key = key;
     c.function = e.function;
     c.jit = e.jit;
+    c.reference = e.reference;
     if (e.candidates.size() < 8) e.candidates.push_back(std::move(c));
     else e.candidates[e.next++ % 8] = std::move(c);
     static const char *record = std::getenv("PS2_VU_RECORD");
