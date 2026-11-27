@@ -2299,8 +2299,11 @@ void materialize_clut(int why) {
 // pixel at the addresses load_clut reads; false when it does not. Remembered per bp, bw, cbp.
 std::unordered_map<std::uint64_t, std::uint32_t> g_clut_places;  // ox | oy << 16 | 1 << 31, or 0: none
 bool clut_place(const Target &t, std::uint32_t cbp, std::uint32_t &ox, std::uint32_t &oy) {
-    if (t.psm != PSMCT32 || cbp < t.bp || !t.bw) return false;
-    const std::uint64_t key = t.bp | static_cast<std::uint64_t>(t.bw) << 14 | static_cast<std::uint64_t>(cbp) << 20;
+    if ((t.psm != PSMCT32 && t.psm != PSMZ32) || cbp < t.bp || !t.bw) return false;
+    // A PSMZ32 target (test 49: the race's bp 13664) orders its blocks differently, but a CLUT's
+    // four blocks are still one 16 x 16 square in it.
+    const auto at = [&t](std::uint32_t x, std::uint32_t y) { return t.psm == PSMZ32 ? pixel_address(PSMZ32, t.bp, t.bw, x, y) : address32(t.bp, t.bw, x, y); };
+    const std::uint64_t key = t.bp | static_cast<std::uint64_t>(t.bw) << 14 | static_cast<std::uint64_t>(cbp) << 20 | static_cast<std::uint64_t>(t.psm == PSMZ32) << 40;
     auto it = g_clut_places.find(key);
     if (it == g_clut_places.end()) {
         std::uint32_t v = 0;
@@ -2308,13 +2311,13 @@ bool clut_place(const Target &t, std::uint32_t cbp, std::uint32_t &ox, std::uint
         const std::uint32_t px = k % per_row * 64, py = k / per_row * 32, start = address32(cbp, 1, 0, 0);
         for (std::uint32_t y = 0; y < 32 && !v; ++y)
             for (std::uint32_t x = 0; x < 64; ++x)
-                if (address32(t.bp, t.bw, px + x, py + y) == start) {
+                if (at(px + x, py + y) == start) {
                     v = (px + x) | (py + y) << 16 | 1u << 31;
                     break;
                 }
         for (std::uint32_t y = 0; y < 16 && v; ++y)
             for (std::uint32_t x = 0; x < 16; ++x)
-                if (address32(cbp, 1, x, y) != address32(t.bp, t.bw, (v & 0xFFFFu) + x, ((v >> 16) & 0x7FFFu) + y)) {
+                if (address32(cbp, 1, x, y) != at((v & 0xFFFFu) + x, ((v >> 16) & 0x7FFFu) + y)) {
                     v = 0;
                     break;
                 }
