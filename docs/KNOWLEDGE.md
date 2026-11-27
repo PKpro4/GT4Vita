@@ -188,3 +188,21 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
   (MIPS `max.s` asm with `"+f"`, which on x86 means the x87 stack; hostfix.py's regex only
   knows the 3-operand form). The ARM rewrite handles them. Two RaceCarModel virtuals fail to
   assemble for ARM (`qmfc2.ni` inline asm not rewritten yet).
+
+## 12. VU1, read for speed (2026-11-27, after test 49 showed the race is VU1-bound)
+
+- engine/recomp/vurecomp.cpp (ours) translates each recorded VU1 program (games/gt4/vu1/*.bin,
+  72 images, 86 entries) into C++ (generated/gt4/vu1_00N.cpp). Exits through `vu::interpret`
+  chain back into translated code via run_entry/lookup (not the interpreter).
+- Per instruction: `++fl.t`, an NEON op (since test 50; before: 4 scalar VFP ops), a 16-byte
+  store of the result to r.vf (mem may alias r, so GCC keeps them), `vfix` on every value loaded
+  from VU memory. DIV: fp::div in double + bit repacking (~60-80 cycles), Q pipeline emulated
+  (begin_q/end_q/flush_q). CLIP: clip_value with 3 integer key compares.
+- The biggest programs (~700 lines, ~600 VU instructions, about 12 variants) are one mesh
+  renderer family. Inside: a polygon clipper against 6 planes (six 39-instruction loops,
+  0x31D0-0x3B98 in EA8D51D75C3E157A): walks an edge list, intersects with a plane (one DIV).
+- Plumbing for hand-written programs is in (register_native_program + on-Vita check every
+  PS2_VU_NATIVE_CHECK-th call). Which programs to write: from test 50's
+  "[vu] VU1 programs since last" line.
+- VU1 batches cannot simply run on two cores: programs keep state across batches (matrices in
+  VF registers, TOP/ITOP double buffers).
