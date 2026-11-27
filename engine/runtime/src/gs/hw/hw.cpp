@@ -86,6 +86,7 @@ struct Counters {
     std::uint64_t filter_cluts;  // race colour filter: strip CLUT loads not done (filter_skips_clut)
     std::uint64_t zswap, alpha_index;  // draws sampling a target in place: Z/colour swapped, PSMT8H alpha indices
     std::uint64_t gpu_uploads;  // uploads drawn from a staging texture (upload)
+    std::uint64_t partial_writes, partial_sent;  // CPU writes sent to GL by their pixels (PartialWrite)
     std::uint64_t depth_on, fb_switches, fb_switch_px;  // lends that turned depth on; draws into another framebuffer than the last, and its pixels
 } g_count{};
 
@@ -2046,7 +2047,30 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     return found;
 }
 
+// Small PSMCT32 writes that do not cover whole blocks, over pages a 32-bit target holds
+// drawing on (test 49): instead of reading the page back first, the written pixels go to GL
+// by themselves once RAM has them (apply_written). Was about 100 read-backs per 30 s in a race
+// (8 x 2 and 24 x 24 patches into GT4's small HUD targets). PS2_NO_PARTIAL=1: read back as before.
+struct PartialWrite {
+    Target *t;
+    std::uint32_t x0, y0, x1, y1;
+};
+std::vector<PartialWrite> g_partial;
+void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1, int why);
+
 void apply_written() {
+    if (!g_partial.empty()) {
+        // g_written's spans are marked first (below) only for targets that do not hold the
+        // page; GL's copy of a page it drew on gets just the written pixels here.
+        std::vector<PartialWrite> todo;
+        todo.swap(g_partial);
+        for (const PartialWrite &w : todo)
+            for (auto &tp : g_targets)
+                if (tp.get() == w.t && !w.t->stale) {
+                    upload(*w.t, w.x0, w.y0, w.x1, w.y1, kUpChanged);
+                    ++g_count.partial_sent;
+                }
+    }
     if (g_written.empty()) return;
     for (const Span &w : g_written) {
         bump(w);
@@ -3588,6 +3612,47 @@ bool fresh_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uin
     return true;
 }
 
+// See PartialWrite: true when the write's pixels form one rectangle of the only 32-bit
+// target holding drawing there (then no read-back is needed).
+bool partial_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h,
+                   std::uint32_t first, std::uint32_t end) {
+    static const bool off = std::getenv("PS2_NO_PARTIAL") != nullptr;
+    if (off || psm != PSMCT32 || !bw || !w || !h || w * h > 64 * 64) return false;
+    Target *only = nullptr;
+    for (auto &tp : g_targets) {
+        Target &t = *tp;
+        if (!t.dirty || t.stale || !t.span.hits(first, end) || !dirty_in(t, pages_in(t, first, end))) continue;
+        if (only || t.psm != PSMCT32 || t.bp % 32) return false;
+        only = &t;
+    }
+    if (!only) return false;
+    // The pixel of a PSMCT32 page holding each of its words.
+    static const std::vector<std::uint16_t> where = [] {
+        std::vector<std::uint16_t> v(2048);
+        for (std::uint32_t py = 0; py < 32; ++py)
+            for (std::uint32_t px = 0; px < 64; ++px) v[(address32(0, 1, px, py) & 8191u) / 4] = static_cast<std::uint16_t>(px | py << 8);
+        return v;
+    }();
+    const Target &t = *only;
+    const std::uint32_t per_row = pages_per_row(t), base = t.bp / 32;
+    std::uint32_t x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
+    for (std::uint32_t j = 0; j < h; ++j)
+        for (std::uint32_t i = 0; i < w; ++i) {
+            const std::uint32_t a = address32(bp, bw, (x + i) & 0x7FFu, (y + j) & 0x7FFu), pg = a / kPage;
+            if (pg < base) return false;
+            const std::uint32_t k = pg - base, row = k / per_row, col = k % per_row;
+            const std::uint32_t at = where[(a % kPage) / 4];
+            const std::uint32_t tx = col * 64 + (at & 255u), ty = row * 32 + (at >> 8);
+            if (tx >= t.w || ty >= t.h) return false;
+            x0 = std::min(x0, tx), y0 = std::min(y0, ty), x1 = std::max(x1, tx + 1), y1 = std::max(y1, ty + 1);
+        }
+    if ((x1 - x0) * (y1 - y0) != w * h) return false;  // not one rectangle in the target
+    g_partial.push_back({only, x0, y0, x1, y1});
+    ++g_count.partial_writes;
+    trace("  CPU write kept for GL as pixels %u,%u-%u,%u of bp %u", x0, y0, x1, y1, t.bp);
+    return true;
+}
+
 void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) {
     if (!g_ready) return;
     std::uint32_t first, end;
@@ -3597,7 +3662,7 @@ void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::ui
     flush();  // draws so far land before the transfer
     apply_written();
     if (!no_write_skip()) forget_overwritten(bp, bw, psm, x, y, w, h);
-    if (!fresh_write(bp, bw, psm, x, y, w, h, first, end)) before_read(first, end, kWhyWrite);
+    if (!fresh_write(bp, bw, psm, x, y, w, h, first, end) && !partial_write(bp, bw, psm, x, y, w, h, first, end)) before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
 }
 
@@ -4133,6 +4198,11 @@ void stats() {
                          static_cast<unsigned long long>(g_count.fresh_writes - writes), static_cast<unsigned long long>(g_count.fresh_blocks - blocks),
                          static_cast<unsigned long long>(g_count.fresh_sent - sent), static_cast<unsigned long long>(g_count.fresh_reads - reads),
                          no_fresh() ? " (off: PS2_NO_FRESH)" : "");
+        static std::uint64_t pw = 0, ps = 0;
+        if (g_count.partial_writes != pw)
+            std::fprintf(stderr, "[hw] since last: small CPU writes sent to GL as their pixels instead of reading the target back: %llu (%llu uploads)\n",
+                         static_cast<unsigned long long>(g_count.partial_writes - pw), static_cast<unsigned long long>(g_count.partial_sent - ps));
+        pw = g_count.partial_writes, ps = g_count.partial_sent;
         writes = g_count.fresh_writes, blocks = g_count.fresh_blocks, sent = g_count.fresh_sent, reads = g_count.fresh_reads;
     }
     {
