@@ -193,3 +193,36 @@ track A phase 2/3, to be checked against the Vita numbers: (1) convert CLUT text
 become plain textured draws; (2) remove the 6 downloads per frame (what reads them back?); (3) batch
 consecutive draws with the same state (239 batches for 7,450 primitives is already low, so this is
 mostly done).
+
+# The race frame from the decomp's names (2026-11-27, static reading, not yet checked on the Vita)
+
+`RacePS2Base__render` (0x0033D970) calls four virtuals of the race object (vptr + 0x348..0x360,
+slots 104-107), after an optional custom renderer at +0xD8C:
+
+| slot | function | address |
+|---|---|---|
+| 104 | `RacePS2Base__render_world` (course, cars, reflections, shadows, mirror) | 0x0033DEA8 |
+| 105 | `RacePS2Base__render_post_effect` | 0x0033F890 |
+| 106 | `RacePS2Base__render_panel` (HUD) | 0x0033FA40 |
+| 107 | `RacePS2Base__render_other` | 0x0033FA98 |
+
+`render_post_effect` does two effects:
+- **Motion blur**, `func_003429E0`: when +0xCF58 is set, the camera check passes and the strength
+  +0xCF40 is not 0. It calls `func_004A9378(vram, vram + 0x23000, vram + 0x46000, 640, 224)`:
+  three 640 x 224 buffers (field height) after the frame base at `D_0061850C + 0x134`. The worker
+  is `func_004A9470` (3,168 bytes, no source yet), with packets from `func_004A9228` and
+  `func_004A8F78` in a 0x2000-byte work buffer. The next decay is
+  `max(1 - (1/60) / strength, 0)` (+0xCF3C).
+- **Crossfade** (virtual at +0x180 of the camera object): `func_004A2980(0xFFFFFF)` (the argument
+  is the write mask: FBMSK = ~arg, so RGB written and alpha kept), `func_004A29A8(0)`, then
+  `func_004A3998(6, min(strength, 0.8))`. Pass type 6 = `func_004A3308` (set-up) +
+  `func_004A3620(..., ALPHA 0x64, ...)`: (Cs - Cd) x FIX + Cd with FIX = strength x 128, a
+  full-screen textured sprite.
+
+`func_004A3998(type, strength)` is the shared full-screen pass drawer (types 0-9: ALPHA 0x62,
+0x68, 0xA8, 0xA9, 0x64, 0x44, multi-pass 8). A native version is one GXM draw per type.
+
+Screen grab: `func_002160F8` (`mRenderContextPS2` virtual 49, UI) first fills the frame's alpha
+with 0x80 (write mask 0xFF000000, `func_004A3078(0x80ffffff)`), then copies RGB of both display
+buffers into a capture view with sprites (`func_004A6788`). Lead for the striped race-start frame
+(tests 47 and 48): the alpha-only draws there (fbmsk 00FFFFFF) have this shape.
