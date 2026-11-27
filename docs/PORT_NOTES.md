@@ -2195,3 +2195,11 @@ Changes (each switchable from options.txt):
   per switch of test 40 was measured on page hand-offs, which wait for the GPU themselves. The
   main question stays what the GPU spends its time on (every glFinish waits for all of it):
   test 49's GPU time line (per target) and the flat-shader benchmark answer it.
+- **Fetch shaders without the bit loops (2026-11-27, compile-checked, not yet on the Vita):** every
+  FETCH program (blend, DATE or FBMSK done in the shader) ran the FBMSK step as 8 calls of `band()`,
+  a 10-step loop of floors and divides per call: several hundred GPU instructions a pixel, even when
+  the mask was all 0 or all 255. Whole-byte masks never reach the shader as partial ones
+  (`partial` in run()), so only programs with a mask that keeps single bits now get them
+  (`kMaskBits`, bit 30); the others do `o = mix(o, d, u_mask / 255.0)`, which gives the same bytes.
+  Plus a debug line "pixels shaded by program": the triangle area each program covered in the
+  last 30 s, so the next log says which shaders the GPU spends its time on.

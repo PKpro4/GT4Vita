@@ -732,6 +732,7 @@ struct Batch {
     float minx = 0, miny = 0, maxx = 0, maxy = 0;
     std::uint32_t lut[256] = {};  // with Setup::lut: the CLUT each channel is looked up in
 } g_batch;
+void note_program_pixels(std::uint32_t bits, const Batch &b, GLenum mode);
 
 std::uint32_t g_generation = ~0u;
 Setup g_setup{};
@@ -878,6 +879,7 @@ enum : std::uint32_t {
     kZSwap = 1u << 27,              // a Z-format texture sampled in a colour target or the reverse (bind_texture)
     kFlat = 1u << 29,               // PS2_GL_FLAT / the benchmark: a flat vertex-colour shader
     kAlphaIdx = 1u << 28,           // with kPalette: PSMT8H indices, the alpha of the 32-bit target sampled in place
+    kMaskBits = 1u << 30,           // with kFetch: FBMSK keeps single bits (band); without, each byte is kept whole or not (mix)
 };
 
 const char *kVertexShader = R"(
@@ -1097,10 +1099,16 @@ void main() {
     }
     rgb = u_sc.w > 0.5 ? clamp(rgb, 0.0, 255.0) : pmod3(rgb, 256.0);
     vec4 o = vec4(rgb, a);
+#if MASKBITS
     o.r = o.r - band(o.r, u_mask.r) + band(d.r, u_mask.r);
     o.g = o.g - band(o.g, u_mask.g) + band(d.g, u_mask.g);
     o.b = o.b - band(o.b, u_mask.b) + band(d.b, u_mask.b);
     o.a = o.a - band(o.a, u_mask.a) + band(d.a, u_mask.a);
+#else
+    // Every mask byte is 0 or 255 here: keep the frame's byte or ours whole (the same result as
+    // band, without its 10-step loops: 8 of them a pixel were most of a fetch shader's work).
+    o = mix(o, d, u_mask / 255.0);
+#endif
     gl_FragColor = o / 255.0;
 #else
     float k = CSRC == 1 ? c.a : u_ref.y;
@@ -1251,6 +1259,7 @@ const Program *program(std::uint32_t bits) {
     def("DATE", (bits >> kDateShift) & 3u);
     def("FBA", bits & kFba ? 1 : 0);
     def("FETCH", bits & kFetch ? 1 : 0);
+    def("MASKBITS", bits & kMaskBits ? 1 : 0);
     def("NEAREST", bits & kNearest ? 1 : 0);
     def("PALETTE", bits & kPalette ? 1 : 0);
     def("REMAP", bits & kRemap ? 1 : 0);
@@ -2979,7 +2988,7 @@ void run(Batch &b) {
             continue;
         }
         if (fetch) {
-            p.bits |= kFetch;
+            p.bits |= kFetch | (partial ? kMaskBits : 0u);
             passes.push_back(p);
             continue;
         }
@@ -3158,6 +3167,7 @@ void run(Batch &b) {
         glDrawArrays(mode, 0, static_cast<GLsizei>(b.v.size()));
         g_gpu_busy = true;
         ++g_count.passes;
+        note_program_pixels(p.bits, b, mode);
     }
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -4111,9 +4121,55 @@ void reset() {
     g_generation = ~0u;
 }
 
+namespace {
+// Pixels each shader program covers (the sum of its triangles' areas), for the stats line: which
+// programs the GPU shades most. Only counting; the picture is not touched.
+struct ProgramPixels {
+    std::uint64_t passes = 0;
+    double px = 0;
+};
+std::unordered_map<std::uint32_t, ProgramPixels> g_program_px;
+std::mutex g_program_px_mutex;  // drawn on the render thread, reported from stats()
+void note_program_pixels(std::uint32_t bits, const Batch &b, GLenum mode) {
+    double area = 0;
+    const auto tri = [&](const GLVertex &p, const GLVertex &q, const GLVertex &r) {
+        area += std::fabs((q.x - p.x) * (r.y - p.y) - (r.x - p.x) * (q.y - p.y)) * 0.5;
+    };
+    const std::size_t n = b.v.size();
+    if (mode == GL_TRIANGLES)
+        for (std::size_t i = 0; i + 2 < n; i += 3) tri(b.v[i], b.v[i + 1], b.v[i + 2]);
+    else if (mode == GL_TRIANGLE_STRIP)
+        for (std::size_t i = 0; i + 2 < n; ++i) tri(b.v[i], b.v[i + 1], b.v[i + 2]);
+    const std::lock_guard<std::mutex> lock(g_program_px_mutex);
+    ProgramPixels &e = g_program_px[bits];
+    ++e.passes;
+    e.px += area;
+}
+void report_program_pixels() {
+    const std::lock_guard<std::mutex> lock(g_program_px_mutex);
+    if (g_program_px.empty()) return;
+    std::vector<std::pair<std::uint32_t, ProgramPixels>> all(g_program_px.begin(), g_program_px.end());
+    std::sort(all.begin(), all.end(), [](const auto &x, const auto &y) { return x.second.px > y.second.px; });
+    double total = 0;
+    for (const auto &e : all) total += e.second.px;
+    std::string line;
+    char one[200];
+    for (std::size_t i = 0; i < all.size() && i < 8; ++i) {
+        const std::uint32_t k = all[i].first;
+        std::snprintf(one, sizeof one, "; bits %08X (palette %u remap %u fetch %u maskbits %u date %u): %.1f Mpx in %llu passes", k, k & kPalette ? 1u : 0u,
+                      k & kRemap ? 1u : 0u, k & kFetch ? 1u : 0u, k & kMaskBits ? 1u : 0u, (k >> kDateShift) & 3u, all[i].second.px / 1e6,
+                      static_cast<unsigned long long>(all[i].second.passes));
+        line += one;
+    }
+    std::fprintf(stderr, "[hw] pixels shaded by program since last: %.1f Mpx in all%s\n", total / 1e6, line.c_str());
+    g_program_px.clear();
+}
+}  // namespace
+
 void stats() {
     if (!g_wanted) return;
     gpu_time::report();
+    report_program_pixels();
     // Since the last stats line: draw includes texture decodes, copies and the uploads and
     // downloads a draw needs; download includes its GPU wait.
     const Times &a = g_us, &b = g_us_shown;
