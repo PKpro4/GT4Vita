@@ -1,3 +1,4 @@
+#include <array>
 #include "gs.hpp"
 
 #include "gif.hpp"
@@ -437,6 +438,22 @@ void load_clut(std::uint64_t tex0) {
             end = std::min((cbp + blocks) * 256u, kMemorySize);
         }
         hw::before_read(first, end, hw::kReadClut);
+    }
+    if (eight && !csm && (cpsm == PSMCT32 || cpsm == PSMCT24)) {
+        // The common case (most of a race's CLUT loads): 256 32-bit entries in CSM1 order, at
+        // fixed byte offsets from cbp (addresses add up: page_address is bp * 256 + ...).
+        static const std::array<std::uint32_t, 256> kAt = [] {
+            std::array<std::uint32_t, 256> at{};
+            for (std::uint32_t i = 0; i < 256; ++i) {
+                const std::uint32_t j = (i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
+                at[i] = g_off32[j >> 4][j & 15u];
+            }
+            return at;
+        }();
+        const std::uint32_t base = cbp * 256u, mask = cpsm == PSMCT24 ? 0xFFFFFFu : ~0u;
+        for (std::uint32_t i = 0; i < 256; ++i) g_state.clut[i] = get<std::uint32_t>(base + kAt[i]) & mask;
+        capture::clut(tex0);
+        return;
     }
     for (std::uint32_t i = 0; i < entries; ++i) {
         std::uint32_t x, y;
