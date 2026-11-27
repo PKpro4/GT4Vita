@@ -2173,3 +2173,9 @@ Changes (each switchable from options.txt):
   Next for track B: build the linux32 objects with this layout too (needs the same patch on an
   i386/x86-64 GCC) or go straight to the Vita link, and the pointer relocation (the Vita refused the
   PS2 address range in test 44).
+- **Cyan striped frame at the race start (tests 47, 48), lead only:** in that stretch of the test 48 log
+  the only "not exact" draws are ~280 FBW 0 page-by-page draws that write the frame's alpha only
+  (fbmsk 00FFFFFF, PSMT8 texture tbp 14852, 64 x 32 / 56 x 32 / 8 x 32 boxes), which into_page moves
+  into the target holding each page; it picked the 1024-wide bp 0 bw 16 view, not the 640 x 448 frame.
+  The glitch is on the same 64 x 32 page grid and looks like a destination-alpha crossfade with wrong
+  alpha. Needs a PS2_TRACE_FRAME trace of the transition frames to confirm.
