@@ -1,0 +1,78 @@
+--- a/gcc/cp/class.cc	2026-11-27 15:05:02.811096092 -0100
++++ b/gcc/cp/class.cc	2026-11-27 15:05:02.871520136 -0100
+@@ -2150,6 +2150,23 @@
+    other base in the hierarchy.  Determines CLASSTYPE_PRIMARY_BASE for
+    T.  */
+ 
++/* GT4Vita: GCC_PS2_VPTR=1 lays classes out as ee-gcc 2.96 (PS2) did: the vtable
++   pointer comes after the data members of the class that introduces it, and only the
++   first direct base can share its vtable pointer (it is at offset 0 there too).
++   Classes declared in system headers keep the Itanium layout.  */
++
++static bool
++ps2_layout_p (tree t)
++{
++  static int on = -1;
++  if (on < 0)
++    on = getenv ("GCC_PS2_VPTR") != NULL;
++  if (!on)
++    return false;
++  tree decl = TYPE_MAIN_DECL (t);
++  return !decl || !in_system_header_at (DECL_SOURCE_LOCATION (decl));
++}
++
+ static void
+ determine_primary_bases (tree t)
+ {
+@@ -2214,6 +2231,12 @@
+ 
+       if (TYPE_CONTAINS_VPTR_P (basetype) && !BINFO_VIRTUAL_P (base_binfo))
+ 	{
++	  if (i > 0 && ps2_layout_p (t))
++	    {
++	      warning (0, "PS2 layout: %qT gets its own vtable pointer; ee-gcc 2.96 "
++		       "shared the one of its base %qT", t, basetype);
++	      break;
++	    }
+ 	  primary = base_binfo;
+ 	  goto found;
+ 	}
+@@ -6999,8 +7022,10 @@
+   /* Create a pointer to our virtual function table.  */
+   vptr = create_vtable_ptr (t, virtuals_p);
+ 
+-  /* The vptr is always the first thing in the class.  */
+-  if (vptr)
++  /* The vptr is always the first thing in the class (GT4Vita: or after its data
++     members, see ps2_layout_p).  */
++  bool ps2_vptr = vptr && ps2_layout_p (t);
++  if (vptr && !ps2_vptr)
+     {
+       DECL_CHAIN (vptr) = TYPE_FIELDS (t);
+       TYPE_FIELDS (t) = vptr;
+@@ -7217,6 +7242,25 @@
+       last_field_was_bitfield = DECL_C_BIT_FIELD (field);
+     }
+ 
++  /* GT4Vita: the PS2 vtable pointer goes after the data members.  */
++  if (ps2_vptr)
++    {
++      if (CLASSTYPE_VBASECLASSES (t))
++	warning (0, "PS2 layout: %qT has virtual bases (layout not checked "
++		 "against ee-gcc 2.96)", t);
++      tree *last = &TYPE_FIELDS (t);
++      while (*last)
++	last = &DECL_CHAIN (*last);
++      *last = vptr;
++      DECL_CHAIN (vptr) = NULL_TREE;
++      if (!integer_zerop (rli->bitpos))
++	{
++	  rli->bitpos = round_up_loc (input_location, rli->bitpos, BITS_PER_UNIT);
++	  normalize_rli (rli);
++	}
++      place_field (rli, vptr);
++    }
++
+   if (!integer_zerop (rli->bitpos))
+     {
+       /* Make sure that we are on a byte boundary so that the size of
