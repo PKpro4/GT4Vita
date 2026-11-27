@@ -2161,3 +2161,15 @@ Changes (each switchable from options.txt):
   first direct base may be the primary base. Classes from system headers keep the Itanium layout.
   It warns ("PS2 layout: ...") for the two cases that still differ from ee-gcc: a polymorphic base
   that is not the first base, and virtual bases.
+- **Checked over the whole game (2026-11-27):** the 1,495 sources of the waimate fork that use
+  `virtual`, compiled for the Vita with the patched cc1plus (`native/arm-compile/build_vita2.py`,
+  `GCC_PS2_VPTR=1 GCC_PS2_VPTR_REPORT=1`, `-fsyntax-only`): 1,491 compile (the same 4 failures as
+  before the patch), and the only classes the patch cannot give the ee-gcc layout are `istream` and
+  `ostream` of the game's own old iostream library (virtual bases; 49 files of src/libstream). No
+  game class has a polymorphic base after a non-polymorphic one. The probe classes give the same
+  sizes, vptr stores in constructors and virtual-call loads as ee-gcc. Matching by class name against
+  the retail constructors (`native/tools/retail_vptr.py`, 477 classes; 274 store the vptr at 4, 42
+  at 0) only works for 17 classes, because the decomp's local classes have generic names (Obj, Base).
+  Next for track B: build the linux32 objects with this layout too (needs the same patch on an
+  i386/x86-64 GCC) or go straight to the Vita link, and the pointer relocation (the Vita refused the
+  PS2 address range in test 44).

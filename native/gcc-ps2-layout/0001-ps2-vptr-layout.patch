@@ -1,5 +1,5 @@
 --- a/gcc/cp/class.cc	2026-11-27 15:05:02.811096092 -0100
-+++ b/gcc/cp/class.cc	2026-11-27 15:40:46.593790741 -0100
++++ b/gcc/cp/class.cc	2026-11-27 16:09:00.139863235 -0100
 @@ -2150,6 +2150,23 @@
     other base in the hierarchy.  Determines CLASSTYPE_PRIMARY_BASE for
     T.  */
@@ -24,7 +24,7 @@
  static void
  determine_primary_bases (tree t)
  {
-@@ -2214,6 +2231,12 @@
+@@ -2214,6 +2231,16 @@
  
        if (TYPE_CONTAINS_VPTR_P (basetype) && !BINFO_VIRTUAL_P (base_binfo))
  	{
@@ -32,12 +32,16 @@
 +	    {
 +	      warning (0, "PS2 layout: %qT gets its own vtable pointer; ee-gcc 2.96 "
 +		       "shared the one of its base %qT", t, basetype);
++	      if (getenv ("GCC_PS2_VPTR_REPORT"))
++		fprintf (stderr, "PS2 vptr differs: %s has its own (ee-gcc shares base %s's)\n",
++			 type_as_string (t, TFF_PLAIN_IDENTIFIER),
++			 type_as_string (basetype, TFF_PLAIN_IDENTIFIER));
 +	      break;
 +	    }
  	  primary = base_binfo;
  	  goto found;
  	}
-@@ -6999,8 +7022,10 @@
+@@ -6999,8 +7026,10 @@
    /* Create a pointer to our virtual function table.  */
    vptr = create_vtable_ptr (t, virtuals_p);
  
@@ -50,7 +54,7 @@
      {
        DECL_CHAIN (vptr) = TYPE_FIELDS (t);
        TYPE_FIELDS (t) = vptr;
-@@ -7217,6 +7242,30 @@
+@@ -7217,6 +7246,35 @@
        last_field_was_bitfield = DECL_C_BIT_FIELD (field);
      }
  
@@ -58,8 +62,13 @@
 +  if (ps2_vptr)
 +    {
 +      if (CLASSTYPE_VBASECLASSES (t))
-+	warning (0, "PS2 layout: %qT has virtual bases (layout not checked "
-+		 "against ee-gcc 2.96)", t);
++	{
++	  warning (0, "PS2 layout: %qT has virtual bases (layout not checked "
++		   "against ee-gcc 2.96)", t);
++	  if (getenv ("GCC_PS2_VPTR_REPORT"))
++	    fprintf (stderr, "PS2 vptr differs: %s has virtual bases\n",
++		     type_as_string (t, TFF_PLAIN_IDENTIFIER));
++	}
 +      tree *last = &TYPE_FIELDS (t);
 +      while (*last)
 +	last = &DECL_CHAIN (*last);
