@@ -1,0 +1,132 @@
+# GT4Vita: what we know, piece by piece (2026-11-27)
+
+One place for the facts that decide the next steps. Sources: docs/PORT_NOTES.md, docs/PLAN.md,
+docs/RENDERER_MAP.md, upstream/gt4-decomp/knowledge/*, the vitaGL source (upstream/vitaGL, our
+patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-hardfp).
+
+## 1. The game (CORE.GT4, NTSC-U SCUS-97328 v1.01)
+
+- Loads at 0x100000, entry 0x100008; code to 0x617A14, .data/.bss 0x617A80-0x6D5DFC.
+- Shape: a thin C++ engine under a large **Adhoc script** program. Menus, game modes, garage,
+  shop and race set-up are bytecode (`.adc`) run by the VM at 0x2EA548-0x32F028; the **race is
+  native** (RaceBase and its modes, 0x32F028-0x44D40F). So the menus spend their time in the
+  interpreter plus the UI tree (mWidget faces), and the race in dynamics + drawing.
+- Main: func_00107F08. The frame's display list is built in memory and kicked **once a frame**
+  by func_004ABA50 (from func_004A11F8); the ~40 GIF transfers per frame are chained from inside
+  that list (RENDERER_MAP.md). The render back end is unit_00494578 (0x494578-0x54DBB8);
+  only 89 of its 3,641 functions touch DMA/VIF/GIF/GS registers (the kick layer).
+- Shared GS packet helper 0x49E5F8 -> register writer 0x4AB350 (dirty bits +0x1D8, enabled mask
+  +0x1E8, cursor +0x1F8).
+- Physics core (0x34E9A0-0x363B10, 0x364818-0x4074F0, 0x415E90-0x426600) has no RTTI, is float
+  only and only ~5% matched. Race hot EE function: GT4Course::RunwayData::checkHit 0x3E5FD8.
+- Scratchpad base 0x70002000 is used directly in many functions (also a porting hazard).
+- Menu hot spots on the Vita are VIF/DMA interrupt handlers and kicks (004ABA50, 004AB548,
+  004AB668) and an mpeg wait loop (00563F30), not game logic.
+- A race frame (PC replay): ~290 passes, 239 GL batches, 7,450 primitives; 192 of 291 passes
+  read an 8-bit CLUT texture; ~6 downloads, ~5 uploads.
+
+## 2. The decompilation (upstream/gt4-decomp, MIT; fork gt4-decomp-waimate, MIT)
+
+- 30,354 function sources; matches ~98% of functions (89.6% of code bytes). Full build
+  (tools/build.py) links every function at its PS2 address and compares with the original.
+- **Works on this PC now** (2026-11-27): orig/ hashes checked (CORE.GT4.elf ca47e116...),
+  compilers in ~/.local/share/gt4 (ee-gcc 2.96 profiles via tools/install_compilers.py),
+  splat 0.50.1 + rabbitizer in ~/.local/share/gt4/venv, MIPS binutils without root in
+  ~/tools/mipsbin/bin (Debian .debs unpacked; wrappers set LD_LIBRARY_PATH). Run with
+  `PATH=~/tools/mipsbin/bin:$PATH ~/.local/share/gt4/venv/bin/python tools/build.py --jobs N`.
+  Its work dir ~/.local/share/gt4/full keeps link.ld and objects for re-links.
+- Knowledge files worth reading first: knowledge/architecture.md (subsystem map),
+  classes.md, script-engine.md, runtime-types.md, ee-gcc-2.96.md (compiler behaviour).
+  gt4.md is mostly rules for byte-matching (not needed for porting).
+- ee-gcc 2.96 C++ ABI: vptr after all data members of the class that introduces virtuals;
+  bases in declaration order; a later polymorphic base shares its vptr; vtable entries are
+  8 bytes {s16 delta, s16 index, u32 fn}, first entry typeinfo; one slot per virtual dtor.
+  1,726 files use hand-written VEntry dispatch on that layout.
+- Matching sources often declare fewer arguments than the code passes in registers (fine on
+  MIPS, wrong on ARM/x86): native/tools/arity.py + arity_fix.py fix copies.
+- waimate's Windows port: keeps PS2 addresses as host addresses (reserves 0x00100000-0x02000000),
+  jmp thunks at every PS2 function address, kernel.c (threads one at a time, 60 Hz vblank).
+
+## 3. Track A (the running port)
+
+- Recompiled EE code + our runtime; GS emulated by the vitaGL renderer hw.cpp. Three busy threads:
+  EE (emulation), VU1, render. Race is **render-thread / GPU bound** (EE ~75% idle waiting);
+  menus are EE bound (interpreter + synchronous DMA/VIF).
+- Speeds (tests 39-48): menus 7-28 fps, showroom ~1-2, race 1.3-2.7.
+- Render thread per 30 s in the race (test 48): draw 15 s, upload 7.3 s, GPU wait 8.8 s,
+  download 2.5 s. ~800 framebuffer switches per 30 s (~18 per race frame, 2.7 Mpx of targets),
+  each "costing" 20-35 ms: the CPU is waiting for a GPU that is at 100%; the switch is just
+  where the wait shows. Test 41: depth was not the cause.
+- Fixed so far: DATE copies, CPU-write read-backs, depth load/store, PSMT4/8 in-place reads,
+  staging-texture uploads (no glFinish), small partial writes, CLUT fast path, VFP floats.
+- Test 49 (on the card / being built): race-relative benchmark (`PS2_BENCH_RACE=1`) that
+  compares flat shader vs normal vs no draws, and (rebuild pending) the GPU time per target.
+
+## 4. Track B (native build)
+
+- Status: linux32 build runs static init + ADHOC init; patched GCC (native/gcc-ps2-layout,
+  `GCC_PS2_VPTR=1`) gives ee-gcc's vptr layout; 1,491 of 1,495 virtual sources compile for ARM;
+  only istream/ostream (virtual bases, 49 libstream files) differ.
+- The Vita refuses the PS2 address range (test 44, kuKernelMemReserve 0x80024804), so game
+  pointers must be relocated. Plan: link the decomp's PS2 build with relocations kept
+  (native/tools/pointer_map.py, `ld -q`) and/or at two bases and diff; ~430 raw words + ~1,213
+  confident integer pointers + ~990 ambiguous to settle.
+- Still fixed-address in the port: hardware pages (scratchpad 0x70000000, EE/GS regs
+  0x1000xxxx-0x1200xxxx, VU mem 0x11000000) and DMA address maths in ~110 files; 291 asm
+  functions (197 kernel-call stubs); 1,222 PS2 functions without host C (hybrid: call our
+  recompiler's output for them).
+- The renderer is the bulk: replace the kick layer / parse the one per-frame display list
+  natively (RENDERER_MAP.md), which is also what track A phase 2 needs.
+
+## 5. vitaGL (Rinnegatamante, LGPL-3.0; our build e1473ff + 5 patches, tools/build_vitagl.sh)
+
+- A GL framebuffer "name" is the vitaGL framebuffer pointer (glGetIntegerv returns it).
+- Every draw goes through scene_reset(): if the bound framebuffer changed it ends the scene
+  (scene_end: `query_fence.value++`, sceGxmEndScene with query_fence as the fragment
+  notification) and begins a new one on the new target. All scene ends use query_fence, so its
+  memory word (sceGxmGetNotificationRegion) is a GPU-written "scenes finished" counter.
+  hw.cpp now reads it (tools/vitagl-scene-hook.patch, `vgl_scene_hook`) to time scenes.
+- BeginScene is called with validRegion NULL and no sync objects for FBOs; the colour surface
+  covers the whole texture. sceGxmColorSurfaceSetClip / a valid region would limit tiles, but
+  the measured switches are small targets, so this is not the brake.
+- Vertex/index data per draw: a 32 MB circular pool split per display buffer
+  (vgl_reserve_data_pool); when it runs out it falls back to a mapped alloc + deferred free.
+- Texture re-specification defers the old storage's free (mark_as_dirty), so glTexImage2D into
+  a staging texture is safe without a wait.
+- Init: vglInitExtended(0, 960, 544, 64 MB, no MSAA); parameter buffer = GXM default 16 MB;
+  ring buffers GXM defaults (VDM 128 KB, vertex 2 MB, fragment 512 KB, fragment USSE 16 KB).
+  If the parameter buffer overflows, GXM renders the scene in parts (partial render), which
+  is slow; there is no retail way to see it (Razor needs the devkit module
+  ur0:data/librazorcapture_es4.suprx), so a bigger buffer (vglSetParamBufferSize before init)
+  is the cheap experiment.
+- Built with STORE_DEPTH_STENCIL=1, HAVE_SHADER_CACHE=1 (ux0:data/shader_cache/GT4V00001),
+  LOG_ERRORS=1. Our patches: link guard, __nativecolor regformat, glFinish ends the scene
+  (as upstream 74c5a4a), per-framebuffer depth off, scene hook.
+- Shaders: GLSL translated and compiled at link time on the Vita (~0.5 s each), then cached.
+  hw.cpp builds one program per state-bit combination (kTex..kAlphaIdx), so no uber-shader.
+
+## 6. VitaSDK / the hardware
+
+- 4 ARM Cortex-A9 cores (apps get 3 fully), SGX543MP4+ GPU. Clocks set at start
+  (host/vita.cpp): ARM 444 (500 reported with PSVshell), bus 222, GPU 222, crossbar 166:
+  already the maximum the API allows.
+- Free at start (test 44): user 145 MB, CDRAM 112 MB, phycont 26 MB.
+- Threads: sceKernelCreateThread priority 64 (highest) .. 191 (lowest); sceKernelDelayThread
+  in microseconds. ARM FPSCR can do the PS2's round-to-zero + flush-to-zero (fpu.hpp).
+- kubridge is installed; it cannot reserve 0x00100000+ (or 0x01000000, 0x10000000).
+- vita-elf-create needs room for SCE data at the end of segment 0 (64 KB page link + 8 KB pad).
+
+## 7. Tricks found, ranked (what to try next)
+
+1. **Measure the GPU per target first** (done in code, test 49+): the GPU time line says
+   which targets the GPU spends its time on, from the GPU's own completion writes.
+2. **Palette textures converted on the GPU once**: 2/3 of race passes do a palette lookup in
+   the shader (bilinear = 4 index reads + 4 palette reads, dependent reads that the SGX does
+   slowly). Rendering each (texture, CLUT) pair once into an RGBA texture and sampling that with
+   hardware filtering turns most draws into one plain texture read. Worth it only where the pair
+   is reused across frames (track/car textures); needs reuse counts from a test.
+3. **Bigger parameter buffer** (e.g. 32 MB, vglSetParamBufferSize) against partial renders in
+   scenes with many draws; costs memory we have (CDRAM 112 MB free).
+4. **Fewer scenes**: effect-buffer ping-pong (bp 12576/11936 <-> 12224/9984) is a scene per hop;
+   a native post-effect chain (PLAN.md phase 2) does it in a few passes.
+5. Track B pointer map from the decomp's own relocations (pointer_map.py, after build.py).
