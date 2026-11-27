@@ -226,3 +226,16 @@ Screen grab: `func_002160F8` (`mRenderContextPS2` virtual 49, UI) first fills th
 with 0x80 (write mask 0xFF000000, `func_004A3078(0x80ffffff)`), then copies RGB of both display
 buffers into a capture view with sprites (`func_004A6788`). Lead for the striped race-start frame
 (tests 47 and 48): the alpha-only draws there (fbmsk 00FFFFFF) have this shape.
+
+`render_world` (when the work buffer is the output's size, the usual case):
+1. the world is drawn into a work buffer `b` taken from the double buffer at `D_00618588`
+   (`func_0033EAB8`, `func_0033E828`, `func_0033F1C8`, `func_0033F2E8`);
+2. if the race object's virtual at +0x460 says so, `func_0033E6E0` draws a textured layer through
+   a 640 x 224 copy (`func_00399550` plain or `func_00399998` blended), scaled with aspect 4:3 and
+   placed at camera values (+0x68 x 1000, +0x58). Meaning not confirmed (glare or defocus);
+3. `func_00105AD8(out, b)`: a full-screen sprite copy of `b` into the output buffer (bilinear,
+   0.5-pixel offsets). One full-screen copy every frame that a native renderer can drop by drawing
+   into the output directly.
+Otherwise (`func_0033E520` path), the same with a 0x31-mode temporary buffer.
+The `func_00105xxx` family (`GSBuffer`) allocates, locks and releases these VRAM buffers
+(`func_00105280(buf, 2)` releases).
