@@ -155,3 +155,14 @@ GT4 has 86 VU1 program entries (72 microcode images). Plan, in order:
 3. Later (track B renderer): the transform/lighting maths in GXM vertex shaders.
 Also allowed by the owner: fewer effects / shorter draw distance (less geometry for VU1); the
 pass skips need natives (render_reflection 0x003411D0, projection shadow, back mirror).
+
+## After test 50 (2026-11-27 night): what the owner's overnight run did and what is next
+
+- Done: NEON VU1 maths (test 50, race 1.46 -> 2.3-3.4 fps), cheaper VU1 code (test 51), flip cycle 2 in
+  menus, dispatch shift, IOP inline RAM access (tests 52-53), IOP sampling lines, options_fast_race.txt.
+- Menus at a stable 30 fps need about 3.5x less cost per turn (115 ms -> 33 ms). docs/STUDY_MENUS.md
+  lists what is left: GS read-back stalls 15%, inflate 10-14%, IOP 15% (find the busy thread first),
+  RAM base in a register 6-10% (invasive), libstream locks 1-3%, movie partial decode 15-25% (movie
+  windows). None of them alone gets there.
+- Next test: read the IOP lines of test 52/53 (which thread, which PC, which library calls) and decide
+  between a native for that loop and not loading modules the game never uses.
