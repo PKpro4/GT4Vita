@@ -177,6 +177,9 @@ if(PS2_GENERATED)
                        pthread_cond_broadcast pthread_cond_destroy)
             target_link_options(ps2run PRIVATE "LINKER:--undefined=${symbol}")
         endforeach()
+        # vita-elf-create puts its export tables (about 4 KB) after the code: with 4 KB pages
+        # the gap before the data segment can be smaller than that (test 49, 3180 bytes).
+        target_link_options(ps2run PRIVATE "LINKER:-z,max-page-size=0x10000" "LINKER:-z,common-page-size=0x10000")
         if(PS2_HW_VITA)
             target_compile_definitions(ps2run PRIVATE PS2_HW)
         endif()

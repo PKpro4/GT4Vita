@@ -51,9 +51,11 @@ struct Timed {  // platform::clock_us: steady_clock is a slow system call on the
     ~Timed() { into += platform::clock_us() - start; }
 };
 
+void trace(const char *fmt, ...);
 bool g_gpu_busy = false;
 void gpu_wait() {
     if (!g_gpu_busy) return;
+    trace("  GPU wait");
     const Timed timed(g_us.wait, "GPU wait");
     g_gpu_busy = false;
 #ifdef __vita__
@@ -83,6 +85,7 @@ struct Counters {
     std::uint64_t filter_blocks, filter_dropped, filter_abandoned, filter_batches;  // race colour filter: blocks drawn as one lookup, GS sprites left out, blocks given up, GL draws
     std::uint64_t filter_cluts;  // race colour filter: strip CLUT loads not done (filter_skips_clut)
     std::uint64_t zswap, alpha_index;  // draws sampling a target in place: Z/colour swapped, PSMT8H alpha indices
+    std::uint64_t gpu_uploads;  // uploads drawn from a staging texture (upload)
     std::uint64_t depth_on, fb_switches, fb_switch_px;  // lends that turned depth on; draws into another framebuffer than the last, and its pixels
 } g_count{};
 
@@ -1385,6 +1388,55 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     ++bc.n;
     bc.px += static_cast<std::uint64_t>(x1 - x0) * (y1 - y0);
     const std::uint32_t w = x1 - x0;
+    // A target that has its framebuffer gets the pixels by a draw from a staging texture: no
+    // GPU wait (test 49; on the Vita each wait cost about 5 ms, 30 a race frame). vitaGL frees a
+    // re-specified texture only once the GPU is done with it. PS2_UPLOAD_WAIT=1: the old way.
+    static const bool wait_upload = std::getenv("PS2_UPLOAD_WAIT") != nullptr;
+    if (!wait_upload && t.slot >= 0 && g_slots[t.slot].owner == &t) {
+        static GLuint staging = 0;
+        if (!staging) glGenTextures(1, &staging);
+        g_pixels.resize(static_cast<std::size_t>(w) * (y1 - y0));
+        std::uint32_t *row = g_pixels.data();
+        for (std::uint32_t y = y0; y < y1; ++y, row += w) {
+            read_row(t.psm, t.bp, t.bw, x0, y, w, row);
+            if (is16(t.psm))
+                for (std::uint32_t x = 0; x < w; ++x) row[x] = to_gl(t.psm, row[x]);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, staging);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+        texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+        const GLuint fbo = g_slots[t.slot].fbo;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        if (fbo != g_last_fbo) {
+            g_last_fbo = fbo;
+            ++g_count.fb_switches;
+            g_count.fb_switch_px += static_cast<std::uint64_t>(t.w) * t.ah;
+            trace("  framebuffer switch to bp %u bw %u psm %02X h %u (upload)", t.bp, t.bw, t.psm, t.h);
+        }
+        const float tw = static_cast<float>(t.w), th = static_cast<float>(t.ah);
+        const float ax = static_cast<float>(x0) / tw * 2 - 1, bx = static_cast<float>(x1) / tw * 2 - 1;
+        const float ay = static_cast<float>(y0) / th * 2 - 1, by = static_cast<float>(y1) / th * 2 - 1;
+        const float quad[16] = {ax, ay, 0, 0, bx, ay, 1, 0, ax, by, 0, 1, bx, by, 1, 1};
+        glViewport(0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glUseProgram(g_copy);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quad);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, quad + 2);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glDisableVertexAttribArray(2);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        g_gpu_busy = true;
+        ++g_count.gpu_uploads;
+        ++g_count.uploads;
+        g_count.upload_px += static_cast<std::uint64_t>(w) * (y1 - y0);
+        read_copy_drawn(&t, static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1));
+        return;
+    }
     glBindTexture(GL_TEXTURE_2D, t.tex);
 #ifdef __vita__
     // Straight into the texture memory: vitaGL's glTexSubImage2D moves a recently sampled
@@ -2832,6 +2884,7 @@ void run(Batch &b) {
         g_last_fbo = fbo;
         ++g_count.fb_switches;
         g_count.fb_switch_px += static_cast<std::uint64_t>(t->w) * t->ah;
+        trace("  framebuffer switch to bp %u bw %u psm %02X h %u", t->bp, t->bw, t->psm, t->h);
     }
     glViewport(0, 0, static_cast<GLsizei>(t->w), static_cast<GLsizei>(t->ah));
     for (const Pass &p : passes)
@@ -3178,6 +3231,9 @@ void filter_emit(const Setup &strip) {
     ++g_count.filter_blocks;
 }
 
+std::uint64_t g_frames = 0;     // frames shown (frame_shown)
+std::uint64_t g_race_from = 0;  // g_frames + 1 when the race colour filter first drew, 0 before
+
 // True when the draw belongs to the race colour filter and has been taken care of.
 bool filter_draw(const State &st, const Vertex *v) {
     if (!filter_shaped(st, g_setup)) return false;
@@ -3198,6 +3254,7 @@ bool filter_draw(const State &st, const Vertex *v) {
                 if ((read_pixel(PSMT8, s.fbp + kStripIndices, 1, x, y) & 255u) != want[y * 8 + x]) return false;
         g_filter.temp = s.fbp;
         g_filter.page = s.tbp;
+        if (!g_race_from) g_race_from = g_frames + 1;  // PS2_BENCH_RACE counts from here
         std::memcpy(g_filter.lut, g_state.clut, sizeof g_filter.lut);
     }
     ++g_count.filter_dropped;
@@ -3763,8 +3820,7 @@ struct BenchStep {
 };
 std::vector<BenchStep> g_bench;
 std::size_t g_bench_next = 0;
-std::uint64_t g_frames = 0;
-bool g_bench_read = false;
+bool g_bench_read = false, g_bench_race = false;
 
 void bench_apply(const std::string &what) {
     for (std::size_t i = 0; i < what.size();) {
@@ -3787,8 +3843,18 @@ void frame_shown() {
     g_deleted_at = (g_deleted_at + 1) % kDeletedFrames;
     g_deleted[g_deleted_at] = 0;
     ++g_frames;
+    trace("frame %llu shown", static_cast<unsigned long long>(g_frames));
+    // PS2_TRACE_FRAME=N (frames from the race start with PS2_BENCH_RACE): the GS events of the next two frames go to the log.
+    static const char *const trace_frame = std::getenv("PS2_TRACE_FRAME");
+    if (trace_frame && !g_trace_left && (!std::getenv("PS2_BENCH_RACE") || g_race_from) &&
+        g_frames == (std::getenv("PS2_BENCH_RACE") ? g_race_from : 0) + std::strtoull(trace_frame, nullptr, 10)) {
+        g_traced = false;
+        start_trace("frame", g_frames);
+        g_trace_left = 20000;
+    }
     if (!g_bench_read) {
         g_bench_read = true;
+        g_bench_race = std::getenv("PS2_BENCH_RACE") != nullptr;
         if (std::getenv("PS2_GL_FLAT")) g_flat = true;
         if (std::getenv("PS2_SKIP_ALL")) g_skip_all = true;
         if (std::getenv("PS2_NO_REMAP4")) g_no_remap4 = true;
@@ -3805,10 +3871,12 @@ void frame_shown() {
             }
         }
     }
-    while (g_bench_next < g_bench.size() && g_frames >= g_bench[g_bench_next].frame) {
+    // PS2_BENCH_RACE=1: the step frames count from the first race colour filter draw (the race on screen), not from boot.
+    const std::uint64_t base = g_bench_race ? g_race_from : 0;
+    while ((!g_bench_race || g_race_from) && g_bench_next < g_bench.size() && g_frames >= base + g_bench[g_bench_next].frame) {
         bench_apply(g_bench[g_bench_next].what);
-        std::fprintf(stderr, "[bench] frame %llu (clock %llu ms): %s (now flat %d, all %d, skip %zu bases)\n", static_cast<unsigned long long>(g_frames),
-                     static_cast<unsigned long long>(platform::clock_us() / 1000), g_bench[g_bench_next].what.c_str(), g_flat ? 1 : 0, g_skip_all ? 1 : 0, g_skip.size());
+        std::fprintf(stderr, "[bench] frame %llu (clock %llu ms): %s (now flat %d, all %d, skip %llu bases)\n", static_cast<unsigned long long>(g_frames),
+                     static_cast<unsigned long long>(platform::clock_us() / 1000), g_bench[g_bench_next].what.c_str(), g_flat ? 1 : 0, g_skip_all ? 1 : 0, static_cast<unsigned long long>(g_skip.size()));
         ++g_bench_next;
     }
 }
@@ -3870,7 +3938,8 @@ void stats() {
         up += part;
         g_up_shown[i] = n;
     }
-    if (!up.empty()) std::fprintf(stderr, "[hw] uploads since last: %s\n", up.c_str());
+    if (!up.empty()) std::fprintf(stderr, "[hw] uploads since last: %s; of all uploads drawn from a staging texture (no GPU wait): %llu\n", up.c_str(),
+                                  static_cast<unsigned long long>(g_count.gpu_uploads));
     if (!g_up_by.empty()) {
         std::vector<std::pair<std::string, WhyCount>> v(g_up_by.begin(), g_up_by.end());
         std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.n > b.second.n; });
