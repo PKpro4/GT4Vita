@@ -143,3 +143,13 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
   splitting in the profiler before guessing.
 - Remaining menu levers: the movie (decode cost is real; a whole-picture native or a lower
   decode rate), the IOP (15%), the interpreter (0x2EA548-0x32F028 shows only ~1-3% per spot).
+
+## 9. The IOP in the menus (test 48: 15% of the emulation thread)
+
+- 22 modules are loaded, including the whole network stack (INET, NETCNF, INETCTL, DEV9,
+  RTINETB) and USB (USBD, PDIUSB, USTORAGE), which the port never uses.
+- Hot spans: 0x000C9100 / 0x000C8F00 (2.4% + 2.1%) are in LIBPDI (Polyphony's IOP library,
+  0x0C7100-0x0C9A60), 0x00001000 is the IOP kernel area, 0x0004C800 SIO2D (pad/card polling),
+  0x00024C00 MCMAN. Test 40 showed these are where IOP threads wait; the cost is our host work
+  around them. Candidate: not starting the network/USB modules (or answering their RPCs from
+  the HLE) if they wake up periodically; needs a check that the game does not wait for them.
