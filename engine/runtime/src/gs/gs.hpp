@@ -66,6 +66,7 @@ bool interlaced_odd_field();
 
 std::uint32_t address32(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
 std::uint32_t address8(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
+std::uint32_t address4(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
 std::uint32_t pixel_address(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);  // of a PSMT8 texel
 std::uint32_t read_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
 void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t value);

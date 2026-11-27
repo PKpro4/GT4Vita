@@ -2094,3 +2094,12 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   Not changed tonight: every one of these paths was tuned in tests 36-41 and a change cannot be checked on the Vita now.
   Next candidates, in order: (1) PSMT4 in-place read at a sub-page offset (kills ~2,600 downloads per 300 frames),
   (2) the page-243 CLUT downloads (13,270), (3) CPU-write patches into small targets by a sub-upload instead of a read-back.
+
+- **PSMT4 textures read in place from a 32-bit target (2026-11-27, for test 47):** a PSMT4 texture whose pages lie inside
+  a PSMCT32 target is no longer downloaded and decoded: the shader (`pal_index`, `u_rp.w = 1`) finds each texel's nibble
+  with a 128 x 160 table (`make_remap4_table`: texel -> word/byte/nibble of its 8 KB page, and word -> pixel of a CT32
+  page), adding the texture's block offset, so any sub-page start works (the PSMT8 path needed page alignment).
+  PC race replay (0-5300 frames, same presses): texture downloads 4,623 -> 2,797 (26.8 s -> 9.6 s), but CLUT loads now
+  read the same target back themselves: CLUT downloads 24 -> 2,492 (0.08 s -> 5.4 s); render thread download time
+  39.9 s -> about 27 s. All 17 saved frames (every 300) are pixel-identical to the run without it.
+  `PS2_NO_REMAP4=1` in options.txt turns it off. Needs the Vita to check that its shader compiler takes the new branch.

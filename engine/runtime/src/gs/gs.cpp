@@ -503,6 +503,12 @@ std::uint32_t address8(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std:
     return wrap(page_address(bp, bw, x, y, 128, 64) + g_off8[y & 63][x & 127]);
 }
 
+// The nibble (byte address * 2, plus 1 for the high nibble) of a PSMT4 texel.
+std::uint32_t address4(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
+    const std::uint32_t n = g_off4[y & 127][x & 127];
+    return wrap(page_address(bp, bw, x, y, 128, 128) + n / 2) * 2 + (n & 1u);
+}
+
 std::uint32_t read_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
     switch (psm) {
     case PSMCT32: return get<std::uint32_t>(page_address(bp, bw, x, y, 64, 32) + g_off32[y & 31][x & 63]);

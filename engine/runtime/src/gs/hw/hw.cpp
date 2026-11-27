@@ -811,6 +811,24 @@ uniform sampler2D u_remap;
 uniform vec4 u_rp;  // the texture's first page in the target, texture pages per row, target pages per row
 // Names avoid the Vita compiler's reserved words (`row` is one).
 float pal_index(vec2 texel) {
+    if (u_rp.w > 0.5) {
+        // PSMT4: u_rp.x is the texture's offset in the target in words, not pages.
+        vec2 rm_g = floor(texel / 128.0);
+        vec4 rm_a = floor(texture2D(u_remap, (texel - rm_g * 128.0) / vec2(128.0, 160.0)) * 255.0 + 0.5);
+        float rm_t = u_rp.x + (rm_g.y * u_rp.y + rm_g.x) * 2048.0 + rm_a.r + rm_a.g * 256.0;
+        float rm_pn = floor(rm_t / 2048.0);
+        float rm_wd = rm_t - rm_pn * 2048.0;
+        float rm_r = floor(rm_wd / 64.0);
+        vec4 rm_xy = floor(texture2D(u_remap, vec2(rm_wd - rm_r * 64.0 + 0.5, 128.5 + rm_r) / vec2(128.0, 160.0)) * 255.0 + 0.5);
+        float rm_ty = floor((rm_pn + 0.5) / u_rp.z);
+        vec2 rm_q = vec2((rm_pn - rm_ty * u_rp.z) * 64.0 + rm_xy.r + 0.5, rm_ty * 32.0 + rm_xy.g + 0.5);
+        vec4 rm_c = floor(texture2D(u_tex, rm_q * u_st.zw) * 255.0 + 0.5);
+        float rm_hi = rm_a.b > 3.5 ? 1.0 : 0.0;
+        float rm_by = rm_a.b - rm_hi * 4.0;
+        float rm_v = rm_by < 0.5 ? rm_c.r : rm_by < 1.5 ? rm_c.g : rm_by < 2.5 ? rm_c.b : rm_c.a;
+        float rm_top = floor(rm_v / 16.0);
+        return rm_hi > 0.5 ? rm_top : rm_v - rm_top * 16.0;
+    }
     vec2 rm_pg = floor(texel / vec2(128.0, 64.0));
     vec4 rm_at = floor(texture2D(u_remap, (texel - rm_pg * vec2(128.0, 64.0)) / vec2(128.0, 64.0)) * 255.0 + 0.5);
     float rm_k = u_rp.x + rm_pg.y * u_rp.y + rm_pg.x;
@@ -1988,10 +2006,10 @@ void apply_written() {
 struct Bound {
     GLuint tex = 0;
     float norm_w = 1, norm_h = 1, off_x = 0, off_y = 0;
-    bool direct = false, rgb24 = false, palette = false, remap = false;
+    bool direct = false, rgb24 = false, palette = false, remap = false, remap4 = false;  // remap4: PSMT4 (make_remap4_table)
     bool zswap = false, alpha_index = false;  // kZSwap, kAlphaIdx (with direct)
     float palette_row = 0;  // u_palrow
-    float rp[3] = {};       // u_rp, for remap
+    float rp[4] = {};       // u_rp, for remap
     GLuint pal_tex = 0;     // the target holding a kept CLUT (kPalTarget), else g_palettes is used
     float pc[4] = {};       // u_pc
 };
@@ -2094,6 +2112,29 @@ void make_remap_table() {
     glBindTexture(GL_TEXTURE_2D, g_remap);
     texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 128, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, table.data());
+}
+
+// For a PSMT4 texture read from a 32-bit target at any block offset: 128 x 160, rows 0-127 give per texel of a
+// PSMT4 page its word in the 8 KB page (r + 256 g) and byte + 4 * nibble (b); rows 128-159, columns 0-63, give per word
+// of a PSMCT32 page its pixel (r, g). The shader adds the texture's offset in the target and walks through both.
+GLuint g_remap4 = 0;
+void make_remap4_table() {
+    if (g_remap4) return;
+    std::vector<std::uint32_t> table(128 * 160, 0);
+    for (std::uint32_t y = 0; y < 128; ++y)
+        for (std::uint32_t x = 0; x < 128; ++x) {
+            const std::uint32_t n = address4(0, 2, x, y) & 16383u, word = n / 8;
+            table[y * 128 + x] = (word & 255u) | (word >> 8) << 8 | (((n / 2) & 3u) | (n & 1u) << 2) << 16 | 0xFF000000u;
+        }
+    for (std::uint32_t y = 0; y < 32; ++y)
+        for (std::uint32_t x = 0; x < 64; ++x) {
+            const std::uint32_t word = (address32(0, 1, x, y) & 8191u) / 4;
+            table[(128 + word / 64) * 128 + word % 64] = x | y << 8 | 0xFF000000u;
+        }
+    glGenTextures(1, &g_remap4);
+    glBindTexture(GL_TEXTURE_2D, g_remap4);
+    texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 128, 160, 0, GL_RGBA, GL_UNSIGNED_BYTE, table.data());
 }
 
 bool indexed(std::uint32_t psm) { return psm == PSMT8 || psm == PSMT8H || psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH; }
@@ -2302,6 +2343,8 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     // Filtered, the shader blends four looked-up texels; region repeat stays on the CPU.
     const bool palette = indexed(s.tpsm) && (!s.bilinear || (s.wms != 3 && s.wmt != 3));
     Target *direct = nullptr, *remap = nullptr;
+    bool remap_four = false;
+    static const bool no_remap4 = std::getenv("PS2_NO_REMAP4") != nullptr;
     // Targets the texture is not sampled from are downloaded only when it is decoded from
     // RAM: sampled in place (direct or remap), GL reads that target alone, so the others'
     // pages are not read. GT4's full-screen passes declare a 1024 x 1024 texture over the
@@ -2333,6 +2376,13 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         if (palette && !remap && s.tpsm == PSMT8 && t.psm == PSMCT32 && s.tbp >= t.bp && (s.tbp - t.bp) % 32 == 0 &&
             span.first >= t.span.first && span.end <= t.span.end) {
             remap = &t;
+            continue;
+        }
+        // PSMT4 likewise, at any block offset (PS2_NO_REMAP4=1 turns it off).
+        if (palette && !remap && s.tpsm == PSMT4 && t.psm == PSMCT32 && s.tbp >= t.bp && span.first >= t.span.first && span.end <= t.span.end &&
+            !no_remap4) {
+            remap = &t;
+            remap_four = true;
             continue;
         }
         // Why GL's pixels could not be sampled where they are, for the stats line.
@@ -2386,9 +2436,11 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     }
     if (remap) {
         Target &t = *remap;
-        make_remap_table();
+        if (remap_four) make_remap4_table();
+        else make_remap_table();
         upload_needed(t);
         out.remap = true;
+        out.remap4 = remap_four;
         out.tex = t.tex;
         out.norm_w = 1.0f / static_cast<float>(t.w);
         out.norm_h = 1.0f / static_cast<float>(t.ah);
@@ -2397,9 +2449,10 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             out.norm_w = 1.0f / static_cast<float>(g_scratch_w[1]);
             out.norm_h = 1.0f / static_cast<float>(g_scratch_h[1]);
         }
-        out.rp[0] = static_cast<float>((s.tbp - t.bp) / 32);
+        out.rp[0] = remap_four ? static_cast<float>((s.tbp - t.bp) * 64) : static_cast<float>((s.tbp - t.bp) / 32);
         out.rp[1] = static_cast<float>(std::max<std::uint32_t>(1, s.tbw / 2));  // pages per row, as page_address counts them
         out.rp[2] = static_cast<float>(t.bw);
+        out.rp[3] = remap_four ? 1.0f : 0.0f;
         use_palette(s, into, out);
         ++g_count.remapped;
         return true;
@@ -2799,7 +2852,7 @@ void run(Batch &b) {
             if (tex.pal_tex) texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
             if (tex.remap) {
                 glActiveTexture(GL_TEXTURE3);
-                glBindTexture(GL_TEXTURE_2D, g_remap);
+                glBindTexture(GL_TEXTURE_2D, tex.remap4 ? g_remap4 : g_remap);
             }
             glActiveTexture(GL_TEXTURE0);
         }
@@ -2850,7 +2903,7 @@ void run(Batch &b) {
             if (tex.pal_tex) glUniform4f(prog->pc, 0, 0, tex.pc[2], tex.pc[3]);
             else if (tex.palette) glUniform1f(prog->palrow, tex.palette_row);
             if (s.lut) glUniform1f(prog->palrow, lut_row);
-            if (tex.remap) glUniform4f(prog->rp, tex.rp[0], tex.rp[1], tex.rp[2], 0);
+            if (tex.remap) glUniform4f(prog->rp, tex.rp[0], tex.rp[1], tex.rp[2], tex.rp[3]);
             glUniform4f(prog->st, st_x, st_y, tex.norm_w, tex.norm_h);
             glUniform4f(prog->off, tex.off_x, tex.off_y, tw, th);
             glUniform4f(prog->wrap, lo_s, lo_t, hi_s, hi_t);
