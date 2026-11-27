@@ -2077,3 +2077,20 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   draw into those frame-buffer bases (hw.cpp, `draw`). It is a measuring switch: the picture is wrong on purpose. Compare
   the race fps in log.txt with and without it, one list per run, to see which post-effect buffers cost the frame rate
   (bases seen in the race: 11936, 12224, 12576, 14464). Off unless set.
+
+- **PC race replay, what costs the render thread (2026-11-27, frames 0-5300, last 300-frame interval, Mesa):**
+  render thread 108 s of draw work: texture decodes 27 s (glTexImage2D 17.5 s), GL draw calls 20.6 s, downloads 39.9 s,
+  uploads 12.5 s. `PS2_SKIP_FBP=12224,12576,11936` (the effect buffers) cut batches only 14% (framebuffer switches 95k -> 73k),
+  so those three are not the main cost. Downloads are 37% of the render thread and ~45 a frame; each is a GPU wait, which is
+  what hurts on the Vita:
+  - CPU writes that read a target back: 8,403 (11.9 s): small 8x2 / 24x24 / 216x24 writes at bp 14688-16200 over
+    64x64 / 64x192 targets (HUD-sized textures the game draws into, then patches).
+  - Texture downloads (stats line fixed: it now counts only real downloads): top is `tbp 7760 psm 14 64x64 filtered` read from
+    the 640x224 target at bp 7744, 1,812 times (6 a frame). It is PSMT4 at a half-page offset (block 16), so the PSMT8
+    in-place path (`kRemap`, page aligned) does not apply; a PSMT4 version needs a second table (address4) and a
+    sub-page start. Others: `tbp 12354/12358 psm 14 64x32` from bp 12224 (217+95), `tbp 2240 1024x512` (138).
+  - CLUT downloads: page 243 in bp 7744, 13,270 times; page 507 in bp 0, 4,901.
+  - Decodes: `tbp 10884 psm 13 512x512` 1,184 times (4.3 s), the Z copy `tbp 2240 psm 31 640x448` 498 (2.3 s).
+  Not changed tonight: every one of these paths was tuned in tests 36-41 and a change cannot be checked on the Vita now.
+  Next candidates, in order: (1) PSMT4 in-place read at a sub-page offset (kills ~2,600 downloads per 300 frames),
+  (2) the page-243 CLUT downloads (13,270), (3) CPU-write patches into small targets by a sub-upload instead of a read-back.

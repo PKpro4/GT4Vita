@@ -2308,6 +2308,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     // 640 x 224 frame, which spans the half-size effect buffers below it (PC showroom run,
     // 2,300 frames: 3,787 downloads, 272 Mpx).
     std::vector<std::pair<Target *, Pages>> others;
+    std::vector<std::string> keys;  // per entry of others, for the stats line
     for (auto &tp : g_targets) {
         Target &t = *tp;
         const Pages pages = pages_in(t, span.first, span.end);
@@ -2345,16 +2346,18 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             char key[256];
             std::snprintf(key, sizeof key, "tex tbp %u tbw %u psm %02X %ux%u%s (%s) from bp %u bw %u psm %02X h %u, last %s", s.tbp, s.tbw, s.tpsm, tw, th,
                           s.bilinear ? " filtered" : "", kWhyNotShort[why], t.bp, t.bw, t.psm, t.h, t.drew);
-            ++g_texdown_from[key];
+            keys.push_back(key);
         }
     }
     if (direct || remap) g_count.texdown_skipped += others.size();
     else
-        for (const auto &o : others) {
+        for (std::size_t i = 0; i < others.size(); ++i) {
+            const auto &o = others[i];
             if (fresh_covers(*o.first, s.tbp, s.tbw, s.tpsm, x0, y0, kw, kh)) {
                 ++g_count.fresh_reads;
                 continue;
             }
+            ++g_texdown_from[keys[i]];  // only real downloads (sampled in place, nothing is downloaded)
             download(*o.first, kWhyTexture, o.second);
         }
     if (direct || remap) cpu_mark(span.first, span.end, false);  // GL reads these pages: they go to GL again
