@@ -452,6 +452,9 @@ std::unordered_map<std::uint32_t, std::uint64_t> g_fetch_why;
 std::unordered_map<std::uint64_t, std::uint64_t> g_partial_masks;
 std::unordered_map<std::string, std::uint64_t> g_partial_draws;  // what the partial-mask batches draw
 std::unordered_map<std::string, std::uint64_t> g_clut_from;
+// Measuring switches (PS2_GL_FLAT, PS2_SKIP_FBP, PS2_SKIP_ALL, and the PS2_BENCH timetable below): the picture is wrong on purpose.
+bool g_flat = false, g_skip_all = false, g_no_remap4 = false;
+std::vector<std::uint32_t> g_skip;  // frame-buffer bases whose draws are dropped
 std::unordered_map<std::string, std::uint64_t> g_write_from, g_move_from, g_texdown_from;  // ... and why textures download
 const char *const kWhyNotShort[13] = {"format", "16-bit", "width", "below", "mid-row", "past end", "?", "T8 region repeat", "zswap filtered", "T8 below",
                                       "T8 mid-page", "T8 past target", "T8 second target"};  // why CPU writes download; which targets hand pages over
@@ -742,6 +745,7 @@ enum : std::uint32_t {
     kPalTarget = 1u << 25,          // with kPalette: the CLUT is read from the target GL drew it in (u_pal, u_pc)
     kLut = 1u << 26,                // red, green and blue each looked up in a palette row (u_pal, u_palrow): filter_draw
     kZSwap = 1u << 27,              // a Z-format texture sampled in a colour target or the reverse (bind_texture)
+    kFlat = 1u << 29,               // PS2_GL_FLAT / the benchmark: a flat vertex-colour shader
     kAlphaIdx = 1u << 28,           // with kPalette: PSMT8H indices, the alpha of the 32-bit target sampled in place
 };
 
@@ -1126,7 +1130,7 @@ const Program *program(std::uint32_t bits) {
     const auto started = std::chrono::steady_clock::now();
     // PS2_GL_FLAT=1: every draw uses a flat vertex-colour shader (no texture, blend or CLUT work), to
     // separate shading cost from scene/sync cost when measuring. The picture is wrong on purpose.
-    static const bool flat = std::getenv("PS2_GL_FLAT") != nullptr;
+    const bool flat = (bits & kFlat) != 0;
     p.id = link(kPrecision + kVertexShader, with_entry(defs + (flat ? "varying vec4 v_color;\nvoid main() { gl_FragColor = v_color / 255.0; }\n" : kFragmentShader), fb_fetch ? g_fetch.entry : std::string(), fb_fetch ? g_fetch.conv : std::string()), {"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
@@ -2344,7 +2348,6 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     const bool palette = indexed(s.tpsm) && (!s.bilinear || (s.wms != 3 && s.wmt != 3));
     Target *direct = nullptr, *remap = nullptr;
     bool remap_four = false;
-    static const bool no_remap4 = std::getenv("PS2_NO_REMAP4") != nullptr;
     // Targets the texture is not sampled from are downloaded only when it is decoded from
     // RAM: sampled in place (direct or remap), GL reads that target alone, so the others'
     // pages are not read. GT4's full-screen passes declare a 1024 x 1024 texture over the
@@ -2380,7 +2383,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         }
         // PSMT4 likewise, at any block offset (PS2_NO_REMAP4=1 turns it off).
         if (palette && !remap && s.tpsm == PSMT4 && t.psm == PSMCT32 && s.tbp >= t.bp && span.first >= t.span.first && span.end <= t.span.end &&
-            !no_remap4) {
+            !g_no_remap4) {
             remap = &t;
             remap_four = true;
             continue;
@@ -2714,7 +2717,7 @@ void run(Batch &b) {
     }
     if (!s.colclamp && s.abe && !fetch) warn("COLCLAMP off with fixed-function blending (clamped instead of wrapped)");
 
-    std::uint32_t common = 0;
+    std::uint32_t common = g_flat ? kFlat : 0u;
     if (s.tme) {
         common |= kTex | (s.tfx << kTfxShift) | (s.tcc ? kTcc : 0u) | (tex.rgb24 ? kRgb24 : 0u) | (s.bilinear ? 0u : kNearest) | (tex.palette ? kPalette : 0u) |
                   (tex.remap ? kRemap : 0u) | (tex.pal_tex ? kPalTarget : 0u) | (s.lut ? kLut : 0u) | (tex.zswap ? kZSwap : 0u) |
@@ -3357,24 +3360,8 @@ void draw(const State &st, const Vertex *v, int count) {
     if (!ensure()) return;
     update_setup(st);
     if (!g_valid) return;
-    {
-        // PS2_SKIP_FBP=11936,12576 (options.txt): draws into those frame-buffer bases are dropped. A measuring switch
-        // (which post-effect passes cost the Vita its frame rate); the picture is wrong on purpose.
-        static const std::vector<std::uint32_t> skip = [] {
-            std::vector<std::uint32_t> r;
-            if (const char *e = std::getenv("PS2_SKIP_FBP")) {
-                for (const char *p = e; *p;) {
-                    char *end = nullptr;
-                    const unsigned long n = std::strtoul(p, &end, 10);
-                    if (end == p) { ++p; continue; }
-                    r.push_back(static_cast<std::uint32_t>(n));
-                    p = end;
-                }
-            }
-            return r;
-        }();
-        for (const std::uint32_t f : skip) if (f == g_setup.fbp) return;
-    }
+    if (g_skip_all) return;
+    for (const std::uint32_t f : g_skip) if (f == g_setup.fbp) return;
     if (filter_draw(st, v)) return;
     Batch &b = g_batch;
     if (b.open && std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) flush();
@@ -3756,9 +3743,74 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
 // Called at each vblank, on the thread that renders. The Vita presents (and vitaGL collects
 // garbage) once per vblank, and frees each frame's deletions FRAME_PURGE_FREQ (4) presents
 // later; kDeletedFrames leaves a margin.
+void set_skip(const char *list) {
+    g_skip.clear();
+    for (const char *p = list; *p;) {
+        char *end = nullptr;
+        const unsigned long n = std::strtoul(p, &end, 10);
+        if (end == p) { ++p; continue; }
+        g_skip.push_back(static_cast<std::uint32_t>(n));
+        p = end;
+    }
+}
+
+// PS2_BENCH="5400:flat=1;5500:flat=0,skip=12224 12576;5600:all=1;5700:all=0,skip=" (options.txt): at each vblank count the
+// listed switches change (flat, all = drop every draw, skip = frame-buffer bases, remap4 = 0 turns the PSMT4 in-place read off), and the log says when, so the
+// frame rate of each stretch of one scripted race run can be read off. Skip lists use spaces between numbers.
+struct BenchStep {
+    std::uint64_t frame;
+    std::string what;
+};
+std::vector<BenchStep> g_bench;
+std::size_t g_bench_next = 0;
+std::uint64_t g_frames = 0;
+bool g_bench_read = false;
+
+void bench_apply(const std::string &what) {
+    for (std::size_t i = 0; i < what.size();) {
+        const std::size_t e = what.find(',', i);
+        const std::string kv = what.substr(i, e == std::string::npos ? std::string::npos : e - i);
+        const std::size_t eq = kv.find('=');
+        if (eq != std::string::npos) {
+            const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+            if (k == "flat") g_flat = v != "0";
+            else if (k == "all") g_skip_all = v != "0";
+            else if (k == "remap4") g_no_remap4 = v == "0";
+            else if (k == "skip") set_skip(v.c_str());
+        }
+        if (e == std::string::npos) break;
+        i = e + 1;
+    }
+}
+
 void frame_shown() {
     g_deleted_at = (g_deleted_at + 1) % kDeletedFrames;
     g_deleted[g_deleted_at] = 0;
+    ++g_frames;
+    if (!g_bench_read) {
+        g_bench_read = true;
+        if (std::getenv("PS2_GL_FLAT")) g_flat = true;
+        if (std::getenv("PS2_SKIP_ALL")) g_skip_all = true;
+        if (std::getenv("PS2_NO_REMAP4")) g_no_remap4 = true;
+        if (const char *e = std::getenv("PS2_SKIP_FBP")) set_skip(e);
+        if (const char *e = std::getenv("PS2_BENCH")) {
+            const std::string all = e;
+            for (std::size_t i = 0; i < all.size();) {
+                const std::size_t semi = all.find(';', i);
+                const std::string step = all.substr(i, semi == std::string::npos ? std::string::npos : semi - i);
+                const std::size_t colon = step.find(':');
+                if (colon != std::string::npos) g_bench.push_back({std::strtoull(step.c_str(), nullptr, 10), step.substr(colon + 1)});
+                if (semi == std::string::npos) break;
+                i = semi + 1;
+            }
+        }
+    }
+    while (g_bench_next < g_bench.size() && g_frames >= g_bench[g_bench_next].frame) {
+        bench_apply(g_bench[g_bench_next].what);
+        std::fprintf(stderr, "[bench] frame %llu (clock %llu ms): %s (now flat %d, all %d, skip %zu bases)\n", static_cast<unsigned long long>(g_frames),
+                     static_cast<unsigned long long>(platform::clock_us() / 1000), g_bench[g_bench_next].what.c_str(), g_flat ? 1 : 0, g_skip_all ? 1 : 0, g_skip.size());
+        ++g_bench_next;
+    }
 }
 
 void reset() {

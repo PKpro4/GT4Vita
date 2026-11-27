@@ -2103,3 +2103,15 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   read the same target back themselves: CLUT downloads 24 -> 2,492 (0.08 s -> 5.4 s); render thread download time
   39.9 s -> about 27 s. All 17 saved frames (every 300) are pixel-identical to the run without it.
   `PS2_NO_REMAP4=1` in options.txt turns it off. Needs the Vita to check that its shader compiler takes the new branch.
+
+### Hardware test 47 (2026-11-27) and the test 48 benchmark build
+
+- Test 47 (PSMT4 in-place read): the new shader compiled on the Vita (8 programs with `remap 1`, none FAILED) and the race frames
+  look right (screenshots at the race start). No speed gain: race 1.5-2 fps, about the same as test 46 (log_test46: 2.0-2.1).
+  The render thread per 30 s: draw 14 s, GPU wait 11.5 s, download 8.6 s (CPU writes 5.4 s of it), uploads 4 s.
+  So the GPU, not the read-backs, is the limit; ~18 framebuffer switches per race frame at ~35 ms each is still the open question.
+- Test 48 (self-running measurement, `PS2_BENCH`, options.txt on the card): one launch plays the PC replay's menu path into the race
+  and changes a switch every 100 emulated frames: flat shader (`flat=1`), no draws at all (`all=1`), the effect buffers' draws
+  dropped (`skip=12224+12576+11936`), the PSMT4 read off (`remap4=0`). `[bench]` lines in log.txt carry the frame and clock
+  (ms) of each change; the speed of a stretch = frames / clock difference. `--run 6000` ends it. On the PC the same timetable ran
+  (flat 12.2 s, normal 12.4 s, no draws 8.2 s per 150 frames, one-thread replay).
