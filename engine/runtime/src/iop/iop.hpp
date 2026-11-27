@@ -51,12 +51,55 @@ inline std::string ram_string(std::uint32_t a, std::size_t limit = 256) {
     return s;
 }
 
-std::uint8_t read8(std::uint32_t a);
-std::uint16_t read16(std::uint32_t a);
-std::uint32_t read32(std::uint32_t a);
-void write8(std::uint32_t a, std::uint8_t v);
-void write16(std::uint32_t a, std::uint16_t v);
-void write32(std::uint32_t a, std::uint32_t v);
+// Guest loads and stores of the IOP. RAM (the first 8 MB of the physical map, mirrored every
+// 2 MB) is handled inline: the interpreter does one per load or store, and a call into hw.cpp
+// for each of them was a visible part of its time. The scratchpad and the I/O registers go to
+// the *_slow versions in hw.cpp.
+std::uint8_t read8_slow(std::uint32_t a);
+std::uint16_t read16_slow(std::uint32_t a);
+std::uint32_t read32_slow(std::uint32_t a);
+void write8_slow(std::uint32_t a, std::uint8_t v);
+void write16_slow(std::uint32_t a, std::uint16_t v);
+void write32_slow(std::uint32_t a, std::uint32_t v);
+inline bool in_ram(std::uint32_t p) { return p < 0x00800000u; }
+inline std::uint8_t read8(std::uint32_t a) {
+    const std::uint32_t p = phys(a);
+    if (in_ram(p)) [[likely]] return g_ram[p & (kRamSize - 1)];
+    return read8_slow(a);
+}
+inline std::uint16_t read16(std::uint32_t a) {
+    const std::uint32_t p = phys(a);
+    if (in_ram(p)) [[likely]] {
+        std::uint16_t v;
+        std::memcpy(&v, g_ram + (p & (kRamSize - 1)), 2);
+        return v;
+    }
+    return read16_slow(a);
+}
+inline std::uint32_t read32(std::uint32_t a) {
+    const std::uint32_t p = phys(a);
+    if (in_ram(p)) [[likely]] {
+        std::uint32_t v;
+        std::memcpy(&v, g_ram + (p & (kRamSize - 1)), 4);
+        return v;
+    }
+    return read32_slow(a);
+}
+inline void write8(std::uint32_t a, std::uint8_t v) {
+    const std::uint32_t p = phys(a);
+    if (in_ram(p)) [[likely]] { g_ram[p & (kRamSize - 1)] = v; return; }
+    write8_slow(a, v);
+}
+inline void write16(std::uint32_t a, std::uint16_t v) {
+    const std::uint32_t p = phys(a);
+    if (in_ram(p)) [[likely]] { std::memcpy(g_ram + (p & (kRamSize - 1)), &v, 2); return; }
+    write16_slow(a, v);
+}
+inline void write32(std::uint32_t a, std::uint32_t v) {
+    const std::uint32_t p = phys(a);
+    if (in_ram(p)) [[likely]] { std::memcpy(g_ram + (p & (kRamSize - 1)), &v, 4); return; }
+    write32_slow(a, v);
+}
 
 using HleFunction = std::function<void(Cpu &)>;
 std::uint32_t register_hle(const std::string &library, std::uint32_t index, HleFunction function);

@@ -22,14 +22,14 @@ bool is_scratchpad(std::uint32_t p) { return (p & ~0x3FFu) == 0x1F800000u; }
 
 }
 
-std::uint8_t read8(std::uint32_t a) {
+std::uint8_t read8_slow(std::uint32_t a) {
     const std::uint32_t p = phys(a);
     if (is_ram(p)) return g_ram[p & (kRamSize - 1)];
     if (is_scratchpad(p)) return g_scratchpad[p & 0x3FFu];
     return static_cast<std::uint8_t>(hw::read(p, 1));
 }
 
-std::uint16_t read16(std::uint32_t a) {
+std::uint16_t read16_slow(std::uint32_t a) {
     const std::uint32_t p = phys(a);
     std::uint16_t v;
     if (is_ram(p)) { std::memcpy(&v, g_ram + (p & (kRamSize - 1)), 2); return v; }
@@ -37,7 +37,7 @@ std::uint16_t read16(std::uint32_t a) {
     return static_cast<std::uint16_t>(hw::read(p, 2));
 }
 
-std::uint32_t read32(std::uint32_t a) {
+std::uint32_t read32_slow(std::uint32_t a) {
     const std::uint32_t p = phys(a);
     std::uint32_t v;
     if (is_ram(p)) { std::memcpy(&v, g_ram + (p & (kRamSize - 1)), 4); return v; }
@@ -45,21 +45,21 @@ std::uint32_t read32(std::uint32_t a) {
     return hw::read(p, 4);
 }
 
-void write8(std::uint32_t a, std::uint8_t v) {
+void write8_slow(std::uint32_t a, std::uint8_t v) {
     const std::uint32_t p = phys(a);
     if (is_ram(p)) { g_ram[p & (kRamSize - 1)] = v; return; }
     if (is_scratchpad(p)) { g_scratchpad[p & 0x3FFu] = v; return; }
     hw::write(p, v, 1);
 }
 
-void write16(std::uint32_t a, std::uint16_t v) {
+void write16_slow(std::uint32_t a, std::uint16_t v) {
     const std::uint32_t p = phys(a);
     if (is_ram(p)) { std::memcpy(g_ram + (p & (kRamSize - 1)), &v, 2); return; }
     if (is_scratchpad(p)) { std::memcpy(g_scratchpad + (p & 0x3FEu), &v, 2); return; }
     hw::write(p, v, 2);
 }
 
-void write32(std::uint32_t a, std::uint32_t v) {
+void write32_slow(std::uint32_t a, std::uint32_t v) {
     const std::uint32_t p = phys(a);
     if (is_ram(p)) { std::memcpy(g_ram + (p & (kRamSize - 1)), &v, 4); return; }
     if (is_scratchpad(p)) { std::memcpy(g_scratchpad + (p & 0x3FCu), &v, 4); return; }
