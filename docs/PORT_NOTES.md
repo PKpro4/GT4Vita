@@ -2264,7 +2264,7 @@ Test 50 (NEON VU1 maths + VU1 timing), race benchmark, 100 race frames per stret
 | no drawing at all | 31.2 s | 3.21 |
 | effect buffers skipped | 29.4 s | 3.41 |
 | normal | 38.0 s | 2.63 |
-| PSVshell/remap4 off | 33.6 s | 2.98 |
+| PSMT4 read off (remap4=0) | 33.6 s | 2.98 |
 
 - The NEON change took the race from 1.46 to 2.3-3.4 fps. The race screenshots are intact.
 - The race is now limited by the render thread (GPU 17.5 s busy per 30 s, 891 Mpx shaded: about 50 Mpx/s,

@@ -225,6 +225,9 @@ void menu_flip_cycle() {
     }();
     if (!enabled) return;
     constexpr std::uint32_t kFlipCycle = 0x006186E4u;
+    // Only on GT4 (retail SCUS-97328): 0x00107AB8 must be its setter, lui v0,0x62; jr ra; sw a0,-0x791c(v0).
+    static const bool is_gt4 = ld32(0x00107AB8u) == 0x3C020062u && ld32(0x00107ABCu) == 0x03E00008u && ld32(0x00107AC0u) == 0xAC4486E4u;
+    if (!is_gt4) return;
     static bool forced = false;
     const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
     const bool race = seen && platform::clock_us() - seen < 2000000u;
