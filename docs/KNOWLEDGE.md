@@ -206,3 +206,14 @@ patches in tools/vitagl-*.patch) and the VitaSDK headers (/usr/local/vitasdk-har
   "[vu] VU1 programs since last" line.
 - VU1 batches cannot simply run on two cores: programs keep state across batches (matrices in
   VF registers, TOP/ITOP double buffers).
+
+## 13. EE code generation, measured (2026-11-27 night)
+
+- unit_011D.cpp compiled to ARM: 33k instructions, 17% loads, 12% stores. Guest registers live
+  in the Cpu struct (strd to [r4,#off], each 32-bit result sign-extended to 64 bits), each
+  guest RAM access is: compare against 32 MB, movw/movt g_ram, add, access.
+- GCC reloads guest registers (e.g. r29) after RAM stores. `Cpu &__restrict c` on the unit
+  function gave byte-identical code (tested with -S): c escapes through the calls to other
+  units, and the slow-path calls (slow_ld/st*) may touch anything, so no hint helps.
+- Menu profile is flat (no function above ~6%); "last guest PC" shows call sites, native
+  calls (movie slices at 0x563F78) show as their caller.
