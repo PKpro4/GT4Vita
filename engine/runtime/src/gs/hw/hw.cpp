@@ -13,9 +13,16 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #endif
+#ifdef __vita__
+#include <psp2/gxm.h>
+#include <psp2/kernel/threadmgr.h>
+extern "C" SceGxmNotification query_fence;                       // vitaGL (buffers.c)
+extern "C" void (*vgl_scene_hook)(int kind, uint32_t value, uint32_t fb);  // tools/vitagl-scene-hook.patch
+#endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <chrono>
 #include <cmath>
@@ -23,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -533,6 +541,125 @@ bool depth_always() {
     return on;
 }
 GLuint g_last_fbo = 0;  // the framebuffer the last draw or page move went to (fb_switches)
+
+// GPU time per scene (Vita; tools/vitagl-scene-hook.patch). vitaGL tells us when each GXM scene
+// begins (with its framebuffer) and is submitted; the GPU writes query_fence when the scene's
+// pixels are done, and a low-priority thread notes the time of each new value. A scene's GPU time
+// is its completion minus the later of the previous completion and its own submission, so idle
+// gaps are not counted. It answers what tests 41-48 could not: which targets the GPU spends its
+// time on. Only logging; PS2_NO_GPU_TIMES=1 turns it off.
+namespace gpu_time {
+#ifdef __vita__
+constexpr std::uint32_t kRing = 8192;
+struct Scene {
+    std::uint32_t value = 0;
+    std::uint64_t key = 0, sent = 0;
+};
+Scene g_scene[kRing];                      // render thread only
+std::atomic<std::uint64_t> g_done[kRing];  // poll thread: microseconds when the GPU wrote value v (v % kRing)
+std::atomic<std::uint32_t> g_seen{0};      // poll thread: the last value seen
+std::unordered_map<GLuint, std::uint64_t> g_fb_key;  // framebuffer -> its target (bp, bw, psm, h)
+std::uint32_t g_accounted = 0;
+std::uint64_t g_prev_done = 0;
+bool g_on = false;
+constexpr std::uint64_t kDisplay = ~0ull, kOther = ~1ull;
+struct Sum {
+    std::uint64_t n = 0, us = 0;
+};
+std::unordered_map<std::uint64_t, Sum> g_sum;
+std::uint64_t g_lost = 0;
+
+void hook(int kind, std::uint32_t value, std::uint32_t fb) {
+    Scene &s = g_scene[value % kRing];
+    if (kind == 0) {
+        const auto it = fb ? g_fb_key.find(fb) : g_fb_key.end();
+        s.value = value, s.sent = 0;
+        s.key = !fb ? kDisplay : it == g_fb_key.end() ? kOther : it->second;
+    } else if (s.value == value) {
+        s.sent = platform::clock_us();
+    }
+}
+int poll(SceSize, void *) {
+    std::uint32_t last = *query_fence.address;
+    g_seen.store(last, std::memory_order_release);
+    for (;;) {
+        const std::uint32_t v = *static_cast<volatile std::uint32_t *>(query_fence.address);
+        if (v != last) {
+            const std::uint64_t t = platform::clock_us();
+            const std::uint32_t n = std::min<std::uint32_t>(v - last, kRing);
+            for (std::uint32_t i = 0; i < n; ++i) g_done[(v - i) % kRing].store(t, std::memory_order_relaxed);
+            last = v;
+            g_seen.store(v, std::memory_order_release);
+        }
+        sceKernelDelayThread(100);
+    }
+    return 0;
+}
+void start() {
+    if (std::getenv("PS2_NO_GPU_TIMES")) return;
+    const SceUID th = sceKernelCreateThread("gt4_gpu_times", poll, 191, 0x2000, 0, 0, nullptr);
+    if (th < 0 || sceKernelStartThread(th, 0, nullptr) < 0) {
+        std::fprintf(stderr, "[hw] GPU times: no poll thread (0x%08X)\n", static_cast<unsigned>(th));
+        return;
+    }
+    g_accounted = *query_fence.address;
+    vgl_scene_hook = hook;
+    g_on = true;
+}
+#endif
+// The target a framebuffer draws, for the GPU time line (called where hw.cpp binds one).
+void label(GLuint fbo, std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t h) {
+#ifdef __vita__
+    if (g_on) g_fb_key[fbo] = std::uint64_t{bp} | std::uint64_t{bw} << 16 | std::uint64_t{psm} << 24 | std::uint64_t{h} << 32;
+#else
+    (void)fbo, (void)bp, (void)bw, (void)psm, (void)h;
+#endif
+}
+void report() {
+#ifdef __vita__
+    if (!g_on) return;
+    static std::mutex one_at_a_time;  // stats() is called from more than one place
+    const std::lock_guard<std::mutex> lock(one_at_a_time);
+    const std::uint32_t seen = g_seen.load(std::memory_order_acquire);
+    std::uint64_t busy = 0;
+    for (std::uint32_t v = g_accounted + 1; static_cast<std::int32_t>(seen - v) >= 0; ++v) {
+        const Scene &s = g_scene[v % kRing];
+        const std::uint64_t done = g_done[v % kRing].load(std::memory_order_relaxed);
+        if (s.value != v || !s.sent) {
+            ++g_lost;
+            g_prev_done = std::max(g_prev_done, done);
+            continue;
+        }
+        const std::uint64_t from = std::max(g_prev_done, s.sent);
+        const std::uint64_t us = done > from ? done - from : 0;
+        Sum &sum = g_sum[s.key];
+        ++sum.n, sum.us += us, busy += us;
+        g_prev_done = std::max(g_prev_done, done);
+    }
+    g_accounted = seen;
+    std::vector<std::pair<std::uint64_t, Sum>> all(g_sum.begin(), g_sum.end());
+    std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.second.us > b.second.us; });
+    std::string line;
+    char one[160];
+    std::uint64_t scenes = 0;
+    for (const auto &e : all) scenes += e.second.n;
+    for (std::size_t i = 0; i < all.size() && i < 10; ++i) {
+        const std::uint64_t k = all[i].first;
+        const Sum &m = all[i].second;
+        if (k == kDisplay) std::snprintf(one, sizeof one, "; display: %llu scenes %.0f ms", static_cast<unsigned long long>(m.n), m.us / 1e3);
+        else if (k == kOther) std::snprintf(one, sizeof one, "; other framebuffers: %llu scenes %.0f ms", static_cast<unsigned long long>(m.n), m.us / 1e3);
+        else
+            std::snprintf(one, sizeof one, "; bp %u bw %u psm %02X h %u: %llu scenes %.0f ms", static_cast<unsigned>(k & 0xFFFF), static_cast<unsigned>(k >> 16 & 0xFF),
+                          static_cast<unsigned>(k >> 24 & 0xFF), static_cast<unsigned>(k >> 32 & 0xFFFF), static_cast<unsigned long long>(m.n), m.us / 1e3);
+        line += one;
+    }
+    std::fprintf(stderr, "[hw] GPU time since last (from the GPU's own scene-done writes): busy %.0f ms in %llu scenes, %llu not timed%s\n", busy / 1e3,
+                 static_cast<unsigned long long>(scenes), static_cast<unsigned long long>(g_lost), line.c_str());
+    g_sum.clear();
+    g_lost = 0;
+#endif
+}
+}  // namespace gpu_time
 std::vector<Slot> g_slots;
 constexpr std::size_t kRenderTargets = 40, kSlots = 32;
 // Framebuffers deleted or resized during each of the last presented frames.
@@ -1410,6 +1537,7 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
         texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
         const GLuint fbo = g_slots[t.slot].fbo;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h);
         if (fbo != g_last_fbo) {
             g_last_fbo = fbo;
             ++g_count.fb_switches;
@@ -1946,6 +2074,7 @@ void move_pages(Target &o, Target &t, Pages shared) {
     if (!moved) return;
     if (g_read_copy.of == &t) g_read_copy.of = nullptr;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h);
     if (fbo != g_last_fbo) {
         g_last_fbo = fbo;
         ++g_count.fb_switches;
@@ -2911,6 +3040,7 @@ void run(Batch &b) {
         return;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gpu_time::label(fbo, t->bp, t->bw, t->psm, t->h);
     if (fbo != g_last_fbo) {
         g_last_fbo = fbo;
         ++g_count.fb_switches;
@@ -3926,6 +4056,9 @@ void frame_shown() {
     }
     if (!g_bench_read) {
         g_bench_read = true;
+#ifdef __vita__
+        gpu_time::start();
+#endif
         g_bench_race = std::getenv("PS2_BENCH_RACE") != nullptr;
         if (std::getenv("PS2_GL_FLAT")) g_flat = true;
         if (std::getenv("PS2_SKIP_ALL")) g_skip_all = true;
@@ -3980,6 +4113,7 @@ void reset() {
 
 void stats() {
     if (!g_wanted) return;
+    gpu_time::report();
     // Since the last stats line: draw includes texture decodes, copies and the uploads and
     // downloads a draw needs; download includes its GPU wait.
     const Times &a = g_us, &b = g_us_shown;

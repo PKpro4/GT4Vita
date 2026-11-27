@@ -1,0 +1,30 @@
+--- a/source/gxm.c	2026-11-27 18:01:43.785595914 -0100
++++ b/source/gxm.c	2026-11-27 18:01:43.801987683 -0100
+@@ -582,10 +582,17 @@
+ #endif
+ }
+ 
++// GT4Vita: called when a scene begins (kind 0, the fence value it will end with, the framebuffer
++// or 0 for the display) and when it is submitted (kind 1), so the app can time each scene from
++// the GPU's own write of query_fence. NULL: off.
++void (*vgl_scene_hook)(int kind, uint32_t value, uint32_t fb) = NULL;
++
+ static inline __attribute__((always_inline)) void scene_end(void) {
+ 	// Ends current gxm scene
+ 	query_fence.value++;
+ 	sceGxmEndScene(gxm_context, NULL, &query_fence);
++	if (vgl_scene_hook)
++		vgl_scene_hook(1, query_fence.value, 0);
+ 	if (system_app_mode && vsync_interval)
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+@@ -703,6 +710,9 @@
+ #endif
+ 		}
+ 
++		if (vgl_scene_hook)
++			vgl_scene_hook(0, query_fence.value + 1, (uint32_t)active_write_fb);
++
+ 		// Setting back current viewport if enabled cause sceGxm will reset it at sceGxmEndScene call
+ 		if (old_framebuffer != in_use_framebuffer) {
+ 			dirty_scissor_state = GL_TRUE;

@@ -17,7 +17,9 @@
 # whole target for nothing;
 # and tools/vitagl-depth-off.patch: vglSetFramebufferDepthOff(fbo, off) begins the
 # framebuffer's scenes without a depth/stencil surface, so the renderer's targets that never
-# use depth stop loading and storing it on every scene.
+# use depth stop loading and storing it on every scene;
+# and tools/vitagl-scene-hook.patch: vgl_scene_hook is told when each scene begins (with its
+# framebuffer) and is submitted, so hw.cpp can time every scene on the GPU from query_fence.
 # VITAGL_SRC=<git url or local clone> overrides where it is cloned from.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -30,6 +32,7 @@ git -C "$dir" apply "$here/tools/vitagl-link-guard.patch"
 git -C "$dir" apply "$here/tools/vitagl-native-color.patch"
 git -C "$dir" apply "$here/tools/vitagl-finish.patch"
 git -C "$dir" apply "$here/tools/vitagl-depth-off.patch"
+git -C "$dir" apply "$here/tools/vitagl-scene-hook.patch"
 export VITASDK=/usr/local/vitasdk-hardfp  # the hardfp SDK, whatever the shell has set (as tools/build.sh)
 export PATH=$VITASDK/bin:$PATH
 make -C "$dir" clean > /dev/null
