@@ -127,6 +127,10 @@ if(PS2_GENERATED)
     target_include_directories(ps2game PRIVATE "${PS2_GENERATED}")
     target_link_libraries(ps2game PUBLIC ps2runtime)
     target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable)
+    # The VU1 programs are small next to the EE units and are NEON maths on an in-order CPU:
+    # they get the scheduling and GCSE that the global flags turn off for the big EE units.
+    file(GLOB PS2_VU_UNITS CONFIGURE_DEPENDS "${PS2_GENERATED}/vu1_*.cpp")
+    set_source_files_properties(${PS2_VU_UNITS} PROPERTIES COMPILE_OPTIONS "-fschedule-insns;-fgcse")
 
     if(EMSCRIPTEN)
         set(PS2_WEB_ELF "" CACHE FILEPATH "Game executable preloaded as /game/core.elf")

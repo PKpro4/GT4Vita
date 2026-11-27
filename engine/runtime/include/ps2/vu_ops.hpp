@@ -423,7 +423,32 @@ PS2_VU_INLINE v4u vload(const Reg128 &r) {
 }
 PS2_VU_INLINE void vstore(Reg128 &r, v4u v) { std::memcpy(&r, &v, 16); }
 PS2_VU_INLINE v4u vsplat(std::uint32_t x) { return v4u{x, x, x, x}; }
+// One lane of v in all four: a single vdup on NEON (vsplat(v[k]) went through a core register).
+template <int L> PS2_VU_INLINE v4u vlane(v4u v) {
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(PS2_VU_NO_NEON)
+    return (v4u)vdupq_lane_u32(L < 2 ? vget_low_u32((uint32x4_t)v) : vget_high_u32((uint32x4_t)v), L & 1);
+#else
+    return v4u{v[L], v[L], v[L], v[L]};
+#endif
+}
 PS2_VU_INLINE v4u vsel(v4u old, v4u now, v4u mask) { return (now & mask) | (old & ~mask); }
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(PS2_VU_NO_NEON)
+// Same results as the generic versions below, in fewer NEON instructions (test 50: these were
+// most of the VU1 loops' code).
+PS2_VU_INLINE v4u vfix(v4u x) {
+    const uint32x4_t m = vminq_u32(vandq_u32((uint32x4_t)x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7F7FFFFFu));
+    const uint32x4_t normal = vcgeq_u32(m, vdupq_n_u32(0x00800000u));
+    return (v4u)vbslq_u32(vdupq_n_u32(0x80000000u), (uint32x4_t)x, vandq_u32(m, normal));
+}
+// A NEON result: NEON always flushes denormal results to zero (keeping the sign), and from
+// inputs that went through vfix (finite, no denormals) it can only give +-infinity beyond the
+// largest float, never a NaN. So only the clamp is left of vfix.
+PS2_VU_INLINE v4u vclamp(v4f f) {
+    const uint32x4_t x = (uint32x4_t)f;
+    const uint32x4_t m = vminq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7F7FFFFFu));
+    return (v4u)vbslq_u32(vdupq_n_u32(0x80000000u), x, m);
+}
+#else
 PS2_VU_INLINE v4u vfix(v4u x) {
     const v4i magnitude = (v4i)(x & 0x7FFFFFFFu), largest = {0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF};
     const v4i below = magnitude < largest;
@@ -432,9 +457,11 @@ PS2_VU_INLINE v4u vfix(v4u x) {
     const v4i normal = clamped >= (v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
     return (x & 0x80000000u) | (v4u)(clamped & normal);
 }
+PS2_VU_INLINE v4u vclamp(v4f f) { return vfix((v4u)f); }
+#endif
 PS2_VU_INLINE v4f vin(v4u x) { return (v4f)vfix(x); }
-PS2_VU_INLINE v4u vout(v4f f) { return vfix((v4u)f); }
-PS2_VU_INLINE v4f vnorm(v4f f) { return (v4f)vfix((v4u)f); }
+PS2_VU_INLINE v4u vout(v4f f) { return vclamp(f); }
+PS2_VU_INLINE v4f vnorm(v4f f) { return (v4f)vclamp(f); }
 // The n variants take operands that already went through vfix.
 PS2_VU_INLINE v4u vaddn(v4u a, v4u b) { return vout(fadd4((v4f)a, (v4f)b)); }
 PS2_VU_INLINE v4u vsubn(v4u a, v4u b) { return vout(fsub4((v4f)a, (v4f)b)); }
@@ -463,6 +490,12 @@ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
 }
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(PS2_VU_NO_NEON)
+    // NEON's conversion truncates and saturates to 0x7FFFFFFF / 0x80000000, as the VU does
+    // (vfix leaves no NaN). GCC's vcgeq_f32 below is plain C, which it splits into scalar VFP
+    // compares with a pipeline-stalling vmrs each.
+    return (v4u)vcvtq_s32_f32(vmulq_f32((float32x4_t)vfix(x), vdupq_n_f32(static_cast<float>(1u << fraction))));
+#endif
     const v4f f = fmul4((v4f)vfix(x), vsplatf(static_cast<float>(1u << fraction)));
     const v4i big = fge4(f, vsplatf(2147483648.0f));
     const v4i small = flt4(f, vsplatf(-2147483648.0f));
@@ -475,7 +508,7 @@ PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
     v4f f = itof4(v);
     const v4i inexact = (v4i)(x + 0x01000000u > 0x02000000u);
     if (inexact[0] | inexact[1] | inexact[2] | inexact[3]) {
-        const v4i big = fge4(f, vsplatf(2147483648.0f));
+        const v4i big = (v4i)f >= 0x4F000000;  // f >= 2^31: positive floats order like their bits
         const v4i back = ftoi4((v4f)((v4i)f & ~big));
         const v4i over = big | ((v >= 0) & (back > v)) | ((v < 0) & (back < v));
         f = (v4f)((v4i)f + over);

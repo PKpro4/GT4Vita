@@ -176,7 +176,7 @@ Upper upper(std::uint32_t hi, bool flags_live) {
         case Vec: nb = operand(ft); break;
         case Bc:
             if (ft) u.shadow_reads.push_back(static_cast<int>(ft));
-            nb = ft ? std::format("vsplat(n{}[{}])", ft, bc) : std::format("vsplat({})", vf(0, static_cast<int>(bc)));
+            nb = ft ? std::format("vlane<{}>(n{})", bc, ft) : std::format("vsplat({})", vf(0, static_cast<int>(bc)));
             break;
         case Q: nb = "vfix(vsplat(r.q))"; break;
         default: nb = "vfix(vsplat(r.i))"; break;
