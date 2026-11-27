@@ -2072,3 +2072,8 @@ names (malloc, read, ...) and override glibc in a static link (`tools/collide.py
   (it undoes what the decompilers chose to write); (c) a g++ plugin/patch for vptr placement (none exists).
   The Vita ARM build has the identical problem (arm-gcc is Itanium), so this decides track B's feasibility, not the
   PC spike. Everything else on the way (compile errors, STL, ODR, arity, SDK functions) was solvable and is scripted.
+
+- **Track A experiment switch (2026-11-27, untested on the Vita):** `PS2_SKIP_FBP=11936,12576` in options.txt drops every
+  draw into those frame-buffer bases (hw.cpp, `draw`). It is a measuring switch: the picture is wrong on purpose. Compare
+  the race fps in log.txt with and without it, one list per run, to see which post-effect buffers cost the frame rate
+  (bases seen in the race: 11936, 12224, 12576, 14464). Off unless set.

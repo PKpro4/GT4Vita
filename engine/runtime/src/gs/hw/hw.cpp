@@ -3301,6 +3301,24 @@ void draw(const State &st, const Vertex *v, int count) {
     if (!ensure()) return;
     update_setup(st);
     if (!g_valid) return;
+    {
+        // PS2_SKIP_FBP=11936,12576 (options.txt): draws into those frame-buffer bases are dropped. A measuring switch
+        // (which post-effect passes cost the Vita its frame rate); the picture is wrong on purpose.
+        static const std::vector<std::uint32_t> skip = [] {
+            std::vector<std::uint32_t> r;
+            if (const char *e = std::getenv("PS2_SKIP_FBP")) {
+                for (const char *p = e; *p;) {
+                    char *end = nullptr;
+                    const unsigned long n = std::strtoul(p, &end, 10);
+                    if (end == p) { ++p; continue; }
+                    r.push_back(static_cast<std::uint32_t>(n));
+                    p = end;
+                }
+            }
+            return r;
+        }();
+        for (const std::uint32_t f : skip) if (f == g_setup.fbp) return;
+    }
     if (filter_draw(st, v)) return;
     Batch &b = g_batch;
     if (b.open && std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) flush();
