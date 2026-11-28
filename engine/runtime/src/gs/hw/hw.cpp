@@ -3591,6 +3591,19 @@ void draw(const State &st, const Vertex *v, int count) {
     if (!g_valid) return;
     if (g_skip_all) return;
     for (const std::uint32_t f : g_skip) if (f == g_setup.fbp) return;
+    if (g_setup.fbp == 12224u || g_setup.fbp == 12576u || g_setup.fbp == 11936u) {
+        // Race effect buffers (blur/bloom/heat haze, RENDERER_MAP): test 54/55 measured 2.2 -> 3.9 fps
+        // with their draws dropped, only while a race is on (the colour filter drew in the last 2 s).
+        // PS2_FAST_RACE=0 keeps them.
+        static const bool fast_race = [] {
+            const char *e = std::getenv("PS2_FAST_RACE");
+            return !e || std::strcmp(e, "0") != 0;
+        }();
+        if (fast_race) {
+            const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
+            if (seen && platform::clock_us() - seen < 2000000u) return;
+        }
+    }
     if (filter_draw(st, v)) return;
     Batch &b = g_batch;
     if (b.open && std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) flush();

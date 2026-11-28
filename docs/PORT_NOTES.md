@@ -2362,3 +2362,18 @@ game (translated code is not read from guest memory); they would need native hoo
   `[gs] CLUT loads since last: N seen, N left on the GPU or skipped, N done on the CPU, X ms in
   before_clut_load/before_read`. Read that line next: if X is most of the 10 s the cost is the flush
   inside before_read, if not it is the copy loop or the timer reads.
+
+### Test 55 results and the test 56 build (2026-11-28)
+
+- Test 55 log (bench options of test 54, with the CLUT counters): 86,154 CLUT loads seen per 30 s,
+  58,392 left on the GPU or skipped, 27,762 done on the CPU; before_clut_load/before_read take
+  2.0-2.7 s of the 4.6-5.3 s "CLUT loads" time. Render thread, same window: draw 13.2-14.5 s (texture
+  decode 3.9-4.3), uploads 6.2-7.3 s (26.8 Mpx of 29.5 Mpx into the 640 x 224 Z-format effect buffer
+  bp 12224, 3,810 uploads), downloads 2.6-4.0 s, GPU wait 7.0-8.4 s; GPU busy 16.8-17.3 s, 70% of it
+  on the 640 x 448 frame. Bench stretches (100 race frames): flat 2.7 fps, normal 2.2, no drawing 4.6,
+  effect buffers skipped 3.9, normal 2.7.
+- **Test 56 = the one final build** (GT4Vita.vpk, copy GT4Vita_test56.vpk): in a race (colour filter
+  drew in the last 2 s) draws into the effect buffers bp 12224/12576/11936 are dropped by default
+  (`PS2_FAST_RACE=0` keeps them); VIF1 V4-32 unpacks without skipping copy whole runs of quadwords;
+  CLUT counters as in 55. options.txt on the card is the normal one (bench options saved as
+  options_bench55.txt). Expected: races 2.2 -> ~3.9 fps if the stretch result carries over; not yet seen.

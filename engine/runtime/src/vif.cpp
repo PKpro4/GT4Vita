@@ -8,6 +8,7 @@
 
 #include "ps2/state.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -72,6 +73,20 @@ void run_vu(int unit, std::uint32_t address) {
 
 template <std::uint32_t Bits, std::uint32_t Components, bool Usn>
 void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std::uint32_t wl, std::uint32_t skip, const std::uint8_t *bytes, std::uint32_t num) {
+    if constexpr (Bits == 32 && Components == 4) {
+        // V4-32 with no skipping (the common vertex upload): whole runs of quadwords at once.
+        if (skip == 0) {
+            std::uint32_t n = 0;
+            while (n < num) {
+                const std::uint32_t at = addr & mask;
+                const std::uint32_t run = std::min(num - n, mask + 1 - at);
+                std::memcpy(mem + at * 16, bytes + static_cast<std::size_t>(n) * 16, static_cast<std::size_t>(run) * 16);
+                n += run;
+                addr += run;
+            }
+            return;
+        }
+    }
     std::uint32_t cycle = 0;
     for (std::uint32_t n = 0; n < num; ++n) {
         std::uint32_t value[4];
