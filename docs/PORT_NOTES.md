@@ -2439,3 +2439,13 @@ how much the cheaper palette reads already give.
   gets far beyond this (docs/STUDY_DECOMP.md 4.2).
 - Test 60: `PS2_DUMP_RAM=<n>[:path]` writes the guest RAM (32 MB) and scratchpad once, n race vblanks in. options.txt on the card has it
   (race.ram / race.spr in data/gt4vita). For reading one race frame's display list and models offline. Never committed (game data).
+
+### Hybrid converter and the next VU1 step (2026-11-28)
+
+- native/arm-compile (agent): `GP<T>` guest pointers + `native/tools/biasptr.py` convert decomp functions to run on guest memory; 7 real functions
+  (map::find 0x5F1CA0, SPEC decode 0x449440, unlock 0x576640, free-list insert 0x5758B0, path normaliser 0x577AF0, heap walk 0x572A68, s16 interpolation
+  0x56D698) give identical results to the original on 2,800 random RAM images (x86 original vs ARM under qemu-arm, synthetic buffers). Code is 12-20% larger
+  than plain ARM. A GCC patch for biased pointers (0003) was judged not worth it before ~100 converted functions (3-5 weeks).
+- Hooking one in needs its address in natives.txt, which means re-translating and recompiling the 337 EE units (hours), and the expected win for these
+  functions is small (menus ~1-5%, races none: the EE thread is idle there). So the hybrid conversions wait until a batch is worth one retranslation.
+- Doing now instead: a hand-written native VU1 program for entry 27A8, the hottest (stage 1 of the native renderer plan), checked on synthetic chunks.
