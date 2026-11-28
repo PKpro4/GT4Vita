@@ -1531,7 +1531,7 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     x1 = std::min(x1, t.w);
     y1 = std::min(y1, t.h);
     if (x0 >= x1 || y0 >= y1) return;
-    if (g_no_effect_up && (t.bp == 12224u || t.bp == 12576u || t.bp == 11936u)) {
+    if (g_no_effect_up && (t.bp == 12224u || t.bp == 12576u || t.bp == 11936u || (t.bw == 10 && t.h <= 224 && (t.psm == PSMZ32 || t.psm == PSMZ24)))) {
         // Experiment: RAM-changed uploads into the race effect buffers wait for the GPU each (gpu_wait: 4.8 ms
         // each, 8-9.6 s of the render thread per 30 s in test 57), and their draws are dropped anyway.
         const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
@@ -3627,7 +3627,8 @@ void draw(const State &st, const Vertex *v, int count) {
     if (g_skip_all) return;
     for (const std::uint32_t f : g_skip) if (f == g_setup.fbp) return;
     for (const auto &f : g_skip_fb) if (f.first == g_setup.fbp && f.second == g_setup.fbw) return;
-    if (g_setup.fbp == 12224u || g_setup.fbp == 12576u || g_setup.fbp == 11936u) {
+    if (g_setup.fbp == 12224u || g_setup.fbp == 12576u || g_setup.fbp == 11936u || (g_setup.fbw == 10 && (g_setup.fpsm == PSMZ32 || g_setup.fpsm == PSMZ24 || storage(g_setup.fpsm) == PSMZ32))) {
+        // (test 58: another race had the effect buffers at bp 13632/13664/13696, so a Z-format colour target 640 wide counts too)
         // Race effect buffers (blur/bloom/heat haze, RENDERER_MAP): test 54/55 measured 2.2 -> 3.9 fps
         // with their draws dropped, only while a race is on (the colour filter drew in the last 2 s).
         // PS2_FAST_RACE=0 keeps them.

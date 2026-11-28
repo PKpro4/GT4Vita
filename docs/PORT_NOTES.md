@@ -2419,3 +2419,11 @@ how much the cheaper palette reads already give.
   race; `PS2_PAL_CPU=1` / step `palcpu=1` decodes palette textures that live in RAM with their CLUT on the CPU (once
   per texture and CLUT) and samples them with hardware bilinear. options.txt on the card = the bench (options_bench58.txt):
   baseline, noup, palcpu, baseline, both, baseline.
+
+### Test 58 results and the test 59 build (2026-11-28)
+
+- Test 58 log (short, 2 bench steps): the race was a different one, with the effect buffers at bp 13632/13664/13696
+  (Z-format, 640 x 224), not 12224/12576/11936, so "fast race" and "noup" did nothing there (1.8-1.9 fps). The bases depend on
+  the race. Test 59 recognises them by format instead: a 640-wide Z-format (PSMZ32/Z24) colour target, 224 high.
+- Test 59 bench (options.txt on the card, copy options_bench59.txt): old behaviour, effects off, + no uploads, + CPU
+  palette decode, no uploads only, old behaviour again.
