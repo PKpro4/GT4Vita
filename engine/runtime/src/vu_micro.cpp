@@ -795,6 +795,7 @@ void code_changed(int unit) {
 void register_programs(const Program *programs, std::uint32_t count) {
     for (std::uint32_t i = 0; i < count; ++i)
         if (programs[i].function) g_programs[programs[i].key] = programs[i].function;
+    register_native_programs();
 }
 
 // Hand-written VU1 programs (vu1_natives.cpp), by program key: they replace the translated
@@ -803,7 +804,36 @@ std::unordered_map<std::uint64_t, ProgramFn> &native_programs() {
     static std::unordered_map<std::uint64_t, ProgramFn> m;
     return m;
 }
-void register_native_program(std::uint64_t key, ProgramFn fn) { native_programs()[key] = fn; }
+std::unordered_map<ProgramFn, NativeLiveOut> &native_live() {
+    static std::unordered_map<ProgramFn, NativeLiveOut> m;
+    return m;
+}
+void register_native_program(std::uint64_t key, ProgramFn fn, const NativeLiveOut *live) {
+    native_programs()[key] = fn;
+    if (live) native_live()[fn] = *live;
+}
+struct NativeStats {
+    const char *name;
+    const char *const *labels;
+    const std::uint64_t *values;
+    int count;
+};
+std::vector<NativeStats> &native_stats() {
+    static std::vector<NativeStats> v;
+    return v;
+}
+void register_native_stats(const char *name, const char *const *labels, const std::uint64_t *values, int count) { native_stats().push_back({name, labels, values, count}); }
+void print_native_stats() {
+    for (const NativeStats &s : native_stats()) {
+        std::string line;
+        char part[96];
+        for (int i = 0; i < s.count; ++i) {
+            std::snprintf(part, sizeof part, "%s%s %llu", i ? ", " : "", s.labels[i], static_cast<unsigned long long>(s.values[i]));
+            line += part;
+        }
+        std::fprintf(stderr, "[vu] hand-written %s: %s\n", s.name, line.c_str());
+    }
+}
 bool g_kick_dry = false;  // a checked run: kicks are logged, not sent
 std::atomic<std::uint64_t> g_native_calls{0}, g_native_checks{0}, g_native_mismatches{0};
 
@@ -828,6 +858,8 @@ std::uint64_t interpreted_calls() { return g_interpreted_calls.load(std::memory_
 // Registers, flags, VU1 memory, kick addresses and where each left for the interpreter must agree.
 void check_native(ProgramFn reference, ProgramFn native) {
     static std::uint8_t before_mem[16384], native_mem[16384];
+    const auto live_it = native_live().find(native);
+    const NativeLiveOut *live = live_it == native_live().end() ? nullptr : &live_it->second;
     const Vu0Regs before = g_vu1;
     std::memcpy(before_mem, g_vu1_mem, sizeof before_mem);
     std::vector<std::uint32_t> native_kicks, kicks;
@@ -847,7 +879,21 @@ void check_native(ProgramFn reference, ProgramFn native) {
     g_capture = nullptr;
     g_kick_log = nullptr;
     g_native_checks.fetch_add(1, std::memory_order_relaxed);
-    if (escape != native_escape || std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(native_mem, g_vu1_mem, sizeof native_mem) != 0 || kicks != native_kicks) {
+    bool regs_same;
+    if (!live) regs_same = std::memcmp(&after, &g_vu1, sizeof after) == 0;
+    else {
+        const Vu0Regs &t = g_vu1;
+        regs_same = true;
+        for (int i = 0; i < 32; ++i)
+            if ((live->vf >> i & 1u) && std::memcmp(&after.vf[i], &t.vf[i], 16) != 0) regs_same = false;
+        for (int i = 0; i < 16; ++i)
+            if ((live->vi >> i & 1u) && after.vi[i] != t.vi[i]) regs_same = false;
+        if ((live->acc && std::memcmp(&after.acc, &t.acc, 16) != 0) || (live->q && after.q != t.q) || (live->p && after.p != t.p) || (live->i && after.i != t.i) ||
+            (live->r && after.r != t.r) || (live->mac && after.mac != t.mac) || (live->status && after.status != t.status) || (live->clip && after.clip != t.clip) ||
+            (live->tpc && after.tpc != t.tpc))
+            regs_same = false;
+    }
+    if (escape != native_escape || !regs_same || std::memcmp(native_mem, g_vu1_mem, sizeof native_mem) != 0 || kicks != native_kicks) {
         if (g_native_mismatches.fetch_add(1, std::memory_order_relaxed) < 10) {
             int vf = -1, word = -1;
             for (int i = 0; i < 32 && vf < 0; ++i)
@@ -1299,6 +1345,10 @@ void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
 }
 
 __attribute__((weak)) void register_generated_vu() {}
+
+namespace ps2::vu {
+__attribute__((weak)) void register_native_programs() {}
+}
 
 namespace ps2::vu {
 

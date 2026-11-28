@@ -20,7 +20,19 @@ void code_changed(int unit);
 Vu0Regs &regs(int unit);
 std::uint64_t interpreted_calls();
 // Hand-written VU1 programs (vu1_natives.cpp) and their checks against the translated ones.
-void register_native_program(std::uint64_t key, void (*fn)(Vu0Regs &, std::uint8_t *));
+// `live` says which registers check_native compares (the VU state that later programs can read);
+// null compares them all. VU1 memory, the kicks and the exit are always compared in full.
+struct NativeLiveOut {
+    std::uint32_t vf = 0xFFFFFFFFu;  // bit n: vf n
+    std::uint16_t vi = 0xFFFFu;      // bit n: vi n
+    bool acc = true, q = true, p = true, i = true, r = true, mac = true, status = true, clip = true, tpc = true;
+};
+void register_native_program(std::uint64_t key, void (*fn)(Vu0Regs &, std::uint8_t *), const NativeLiveOut *live = nullptr);
+// Per-program counters (chunks, vertices, clip-path hits ...), printed in the "[vu] hand-written" line.
+void register_native_stats(const char *name, const char *const *labels, const std::uint64_t *values, int count);
+void print_native_stats();
+// Defined by the game (games/<game>/vu1_natives.cpp, linked into the executable); the runtime has an empty weak one.
+void register_native_programs();
 std::uint64_t native_calls();
 std::uint64_t native_checks();
 std::uint64_t native_mismatches();

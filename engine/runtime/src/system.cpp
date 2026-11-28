@@ -736,6 +736,7 @@ void report_vu_time() {
         std::fprintf(stderr, "[vu] hand-written VU1 programs so far: %llu calls, %llu checked against the translated ones, %llu differed%s\n",
                      static_cast<unsigned long long>(vu::native_calls()), static_cast<unsigned long long>(vu::native_checks()),
                      static_cast<unsigned long long>(vu::native_mismatches()), vu::native_mismatches() ? " (see [vu-native] lines)" : "");
+    vu::print_native_stats();
     vif::unpack_report();
     if (!programs.empty())
         std::fprintf(stderr, "[vu] VU1 programs since last (own time, waits taken out): %.0f ms in %llu calls; slowest: %s\n", static_cast<double>(total) / 1e3,

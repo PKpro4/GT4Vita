@@ -155,6 +155,12 @@ if(PS2_GENERATED)
     add_executable(ps2run host/main.cpp host/gt4_core.cpp)
     find_package(ZLIB REQUIRED)
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime ZLIB::ZLIB)
+    # Hand-written VU1 programs of the game (PS2_VU_NATIVE=1 turns them on); linked into the executable
+    # itself so that its strong register_native_programs() replaces the weak one of the runtime
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/gt4/vu1_natives.cpp")
+        target_sources(ps2run PRIVATE games/gt4/vu1_natives.cpp)
+        set_source_files_properties(games/gt4/vu1_natives.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src;${CMAKE_CURRENT_SOURCE_DIR}/games/gt4")
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)
