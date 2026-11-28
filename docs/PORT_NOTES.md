@@ -2325,3 +2325,13 @@ doubles (it follows emulated time). Game speed relative to real time goes up.
 - **Test 54** (on the card as GT4Vita.vpk and GT4Vita_test54.vpk) = test 53 plus one log line,
   `[vita] address map: code, data, stack, malloc 1/32 MB, mem block 32 MB, g_ram`. It answers where
   the Vita puts this app's memory (study step 1) on the owner's next normal run.
+
+### Test 54 results (2026-11-28): address map, race bench
+
+- Address map of the app: code 0x81054369, data/bss 0x83c03d48, `g_ram` 0x83c11dc0, stack 0x866ffd60,
+  malloc 0x86a06160 / 0x86b06168, a 32 MB mem block 0x8e800000. All user memory is in 0x81000000-0x8FFFFFFF;
+  nothing near 0x00100000, so only the biased-pointer scheme works (guest a = host - g_ram).
+- Race bench (100 race frames per stretch): flat shader 2.67 fps, normal ~2.2, **no drawing 4.6**, effect
+  buffers skipped 3.8, normal again ~2.2-2.6. So the VU1/emulation ceiling is now ~4.6 fps (was 1.46) and
+  skipping the blur/bloom buffers is worth about +50%. Emulation thread waits 89-92% on the VU ring.
+- Next lever for races: less geometry per frame (draw distance, LODs): study agent writes docs/STUDY_LOD.md.
