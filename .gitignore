@@ -29,3 +29,4 @@ build-*/
 *.self
 eboot.bin
 param.sfo
+__pycache__/
