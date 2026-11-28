@@ -2493,3 +2493,13 @@ Not done: render scale (needs the GL sites the GPU agent just edited), framebuff
 
 - VU1 natives added: 2058, 1B88, 1508 (1M chains each, 0 mismatches; 2300 and 10A8 not written). Note engine/games/ is gitignored: vu1_natives.* are not in git.
 - PS2_RENDER_SCALE (hw.cpp, docs/RENDER_SCALE_NOTES.md, native/tools/renderscale): 640-wide PSMCT32 targets at bp 6720 only, snaps to eighths 0.5-1.0; 1.0 = identity by code argument, not binary compare. Estimated GPU time on the frame 40-55% at 0.5, 65-75% at 0.75. options_test65.txt has 0.75; options_noscale.txt / options_scale50.txt.
+
+### Test 64 result (read 2026-11-28 17:30) and test 65 additions
+
+- Test 64 on the Vita: pictures correct (race screenshot fine, minimap white). FAST_GIF/UNPACK/IMAGE all ran ('on' lines), natives 0 differed in 25,845 checked, 2978/2908 shape fallbacks 0 (was 26-29%).
+- Race render thread (sampled): primitives into batches (hw::draw) 22%, GPU wait 17-19%, GIF decode 16-17%, texture decodes 8-9%, image transfers 6-8%, present 4-8%.
+  Still full (GIF packets 29.5 s of 30). CLUT loads 7.4-7.6 s per 30 s: ~90,000 loads, half left on the GPU, 3.3-3.9 s of 'deciding keep-on-GPU' (flushes included) and 2.8-3.8 s in before_clut_load/before_read.
+  GPU waits: before upload writes 243 x 21 ms = 5.1 s; before download reads 239 x 6.9 ms = 1.6 s (PS2_GPU_EPOCH_WAIT off: skipped 0).
+  VU thread: hand-written 8.0-8.2 s, VIF1 transfer/unpack 6.8-7.2 s, translated microcode 3.7-4.3 s, waits on space in the render ring 7.2-8.1 s (render thread bound). Image transfers: C32 blocks 262 MB in 2.9 s.
+- Test 65 adds: sprite_rect's 8 std::fmod calls per colour-filter sprite (about 215,000 sprites per 30 s; libm call on 32-bit ARM) replaced by an integer test, equal on 20M doubles (native/tools/gifpath/whole_test.cpp);
+  options_test65.txt turns on PS2_GPU_EPOCH_WAIT=1 (the 5.1 s + 1.6 s of waits above are what it targets) and PS2_RENDER_SCALE=0.75.

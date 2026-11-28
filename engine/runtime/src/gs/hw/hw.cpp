@@ -3794,8 +3794,17 @@ bool filter_shaped(const State &st, const Setup &s) { return !filter_off() && (s
 
 // The sprite's corners as whole pixels and texels; false when it is not on whole ones.
 bool sprite_rect(const Vertex *v, Rect &r) {
+    // (std::fmod on doubles is a libm call on the Vita's 32-bit ARM, 8 times per colour filter sprite, ~215,000 sprites per 30 s of race: integer test instead,
+    // equal to the fmod form for every double: native/tools/gifpath/whole_test.cpp)
     const auto whole = [](double a, std::uint32_t &out) {
-        if (a < 0 || std::fmod(a, 16.0) != 0) return false;
+        if (a < 0) return false;
+        if (a < 1073741824.0) {
+            const std::uint32_t ia = static_cast<std::uint32_t>(a);
+            if (static_cast<double>(ia) != a || (ia & 15u)) return false;
+            out = ia >> 4;
+            return true;
+        }
+        if (std::fmod(a, 16.0) != 0) return false;
         out = static_cast<std::uint32_t>(a / 16);
         return true;
     };
