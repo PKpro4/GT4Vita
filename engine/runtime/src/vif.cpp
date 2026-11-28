@@ -1,4 +1,5 @@
 #include "vif.hpp"
+#include "ps2/platform.hpp"
 
 #include "dmac.hpp"
 #include "gs/gif.hpp"
@@ -138,7 +139,23 @@ constexpr FastUnpack kFastUnpack[4][4][2] = {
     {{fast_pair<16>(1, false), fast_pair<16>(1, true)}, {fast_pair<16>(2, false), fast_pair<16>(2, true)}, {fast_pair<16>(3, false), fast_pair<16>(3, true)}, {fast_pair<16>(4, false), fast_pair<16>(4, true)}},
 };
 
+// VU1 unpack statistics for the 30 s log line (unit 1 only, which runs on the VU thread): calls, quadwords through the fast path
+// and through the general loop, and the time of every 16th call (clock reads cost on the Vita), scaled up when printed.
+std::uint64_t g_up_calls, g_up_fast_qw, g_up_slow_qw, g_up_sampled_us, g_up_sampled_n;
+std::uint64_t g_up_shown[5];
+
+void unpack_inner(int unit, std::uint32_t cmd, const std::uint32_t *data);
+
 void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data) {
+    if (unit != 1) return unpack_inner(unit, cmd, data);
+    if ((++g_up_calls & 15u) != 0) return unpack_inner(unit, cmd, data);
+    const std::uint64_t t0 = platform::clock_us();
+    unpack_inner(unit, cmd, data);
+    g_up_sampled_us += platform::clock_us() - t0;
+    ++g_up_sampled_n;
+}
+
+void unpack_inner(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     Unit &u = state(unit);
     const bool dry = shadow(unit);
     if (dry && u.mode != 2) {
@@ -169,10 +186,12 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     std::uint8_t *mem = dry ? g_dry_run : vu_data(unit);
     const std::uint32_t wrap = vu_qwords(unit);
     if (!masked && u.mode == 0 && !(wl > cl) && !(vn == 3 && vl == 3)) {
+        if (unit == 1) g_up_fast_qw += num;
         kFastUnpack[vl][vn][usn ? 1 : 0](mem, wrap - 1, addr, wl, cl - wl, reinterpret_cast<const std::uint8_t *>(data), num);
         u.num = 0;
         return;
     }
+    if (unit == 1) g_up_slow_qw += num;
     for (std::uint32_t n = 0; n < num; ++n) {
         const bool fill = wl > cl && cycle >= cl;
         std::uint32_t value[4] = {0, 0, 0, 0};
@@ -310,6 +329,15 @@ void reset() {
 }
 
 void reset_vu_side() { g_vu_side = Unit{}; }
+
+void unpack_report() {
+    const std::uint64_t calls = g_up_calls - g_up_shown[0], fast = g_up_fast_qw - g_up_shown[1], slow = g_up_slow_qw - g_up_shown[2];
+    const std::uint64_t us = g_up_sampled_us - g_up_shown[3], n = g_up_sampled_n - g_up_shown[4];
+    std::fprintf(stderr, "[vu] VIF1 unpacks since last: %llu calls, %llu quadwords on the fast path, %llu on the general loop; sampled %.2f us a call, about %.0f ms in all\n",
+                 static_cast<unsigned long long>(calls), static_cast<unsigned long long>(fast), static_cast<unsigned long long>(slow), n ? static_cast<double>(us) / static_cast<double>(n) : 0.0,
+                 n ? static_cast<double>(us) / static_cast<double>(n) * static_cast<double>(calls) / 1e3 : 0.0);
+    g_up_shown[0] = g_up_calls, g_up_shown[1] = g_up_fast_qw, g_up_shown[2] = g_up_slow_qw, g_up_shown[3] = g_up_sampled_us, g_up_shown[4] = g_up_sampled_n;
+}
 
 void stats() {
     for (int u = 0; u < 2; ++u) {

@@ -2434,7 +2434,7 @@ how much the cheaper palette reads already give.
   again 3.88 (later on the track, so stretches are NOT comparable: the same setting ran 1.5x faster further on). Conclusions: effects off by
   format works (+35%); noup and palcpu do nothing measurable (upload cost is per-upload GPU waits on the small 64-wide targets, not the
   effect buffer); nearest palettes only cheapen the GPU, which is not the limit. Screenshot of a race with these on looks right (Nuerburgring).
-- Menus: the overlay shows 35-45 fps in menus now (flip cycle 2 + earlier work), so menus are near the owner's 30 fps goal. The race (2.5-3.9 fps)
+- Menus: CORRECTION (owner, same day): menus run at about 20 fps on the overlay, not 35-45 (I had read early log windows that were intro movies). The goal of a stable 30 is NOT reached. The race (2.5-3.9 fps)
   is the open problem, and it is held by the VU1 thread plus the render thread together. Only a renderer that bypasses VU1 + GS emulation
   gets far beyond this (docs/STUDY_DECOMP.md 4.2).
 - Test 60: `PS2_DUMP_RAM=<n>[:path]` writes the guest RAM (32 MB) and scratchpad once, n race vblanks in. options.txt on the card has it

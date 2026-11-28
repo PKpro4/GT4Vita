@@ -169,7 +169,7 @@ pass skips need natives (render_reflection 0x003411D0, projection shadow, back m
 
 ## After test 59 (2026-11-28): the hybrid + native renderer plan, with honest numbers
 
-- Menus: overlay 35-45 fps now (goal 30 reached for menus). Race: 2.5-3.9 fps, held by the VU1 thread and the render thread together.
+- Menus: about 20 fps on the overlay (owner's correction; goal 30 not reached). Race: 2.5-3.9 fps, held by the VU1 thread and the render thread together.
 - docs/NATIVE_RENDERER_DESIGN.md (study agent, code reading only, nothing run): all 72 VU1 .bin are one 16 KB image; ~66% of VU1 time is the
   clip+cull variant (entries 1C78, 27A8, 2908, 2978), the guest never builds vertices (REF tags to VIF packets stored in the model data).
   Stages and guessed race fps: (1) native NEON draw stage replacing the hot VU1 entries: VU1 time 8.4 s -> ~1.5 s per 30 s, race stays ~2.5 (render thread
