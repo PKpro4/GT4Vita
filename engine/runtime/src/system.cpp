@@ -240,8 +240,38 @@ void menu_flip_cycle() {
 }
 }
 
+// PS2_DUMP_RAM=<n>[:path]: after n vblanks of race (the GS side saw a race frame in the last 2 s) the 32 MB of guest RAM and the
+// scratchpad go to <path>.ram / <path>.spr (default ux0:data/gt4vita/race or ./race), once. For reading the display list and models
+// of a race frame offline (docs/STUDY_DECOMP.md 4.2, level 1 of the native renderer). The files are the owner's game data: never committed.
+void dump_ram_in_race() {
+    static const char *const spec = std::getenv("PS2_DUMP_RAM");
+    if (!spec) return;
+    static std::uint64_t race_frames = 0;
+    static bool done = false;
+    if (done) return;
+    const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
+    if (!seen || platform::clock_us() - seen >= 2000000u) return;
+    char *end = nullptr;
+    const unsigned long n = std::strtoul(spec, &end, 10);
+    if (++race_frames < n) return;
+    done = true;
+    std::string path = *end == ':' ? std::string(end + 1) : std::string("race");
+    for (const char *ext : {".ram", ".spr"}) {
+        std::FILE *f = std::fopen((path + ext).c_str(), "wb");
+        if (!f) {
+            std::fprintf(stderr, "[dump] cannot write %s%s\n", path.c_str(), ext);
+            continue;
+        }
+        if (ext[1] == 'r') std::fwrite(g_ram, 1, kRamSize, f);
+        else std::fwrite(g_spr, 1, kScratchpadSize, f);
+        std::fclose(f);
+        std::fprintf(stderr, "[dump] wrote %s%s\n", path.c_str(), ext);
+    }
+}
+
 void vblank() {
     ++g_frames;
+    dump_ram_in_race();
     menu_flip_cycle();
     time_frames();
     apply_presses();

@@ -2427,3 +2427,15 @@ how much the cheaper palette reads already give.
   the race. Test 59 recognises them by format instead: a 640-wide Z-format (PSMZ32/Z24) colour target, 224 high.
 - Test 59 bench (options.txt on the card, copy options_bench59.txt): old behaviour, effects off, + no uploads, + CPU
   palette decode, no uploads only, old behaviour again.
+
+### Test 59 results, test 60 build (2026-11-28)
+
+- Test 59 bench (clock-time per 100 race frames): old 1.88 fps, effects off 2.53, + no effect uploads 2.57, + CPU palettes 2.45, no uploads
+  again 3.88 (later on the track, so stretches are NOT comparable: the same setting ran 1.5x faster further on). Conclusions: effects off by
+  format works (+35%); noup and palcpu do nothing measurable (upload cost is per-upload GPU waits on the small 64-wide targets, not the
+  effect buffer); nearest palettes only cheapen the GPU, which is not the limit. Screenshot of a race with these on looks right (Nuerburgring).
+- Menus: the overlay shows 35-45 fps in menus now (flip cycle 2 + earlier work), so menus are near the owner's 30 fps goal. The race (2.5-3.9 fps)
+  is the open problem, and it is held by the VU1 thread plus the render thread together. Only a renderer that bypasses VU1 + GS emulation
+  gets far beyond this (docs/STUDY_DECOMP.md 4.2).
+- Test 60: `PS2_DUMP_RAM=<n>[:path]` writes the guest RAM (32 MB) and scratchpad once, n race vblanks in. options.txt on the card has it
+  (race.ram / race.spr in data/gt4vita). For reading one race frame's display list and models offline. Never committed (game data).
