@@ -47,7 +47,7 @@ for f in os.listdir(os.path.join(ROOT, "include/stl")):
 SHIM = os.path.join(HERE, "shim")
 INC = ([os.path.join(os.environ["PRE"], "include")] if os.environ.get("PRE") else []) + [PATCH, os.path.join(HERE, "shim", "override"), os.path.join(ROOT, "port", "include"), os.path.join(ROOT, "include"),
        os.path.join(ROOT, "include", "stl"), os.path.join(ROOT, "include", "shim"), SHIM]
-COMMON = ["-c", "-w", "-O0", "-g0", "-fno-builtin", "-Dasm=__asm__", "-DGT4_HOST",
+COMMON = ["-c", "-w", "-O0", "-g0", "-fno-builtin", "-fno-short-enums", "-Dasm=__asm__", "-DGT4_HOST",
           "-include", os.path.join(SHIM, "gt4_ps2_shim.h")] + [x for i in INC for x in ("-I", i)]
 CF = ["-std=gnu89", "-fpermissive"]
 CXF = ["-std=gnu++98", "-fpermissive", "-fno-exceptions", "-fno-rtti"]

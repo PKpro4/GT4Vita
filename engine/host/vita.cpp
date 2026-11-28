@@ -10,6 +10,7 @@
 
 #include "vita.hpp"
 
+#include "ps2/memory.hpp"
 #include "ps2/platform.hpp"
 
 #include <psp2/io/fcntl.h>
@@ -226,6 +227,21 @@ void vita_setup(int &argc, char **&argv) {
     std::fprintf(stderr, "[vita] GT4Vita start: ARM %d MHz, free memory: user %.1f MB, cdram %.1f MB, phycont %.1f MB\n", scePowerGetArmClockFrequency(),
                  info.size_user / 1048576.0, info.size_cdram / 1048576.0, info.size_phycont / 1048576.0);
     std::fprintf(stderr, "[vita] %s\n", ps2::platform::choose_clock());
+    {
+        // Address map of this app, for the native-build pointer scheme (docs/STUDY_DECOMP.md 1.3).
+        int on_stack = 0;
+        static int in_data = 0;
+        void *m1 = std::malloc(1 << 20), *m32 = std::malloc(32 << 20);
+        const SceUID blk = sceKernelAllocMemBlock("addrprobe", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, 32 << 20, nullptr);
+        void *bb = nullptr;
+        if (blk >= 0) sceKernelGetMemBlockBase(blk, &bb);
+        std::fprintf(stderr, "[vita] address map: code %p, data %p, stack %p, malloc 1 MB %p, malloc 32 MB %p, mem block 32 MB %p, g_ram %p\n",
+                     reinterpret_cast<void *>(&vita_keep_awake), static_cast<void *>(&in_data), static_cast<void *>(&on_stack), m1, m32, bb,
+                     static_cast<void *>(ps2::g_ram));
+        if (blk >= 0) sceKernelFreeMemBlock(blk);
+        std::free(m1);
+        std::free(m32);
+    }
 
     std::vector<std::string> extra;
     std::istringstream lines(read_options());

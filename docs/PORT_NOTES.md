@@ -2309,3 +2309,19 @@ doubles (it follows emulated time). Game speed relative to real time goes up.
   by a load-time base (`native/tools/pointer_map.py` classifies them) or put a base add in every
   access. Not decided; each needs a real link and a Vita run to prove.
 - Not done tonight: the link, the kernel/SIF/GS layer, the renderer. No game code was run.
+
+### Track B: the study, the pointer decision and test 54 (2026-11-28)
+
+- `docs/STUDY_DECOMP.md` (study agent, 478 lines) is the reference now. Main points: no scheme that
+  needs the Vita to grant PS2 addresses can work; the **biased-pointer hybrid** is the chosen path:
+  keep the recompiled runtime as the base, run decomp-compiled ARM functions on guest memory through
+  typed guest pointers (guest address = host address - constant, one add per access), replace
+  functions one at a time, each checked by the shadow harness. Host-pointer link-time symbolisation
+  stays the all-or-nothing alternative (8-14 weeks, needs ~1,950 functions that have no C).
+- New blockers found there and handled/queued: `-fno-short-enums` added to build_vita2.py (done);
+  `long` is 64-bit in ee-gcc (1,182 files, not done); 140 files with literal PS2 addresses.
+- Honest expectation: the first hybrid natives (inflate, libstream locks, symbol lookups, SPEC
+  rows) are worth 12-20% of menu time together, not 30 fps; race fps needs the render/VU1 side.
+- **Test 54** (on the card as GT4Vita.vpk and GT4Vita_test54.vpk) = test 53 plus one log line,
+  `[vita] address map: code, data, stack, malloc 1/32 MB, mem block 32 MB, g_ram`. It answers where
+  the Vita puts this app's memory (study step 1) on the owner's next normal run.
