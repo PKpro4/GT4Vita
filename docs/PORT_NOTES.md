@@ -2449,3 +2449,13 @@ how much the cheaper palette reads already give.
 - Hooking one in needs its address in natives.txt, which means re-translating and recompiling the 337 EE units (hours), and the expected win for these
   functions is small (menus ~1-5%, races none: the EE thread is idle there). So the hybrid conversions wait until a batch is worth one retranslation.
 - Doing now instead: a hand-written native VU1 program for entry 27A8, the hottest (stage 1 of the native renderer plan), checked on synthetic chunks.
+
+### Test 61/62 (2026-11-28): menu log of test 60, native VU1 27A8, faster image writes and fingerprints
+
+- Menu log (test 60, 30 s windows): emulation 31 fps with 27% waiting on the render thread, so the menu is render-thread-bound again: GIF packets 28.6 s of 30 s
+  (image transfers 14.6 s, CLUT loads 7.8 s of which 2.5 s in before_clut_load, texture decodes 8.7 s). Image traffic per 30 s: psm 13 (8-bit) 210 MB in 12.6k pieces,
+  psm 00 75 MB, psm 14 26 MB. Texture decodes: ~4.2k real decodes (~0.7 ms each, 8 index images re-sent every frame) plus ~21k fingerprint hits; the fingerprint
+  (scalar 64-bit xxHash rounds) is estimated at ~6 s of the 8.7 s.
+- Test 62 changes: `write_row8_raw` / `write_row32_raw` in gs.cpp for PSMT8 / PSMCT32 image transfers (no widening, page base once per run; equal to write_row on
+  random data, native/tools/gswrite); NEON fingerprint in hw.cpp (4 x 32-bit lanes, 64 B a step; only compared with itself); VIF1 unpack counters.
+- Test 61: native VU1 entry 27A8 (PS2_VU_NATIVE=1, PS2_VU_NATIVE_CHECK=1 checks every call), see native/tools/vu1native/REPORT.md.

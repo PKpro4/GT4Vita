@@ -4,12 +4,18 @@
 // the destination in ways fixed-function blending cannot (DATE, partial FBMSK).
 
 #include "hw.hpp"
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 #include "gl.hpp"
 
 #include "ps2/platform.hpp"
 #include "ps2/system.hpp"
 
 #ifndef __vita__
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #endif
@@ -2308,6 +2314,26 @@ std::uint64_t fingerprint(const std::uint8_t *m, std::size_t n) {
     };
     std::uint64_t a = k1, b = k2, c = n;
     std::size_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    // 64 bytes a step on four 32-bit-lane accumulators (the scalar xxHash rounds above are 64-bit multiplies, slow on the Vita's 32-bit ARM). Only ever
+    // compared with a fingerprint made by this same function, so the values need not match the scalar ones.
+    if (n >= 64) {
+        const uint32x4_t m1 = vdupq_n_u32(0x9E3779B1u), m2 = vdupq_n_u32(0x85EBCA77u);
+        uint32x4_t s0 = vdupq_n_u32(0x243F6A88u), s1 = vdupq_n_u32(0x85A308D3u), s2 = vdupq_n_u32(0x13198A2Eu), s3 = vdupq_n_u32(0x03707344u);
+        for (; i + 64 <= n; i += 64) {
+            const uint32x4_t v0 = vreinterpretq_u32_u8(vld1q_u8(m + i)), v1 = vreinterpretq_u32_u8(vld1q_u8(m + i + 16));
+            const uint32x4_t v2 = vreinterpretq_u32_u8(vld1q_u8(m + i + 32)), v3 = vreinterpretq_u32_u8(vld1q_u8(m + i + 48));
+            s0 = vmlaq_u32(vorrq_u32(vshlq_n_u32(s0, 13), vshrq_n_u32(s0, 19)), v0, m2);
+            s1 = vmlaq_u32(vorrq_u32(vshlq_n_u32(s1, 13), vshrq_n_u32(s1, 19)), v1, m2);
+            s2 = vmlaq_u32(vorrq_u32(vshlq_n_u32(s2, 13), vshrq_n_u32(s2, 19)), v2, m2);
+            s3 = vmlaq_u32(vorrq_u32(vshlq_n_u32(s3, 13), vshrq_n_u32(s3, 19)), v3, m2);
+            s0 = vmulq_u32(s0, m1), s1 = vmulq_u32(s1, m1), s2 = vmulq_u32(s2, m1), s3 = vmulq_u32(s3, m1);
+        }
+        std::uint32_t w[16];
+        vst1q_u32(w, s0), vst1q_u32(w + 4, s1), vst1q_u32(w + 8, s2), vst1q_u32(w + 12, s3);
+        for (int k = 0; k < 16; k += 2) a = round(a, static_cast<std::uint64_t>(w[k]) | static_cast<std::uint64_t>(w[k + 1]) << 32);
+    }
+#endif
     for (; i + 16 <= n; i += 16) {
         std::uint64_t x, y;
         std::memcpy(&x, m + i, 8);

@@ -305,6 +305,12 @@ std::size_t g_carried = 0;
 // Image transfer bytes and calls by format, for the stats line (no clock reads: they cost).
 std::uint64_t g_image_bytes[64], g_image_calls[64];
 
+// Straight-from-the-bytes row writers for the two formats that carry almost all image traffic (8-bit indexed, 32-bit colour): no widening
+// to u32, no lambda, and the page base worked out once per page run (the pages are 8 KB aligned, so the wrap is done once). Same results as
+// write_row (checked against it on random data, see native/tools/gswrite).
+void write_row8_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in);
+void write_row32_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in);
+
 void feed_image(const std::uint8_t *data, std::size_t bytes) {
     const PartTimer timed(g_part_us[0], "image transfers");
     const std::uint32_t image_psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
@@ -341,6 +347,24 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
         // One loop per size: a memcpy of bits / 8 bytes was a library call per pixel (test
         // 20: the movie's 640x448 frames took a third of the render thread).
         const std::uint8_t *from = data + bit / 8;
+        if (bits == 8 && psm == PSMT8) {
+            write_row8_raw(dbp, dbw, x, (dsay + g_transfer.y) & 0x7FFu, n, from);
+            bit += static_cast<std::size_t>(n) * 8;
+            if ((g_transfer.x += n) >= rrw) {
+                g_transfer.x = 0;
+                if (++g_transfer.y >= rrh) g_transfer.active = false;
+            }
+            continue;
+        }
+        if (bits == 32 && psm == PSMCT32) {
+            write_row32_raw(dbp, dbw, x, (dsay + g_transfer.y) & 0x7FFu, n, from);
+            bit += static_cast<std::size_t>(n) * 32;
+            if ((g_transfer.x += n) >= rrw) {
+                g_transfer.x = 0;
+                if (++g_transfer.y >= rrh) g_transfer.active = false;
+            }
+            continue;
+        }
         switch (bits) {
         case 32: std::memcpy(values, from, n * 4u); break;
         case 16:
@@ -672,6 +696,33 @@ void write_row(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint3
     default: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { put<std::uint32_t>(p + o, *in++); }); break;
     }
 }
+
+namespace {
+void write_row8_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in) {
+    static std::uint16_t off[64][128];
+    static bool ready = false;
+    if (!ready) {
+        for (int j = 0; j < 64; ++j)
+            for (int i = 0; i < 128; ++i) off[j][i] = static_cast<std::uint16_t>(g_off8[j][i]);
+        ready = true;
+    }
+    const std::uint16_t *line = off[y & 63];
+    for (const std::uint32_t end = x + n; x < end;) {
+        std::uint8_t *page = g_memory + wrap(page_address(bp, bw, x, y, 128, 64));
+        const std::uint32_t stop = std::min(end, (x | 127u) + 1);
+        for (; x < stop; ++x) page[line[x & 127]] = *in++;
+    }
+}
+
+void write_row32_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in) {
+    const std::uint32_t *line = g_off32[y & 31];
+    for (const std::uint32_t end = x + n; x < end;) {
+        std::uint8_t *page = g_memory + wrap(page_address(bp, bw, x, y, 64, 32));
+        const std::uint32_t stop = std::min(end, (x | 63u) + 1);
+        for (; x < stop; ++x, in += 4) std::memcpy(page + line[x & 63], in, 4);
+    }
+}
+} // namespace
 
 void init() {
     static bool built = false;
