@@ -469,7 +469,7 @@ bool g_flat = false, g_skip_all = false, g_no_remap4 = false;
 std::vector<std::uint32_t> g_skip;  // frame-buffer bases whose draws are dropped
 // Experiments (options file / PS2_BENCH steps): palette textures without bilinear (PS2_NEAREST_PAL, step nearest=1), draws
 // into a base with a given width dropped (PS2_SKIP_FB=6720:2+..., step skipfb=...), race effect buffers dropped (PS2_FAST_RACE=0 / step fast=0).
-bool g_nearest_pal = false, g_fast_race = true;
+bool g_nearest_pal = false, g_fast_race = true, g_pal_cpu = false, g_no_effect_up = false;  // g_no_effect_up: PS2_NO_EFFECT_UPLOAD / step noup  // g_pal_cpu: PS2_PAL_CPU / step palcpu=1, see bind_texture
 std::vector<std::pair<std::uint32_t, std::uint32_t>> g_skip_fb;
 void set_skip_fb(const char *e) {
     g_skip_fb.clear();
@@ -1531,6 +1531,12 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     x1 = std::min(x1, t.w);
     y1 = std::min(y1, t.h);
     if (x0 >= x1 || y0 >= y1) return;
+    if (g_no_effect_up && (t.bp == 12224u || t.bp == 12576u || t.bp == 11936u)) {
+        // Experiment: RAM-changed uploads into the race effect buffers wait for the GPU each (gpu_wait: 4.8 ms
+        // each, 8-9.6 s of the render thread per 30 s in test 57), and their draws are dropped anyway.
+        const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
+        if (seen && platform::clock_us() - seen < 2000000u) return;
+    }
     if (g_gpu_clut.on && g_gpu_clut.t == &t && clut_hits(static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1)))
         materialize_clut(kClutUploaded);
     const Timed timed_why(g_up_why[why].us, "uploads to GL");
@@ -2583,7 +2589,19 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     const Span span = span_of(s.tbp, s.tbw, s.tpsm, x0, y0, kw, kh);
     check_depth(span, "a texture reads a Z buffer (depth is kept on the GPU only)");
     // Filtered, the shader blends four looked-up texels; region repeat stays on the CPU.
-    const bool palette = indexed(s.tpsm) && (!s.bilinear || (s.wms != 3 && s.wmt != 3));
+    bool palette = indexed(s.tpsm) && (!s.bilinear || (s.wms != 3 && s.wmt != 3));
+    if (palette && g_pal_cpu && !s.gpu_clut) {
+        // PS2_PAL_CPU=1 (experiment, "step 2"): a palette texture that lives in RAM (no target holds its pages) is
+        // decoded with its CLUT on the CPU once per (texture, CLUT) (the TexKey has the CLUT hash) and sampled with
+        // the hardware's bilinear: one read a pixel instead of up to 8 dependent ones.
+        bool in_gl = false;
+        for (auto &tp : g_targets)
+            if (dirty_in(*tp, pages_in(*tp, span.first, span.end))) {
+                in_gl = true;
+                break;
+            }
+        if (!in_gl) palette = false;
+    }
     Target *direct = nullptr, *remap = nullptr;
     bool remap_four = false;
     // Targets the texture is not sampled from are downloaded only when it is decoded from
@@ -4074,6 +4092,8 @@ void bench_apply(const std::string &what) {
             else if (k == "remap4") g_no_remap4 = v == "0";
             else if (k == "skip") set_skip(v.c_str());
             else if (k == "nearest") g_nearest_pal = v != "0";
+            else if (k == "palcpu") g_pal_cpu = v != "0";
+            else if (k == "noup") g_no_effect_up = v != "0";
             else if (k == "skipfb") set_skip_fb(v.c_str());
             else if (k == "fast") g_fast_race = v != "0";
         }
@@ -4106,6 +4126,8 @@ void frame_shown() {
         if (std::getenv("PS2_NO_REMAP4")) g_no_remap4 = true;
         if (const char *e = std::getenv("PS2_SKIP_FBP")) set_skip(e);
         if (std::getenv("PS2_NEAREST_PAL")) g_nearest_pal = true;
+        if (std::getenv("PS2_PAL_CPU")) g_pal_cpu = true;
+        if (std::getenv("PS2_NO_EFFECT_UPLOAD")) g_no_effect_up = true;
         if (const char *e = std::getenv("PS2_SKIP_FB")) set_skip_fb(e);
         if (const char *e = std::getenv("PS2_FAST_RACE")) g_fast_race = std::strcmp(e, "0") != 0;
         if (const char *e = std::getenv("PS2_BENCH")) {

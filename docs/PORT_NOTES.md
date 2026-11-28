@@ -2405,3 +2405,17 @@ time on it 8-12 s of 17 s per 30 s. Options considered for a renderer-side "rend
    vitaGL's depth/stencil handling. Not tried.
 Plan: option 1 for the main frame only, behind PS2_RENDER_SCALE (off by default), after the test 57 bench says
 how much the cheaper palette reads already give.
+
+### Test 57 results (brother's run) and the test 58 build (2026-11-28)
+
+- Bench stretches (100 race frames): baseline 1.82 fps (warm-up), nearest palettes 1.9, nearest + skip 6720:2 2.6,
+  baseline again 3.2, fast race off 2.5. GPU cost per Mpx fell ~28% with nearest palettes (18.7 vs 26 ms/Mpx) but
+  fps did not rise: the render thread is the limit (36 s of GIF packet time per 30 s with nearest on). So the
+  GPU is not what holds the race; nearest palettes are not worth their look. Fast race confirmed (+28%).
+- Render thread sampled: GPU wait 36%, GIF packets 16-25%, texture decodes 13%, uploads 10%, image transfers 8-14%.
+  RAM-changed uploads: 1,715-5,809 per 30 s costing 8.3-9.6 s, 4.8 ms each, because each does `gpu_wait()` (writes
+  straight into texture memory); 31 of 33.6 Mpx go to the effect buffer bp 12224 even though its draws are dropped.
+- Test 58 (GT4Vita.vpk; copy GT4Vita_test58.vpk): `PS2_NO_EFFECT_UPLOAD=1` / step `noup=1` drops those uploads in a
+  race; `PS2_PAL_CPU=1` / step `palcpu=1` decodes palette textures that live in RAM with their CLUT on the CPU (once
+  per texture and CLUT) and samples them with hardware bilinear. options.txt on the card = the bench (options_bench58.txt):
+  baseline, noup, palcpu, baseline, both, baseline.
