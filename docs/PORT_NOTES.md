@@ -2466,3 +2466,18 @@ how much the cheaper palette reads already give.
   blue minimap), which test 62 did not show: the suspect is PS2_CLUT_NOFLUSH (a CLUT load no longer closed the open batch, so draws in that batch saw the next CLUT). Removed
   from options; kept native VU1 on. Slow-motion audio (PS2_AUDIO_RT=2, rate 0.23, 4-7% of real time produced) sounds like a horror film: not usable; removed.
 - Entries 2978/2908: 'buffer overlap' shape fallbacks are 26-29% of their calls (41,916 of 157,637; 45,215 of 173,910): the shape check is too strict there.
+
+### Test 64 (2026-11-28 evening): what was built, measured and guessed
+
+Measured (test 63 log, race, 30 s): render thread sampled GPU wait 23-38%, GIF packets 28-36% (about 13 us / 5,800 cycles per primitive, ~640,000 primitives, ~25,000 batches), image transfers 8%,
+CLUT loads 3-4%; GPU busy 15.7-16.6 s of 30 s, of which the main 640x448 frame (bp 6720 bw 10) 11.7-12.5 s in 600-700 scenes (~19 ms each). Native VU1 (test 63): 27A8 63 us a call vs 107 translated.
+Test 63 broke colours with PS2_CLUT_NOFLUSH (removed) and its slow-motion audio was unusable (removed).
+Built (each has a switch; proof = synthetic harness on the PC, nothing run on a Vita):
+- PS2_FAST_GIF (default on): 32-bit PACKED decode + inline kick, serial counter instead of a 220-byte Setup memcmp, no clock read per effect-buffer draw. native/tools/gifpath: 1.2M packets, logs
+  byte-identical. Estimated saving only 150-250 cycles of 5,800 per primitive; the new sampler label 'primitives into batches (hw::draw)' will show where the rest goes.
+- PS2_FAST_UNPACK (default on): fast paths for masked / offset / fill VIF1 unpacks; native/tools/vifunpack 1M random commands, 0 mismatches. Est. 0.2-0.4 s of the VU thread per 30 s.
+- PS2_FAST_IMAGE (default on): whole-block swizzle for PSMT8/PSMCT32 image transfers, direct writers for the other formats; native/tools/gswrite, 0 mismatches. Est. 1.5-6 s saved in menus. T8 block coverage in the test is thin.
+- VU1 natives: 2978/2908 overlap pre-check made exact (was ~16 qwords of slack; fallbacks were 26-29% on the Vita), 1M chains 0 mismatches. 2058/2300/1508/10A8 natives: not yet.
+- PS2_GPU_FRESH_MERGE (default OFF in code, try with options_try_merge.txt) and PS2_GPU_EPOCH_WAIT (default OFF, options_try_epoch.txt): GPU-side, docs/RENDERER_GPU_NOTES.md. Unproven on a Vita.
+- options_bench64.txt: A-B-A-B race bench of dropping bp 6720 bw 2 (the 128x256 target, 1-1.8 s GPU per 30 s).
+Not done: render scale (needs the GL sites the GPU agent just edited), framebuffer-switch merging (order proof), faster convert().

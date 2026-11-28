@@ -19,6 +19,9 @@ void vu1_53C6FD6DA077A2C8(ps2::Vu0Regs &r, std::uint8_t *mem);
 void vu1_93A63E537839C0A0(ps2::Vu0Regs &r, std::uint8_t *mem);
 void vu1_9BD2076857599529(ps2::Vu0Regs &r, std::uint8_t *mem);
 void vu1_EA8D51D75C3E157A(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_7C1969F9A38C9E08(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_8173AC7BCA9D4BE3(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_89B84D28372F6172(ps2::Vu0Regs &r, std::uint8_t *mem);
 }
 
 using namespace ps2;
@@ -91,12 +94,14 @@ static void make(Chunk &c, int mode) {
     c.r.clip = rnd() & 0xFFFFFF; c.r.cmsar0 = rnd(); c.r.tpc = rnd();
     c.r.vf[0] = Reg128{}; c.r.vf[0].w[3] = 0x3F800000u;
 
-    std::uint32_t top = (rnd() % 2 == 0) ? 435 : (rnd() % 16 == 0 ? rnd() % 1024 : 0);
+    std::uint32_t top = (rnd() % 2 == 0) ? 435 : ((rnd() % 16 == 0 && !getenv("NATURAL")) ? rnd() % 1024 : 0);
     g_top = top;
     std::uint32_t strips = 1 + rnd() % 4, len[8], n = 0;
     const int maxn = (rnd() % 4 == 0) ? 63 : 24;
     for (std::uint32_t s = 0; s < strips; ++s) { len[s] = 3 + rnd() % 12; if (n + len[s] > (std::uint32_t)maxn) { strips = s ? s : 1; if (!s) len[0] = 3; break; } n += len[s]; }
     n = 0; for (std::uint32_t s = 0; s < strips; ++s) n += len[s];
+    if (!getenv("NATURAL") && rnd() % 6 == 0) { top = (870 - 241 - 3 * n - 6 + rnd() % 12) & 1023u; g_top = top; }  // output ends around qword 870
+    if (!getenv("NATURAL") && rnd() % 12 == 0) { top = (top + 1024 - 150 - rnd() % 120) & 1023u; g_top = top; }   // output starts inside the input ranges
 
     // matrix: M0..M3 in vf28..31, scale vf25, offset vf26, clamp vf24, guard vf23
     float a = frnd(0.2f, 2.f), b = frnd(0.2f, 2.f);
@@ -185,13 +190,17 @@ static const Ent kEnts[] = {
     {"1C48", 0x1C48, gen::vu1_EA8D51D75C3E157A, gt4native::vu1_1C48},
     {"2978", 0x2978, gen::vu1_FE9D9CC37BF0D9F7, gt4native::vu1_2978},
     {"2908", 0x2908, gen::vu1_2E09B6FB7B2F8147, gt4native::vu1_2908},
+    {"2058", 0x2058, gen::vu1_7C1969F9A38C9E08, gt4native::vu1_2058},
+    {"1B88", 0x1B88, gen::vu1_8173AC7BCA9D4BE3, gt4native::vu1_1B88},
+    {"1508", 0x1508, gen::vu1_89B84D28372F6172, gt4native::vu1_1508},
 };
-static const int kNE = 7;
+static const int kNE = 10;
 static int ent_of(std::uint32_t pc) { for (int i = 0; i < kNE; ++i) if (kEnts[i].pc == pc) return i; return -1; }
 
 // make the registers the host leaves for stub `e` (27A8 state is what make() builds)
 static void prep_stub(Chunk &c, int e) {
-    if (e == 0) return;
+    if (e == 0 || e == 7) return;
+    if (e == 9) { c.r.vi[2] = static_cast<std::uint16_t>(g_top); c.r.vi[15] = static_cast<std::uint16_t>(rnd()); if (rnd() % 3) c.r.vi[15] = 0x387; return; }
     for (auto &w : c.r.vf[2].w) w = rnd();  // loaded by the stub
     c.r.vi[2] = (e == 2) ? static_cast<std::uint16_t>(g_top) : static_cast<std::uint16_t>(rnd());
     c.r.vi[14] = static_cast<std::uint16_t>(rnd());
@@ -199,10 +208,12 @@ static void prep_stub(Chunk &c, int e) {
 }
 
 // randomise the state a resume entry finds (states the real clipper test never leaves: the native code must refuse or reproduce them)
+static int g_fz = -1;
 static void fuzz(Chunk &c) {
     const std::uint32_t pat[] = {0x00000001u, 0x007FFFFFu, 0x7F800000u, 0x7FC00000u, 0xFF800001u, 0x80000000u, 0x00800000u};
     auto raw = [&](int reg) { for (auto &w : c.r.vf[reg].w) w = (rnd() & 1) ? pat[rnd() % 7] : rnd(); };
-    switch (rnd() % 14) {
+    const int fk = static_cast<int>(rnd() % 14); g_fz = fk;
+    switch (fk) {
     case 0: raw(4); break;
     case 1: raw(5); break;
     case 2: c.r.vi[7] = static_cast<std::uint16_t>(rnd()); break;
@@ -244,6 +255,8 @@ int main(int argc, char **argv) {
         const int mode = static_cast<int>(rnd() % kModes);
         make(base, mode);
         int e = (rnd() % 3 == 0) ? 0 : static_cast<int>(rnd() % 5);
+        if (getenv("PLAIN")) e = (rnd() & 1) ? 7 : 8;
+        if (getenv("STAGE")) e = 9;
         prep_stub(base, e);
         ++per_mode[mode];
         const std::uint32_t top = g_top;
@@ -251,10 +264,13 @@ int main(int argc, char **argv) {
         { std::uint32_t n = 0; (void)n; }
         ta = base;
         for (int hop = 0; hop < 12 && e >= 0; ++hop) {
-            if (hop > 0 && e >= 5 && rnd() % 6 == 0) { fuzz(ta); ++hops_fuzz; }
-            na = ta;
+            bool fuzzed = false;
+            if (hop > 0 && e >= 5 && !getenv("NATURAL") && rnd() % 6 == 0) { fuzz(ta); ++hops_fuzz; fuzzed = true; }
+            na = ta; const Vu0Regs pre0 = ta.r;
             const std::uint32_t pc0 = kEnts[e].pc;
             g_kicks.clear(); g_escape = -1; g_mem = ta.mem;
+            const Vu0Regs pre = ta.r;
+            if (getenv("DUMPL") && e >= 5 && !fuzzed) std::printf("L e%d %d\n", e, (int)(std::uint16_t)(ta.r.vi[8] - ta.r.vi[6]) % 3);
             kEnts[e].gen(ta.r, ta.mem);
             const auto kt = g_kicks; const long long et = g_escape;
             g_kicks.clear(); g_escape = -1; g_mem = na.mem;
@@ -263,7 +279,8 @@ int main(int argc, char **argv) {
             ++cmp[e];
             std::string why;
             if (!same(ta, na, kt, kn, et, en, why)) {
-                if (++bad <= 10) std::printf("MISMATCH iter %ld mode %d entry %s hop %d: %s\n", it, mode, kEnts[e].name, hop, why.c_str());
+                if (++bad <= 10) std::printf("MISMATCH iter %ld mode %d entry %s hop %d fuzz %d: %s pre: i2 %u i3 %u i4 %u i5 %u i6 %u i8 %u i9 %u i7 %u top %u\n", it, mode, kEnts[e].name, hop, fuzzed ? g_fz : -1, why.c_str(), pre0.vi[2], pre0.vi[3], pre0.vi[4], pre0.vi[5], pre0.vi[6], pre0.vi[8], pre0.vi[9], pre0.vi[7], g_top);
+                if (getenv("DBG")) { auto P=[&](const char*n,const Reg128&v){std::printf("  %s %08X %08X %08X %08X\n",n,v.w[0],v.w[1],v.w[2],v.w[3]);}; for(int k:{3,4,5,8,9,10,16,17,2,23,24,25,27}){char nm[8];std::snprintf(nm,8,"vf%d",k);P(nm,pre0.vf[k]);} P("acc",pre0.acc); std::printf("  esc %lld %lld  fb? kicks %zu %zu\n",et,en,kt.size(),kn.size()); for(int k:{3,5,8,10,18}){char nm[16];std::snprintf(nm,16,"T vf%d",k);P(nm,ta.r.vf[k]);std::snprintf(nm,16,"N vf%d",k);P(nm,na.r.vf[k]);} for(int k:{2,6,8,9,10,11,15}) std::printf("  vi%d T %u N %u\n",k,ta.r.vi[k],na.r.vi[k]); for(int k:{3,5,8,9,10,18}){char nm[16];std::snprintf(nm,16,"T vf%d",k);P(nm,ta.r.vf[k]);std::snprintf(nm,16,"N vf%d",k);P(nm,na.r.vf[k]);} std::printf("  esc %lld %lld\n",et,en); std::printf("  q %08X clip %06X mac %04X\n",pre0.q,pre0.clip,pre0.mac); int qi=(std::uint16_t)(0); (void)qi; for(int k=0;k<16384;k+=4) if(std::memcmp(ta.mem+k,na.mem+k,4)){std::printf("  mem q%d w%d: %08X vs %08X\n",k/16,(k/4)%4,*(std::uint32_t*)(ta.mem+k),*(std::uint32_t*)(na.mem+k));} }
                 break;
             }
             (void)pc0; (void)top; (void)expect_out; (void)extent_bad; (void)extent_n;
@@ -275,7 +292,7 @@ int main(int argc, char **argv) {
     for (int m = 0; m < kModes; ++m) std::printf("  mode %d: %ld chunks\n", m, per_mode[m]);
     const char *cn[] = {"calls", "native", "vertices", "strips", "culled", "trivial", "clipper fb", "shape fb", "strips#", "table", "overlap", "state", "guard pass"};
     for (int k = 0; k < kNE; ++k) {
-        const int idx = k == 0 ? gt4native::kE27A8 : k == 1 ? gt4native::kE1C78 : k == 2 ? gt4native::kE1C58 : k == 3 ? gt4native::kE1C50 : k == 4 ? gt4native::kE1C48 : k == 5 ? gt4native::kE2978 : gt4native::kE2908;
+        const int idx = k == 0 ? gt4native::kE27A8 : k == 1 ? gt4native::kE1C78 : k == 2 ? gt4native::kE1C58 : k == 3 ? gt4native::kE1C50 : k == 4 ? gt4native::kE1C48 : k == 5 ? gt4native::kE2978 : k == 6 ? gt4native::kE2908 : k == 7 ? gt4native::kE2058 : k == 8 ? gt4native::kE1B88 : gt4native::kE1508;
         std::printf("%s: compared %ld:", kEnts[k].name, cmp[k]);
         for (int i = 0; i < gt4native::kCounters; ++i) std::printf(" %s %llu", cn[i], (unsigned long long)gt4native::g_counters[idx][i]);
         std::printf("\n");
@@ -283,10 +300,10 @@ int main(int argc, char **argv) {
 
     // speed: whole chains (27A8 and what the clipper test hands over to), memory reused, registers reset
     if (argc > 3) {
-        for (int kind = 0; kind < 2; ++kind) {
+        for (int kind = 0; kind < 4; ++kind) {
             const int N = 100000;
             static Chunk set[64], work;
-            for (int i = 0; i < 64; ++i) make(set[i], kind == 0 ? kInside : kNear);
+            for (int i = 0; i < 64; ++i) make(set[i], kind == 1 ? kNear : kInside);
             auto bench = [&](bool native) {
                 double best = 1e30;
                 for (int pass = 0; pass < 5; ++pass) {
@@ -295,7 +312,7 @@ int main(int argc, char **argv) {
                         for (int i = 0; i < 64; ++i) {
                             work.r = set[i].r; std::memcpy(work.mem, set[i].mem, 16384);  // chain programs write; keep the copy cheap and equal
                             g_top = 0; g_kicks.clear();
-                            run_chain(work, 0, native);
+                            if (kind == 3) work.r.vi[2] = 0; run_chain(work, kind == 2 ? 7 : kind == 3 ? 9 : 0, native);
                         }
                     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / ((N / 64) * 64);
                     if (us < best) best = us;
@@ -303,7 +320,7 @@ int main(int argc, char **argv) {
                 return best;
             };
             const double a = bench(false), b = bench(true);
-            std::printf("speed (%s chunks, whole chain incl. the 16 KB memory copy, best of 5): translated %.3f us, native %.3f us, %.2fx\n", kind == 0 ? "inside" : "crossing", a, b, a / b);
+            std::printf("speed (%s chunks, whole chain incl. the 16 KB memory copy, best of 5): translated %.3f us, native %.3f us, %.2fx\n", kind == 0 ? "inside" : kind == 1 ? "crossing" : kind == 2 ? "2058 inside" : "1508", a, b, a / b);
         }
     }
     return bad ? 1 : 0;

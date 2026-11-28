@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <cstring>
 #include <vector>
 
@@ -139,8 +141,119 @@ constexpr FastUnpack kFastUnpack[4][4][2] = {
     {{fast_pair<16>(1, false), fast_pair<16>(1, true)}, {fast_pair<16>(2, false), fast_pair<16>(2, true)}, {fast_pair<16>(3, false), fast_pair<16>(3, true)}, {fast_pair<16>(4, false), fast_pair<16>(4, true)}},
 };
 
+// PS2_FAST_UNPACK=0 switches the specialised slow-shape unpack (masked, mode 1/2 offset and accumulate, fill when wl > cl) off: the general loop
+// below runs for them as before. native/tools/vifunpack compares both with a copy of the original on random commands.
+int g_fast_unpack = -1;
+bool fast_unpack() {
+    if (g_fast_unpack < 0) {
+        const char *e = std::getenv("PS2_FAST_UNPACK");
+        g_fast_unpack = (e && e[0] == '0') ? 0 : 1;
+        std::fprintf(stderr, "[vu] PS2_FAST_UNPACK %s\n", g_fast_unpack ? "on" : "off");
+    }
+    return g_fast_unpack != 0;
+}
+
+// Everything the plain fast path does not take, except V4-5: masked, mode 1 / 2, fill (wl > cl), any cl / wl. Same result as the general loop in
+// unpack_inner (the mask is decoded once per call into per-cycle-row codes, the row register is read and written in place).
+template <std::uint32_t Bits, std::uint32_t Components, bool Usn>
+void unpack_slow(Unit &u, std::uint8_t *mem, std::uint32_t wrap_mask, std::uint32_t addr, std::uint32_t cl, std::uint32_t wl, bool masked, std::uint32_t mode,
+                 const std::uint8_t *bytes, std::uint32_t num) {
+    std::uint32_t mm[4], mf[4];
+    for (std::uint32_t r = 0; r < 4; ++r) {
+        mm[r] = masked ? (u.mask >> (r * 8)) & 0xFFu : 0u;
+        mf[r] = mm[r] | (~(mm[r] | (mm[r] >> 1)) & 0x55u);  // fill: a field of 0 means "row"
+    }
+    const bool fillable = wl > cl;
+    std::uint32_t cycle = 0, k = 0;
+    for (std::uint32_t n = 0; n < num; ++n) {
+        const bool fill = fillable && cycle >= cl;
+        const std::uint32_t mrow = cycle < 3u ? cycle : 3u;
+        std::uint32_t value[4] = {0, 0, 0, 0};
+        if (!fill) {
+            for (std::uint32_t j = 0; j < Components; ++j) {
+                const std::size_t at = static_cast<std::size_t>(k) * Components + j;
+                if constexpr (Bits == 32) {
+                    std::memcpy(&value[j], bytes + at * 4, 4);
+                } else if constexpr (Bits == 16) {
+                    std::uint16_t h;
+                    std::memcpy(&h, bytes + at * 2, 2);
+                    value[j] = Usn ? h : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(h)));
+                } else {
+                    value[j] = Usn ? bytes[at] : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(bytes[at])));
+                }
+            }
+            ++k;
+            if constexpr (Components == 1) {
+                value[1] = value[2] = value[3] = value[0];
+            } else if constexpr (Components == 2) {
+                value[2] = value[0];
+                value[3] = value[1];
+            }
+        }
+        std::uint8_t *q = mem + (addr & wrap_mask) * 16;
+        const std::uint32_t x = fill ? mf[mrow] : mm[mrow];
+        if (x == 0) {
+            if (mode == 1) {
+                std::uint32_t out[4] = {value[0] + u.row[0], value[1] + u.row[1], value[2] + u.row[2], value[3] + u.row[3]};
+                std::memcpy(q, out, 16);
+            } else if (mode == 2) {
+                for (std::uint32_t j = 0; j < 4; ++j) u.row[j] += value[j];
+                std::memcpy(q, u.row, 16);
+            } else {
+                std::memcpy(q, value, 16);  // modes 0 and 3: as is
+            }
+        } else {
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                const std::uint32_t m = (x >> (j * 2)) & 3u;
+                std::uint32_t out;
+                if (m == 3) continue;
+                if (m == 1) out = u.row[j];
+                else if (m == 2) out = u.col[mrow];
+                else if (mode == 1) out = value[j] + u.row[j];
+                else if (mode == 2) { out = value[j] + u.row[j]; u.row[j] = out; }
+                else out = value[j];
+                std::memcpy(q + j * 4, &out, 4);
+            }
+        }
+        ++addr;
+        ++cycle;
+        if (cl >= wl) {
+            if (cycle >= wl) {
+                addr += cl - wl;
+                cycle = 0;
+            }
+        } else if (cycle >= wl) {
+            cycle = 0;
+        }
+    }
+}
+
+using SlowUnpack = void (*)(Unit &, std::uint8_t *, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, bool, std::uint32_t, const std::uint8_t *, std::uint32_t);
+
+template <std::uint32_t Bits>
+constexpr SlowUnpack slow_pair(std::uint32_t components, bool usn) {
+    switch (components) {
+    case 1: return usn ? unpack_slow<Bits, 1, true> : unpack_slow<Bits, 1, false>;
+    case 2: return usn ? unpack_slow<Bits, 2, true> : unpack_slow<Bits, 2, false>;
+    case 3: return usn ? unpack_slow<Bits, 3, true> : unpack_slow<Bits, 3, false>;
+    default: return usn ? unpack_slow<Bits, 4, true> : unpack_slow<Bits, 4, false>;
+    }
+}
+
+constexpr SlowUnpack kSlowUnpack[4][4][2] = {
+    {{slow_pair<32>(1, false), slow_pair<32>(1, true)}, {slow_pair<32>(2, false), slow_pair<32>(2, true)}, {slow_pair<32>(3, false), slow_pair<32>(3, true)}, {slow_pair<32>(4, false), slow_pair<32>(4, true)}},
+    {{slow_pair<16>(1, false), slow_pair<16>(1, true)}, {slow_pair<16>(2, false), slow_pair<16>(2, true)}, {slow_pair<16>(3, false), slow_pair<16>(3, true)}, {slow_pair<16>(4, false), slow_pair<16>(4, true)}},
+    {{slow_pair<8>(1, false), slow_pair<8>(1, true)}, {slow_pair<8>(2, false), slow_pair<8>(2, true)}, {slow_pair<8>(3, false), slow_pair<8>(3, true)}, {slow_pair<8>(4, false), slow_pair<8>(4, true)}},
+    {{slow_pair<16>(1, false), slow_pair<16>(1, true)}, {slow_pair<16>(2, false), slow_pair<16>(2, true)}, {slow_pair<16>(3, false), slow_pair<16>(3, true)}, {slow_pair<16>(4, false), slow_pair<16>(4, true)}},
+};
+
+// Calls and quadwords by path: plain fast, mode 1/2 unmasked, masked, fill, general loop (V4-5, or everything not plain with the switch off).
+enum UnpackPath { kUpPlain, kUpOffset, kUpMasked, kUpFill, kUpGeneral, kUpPaths };
+const char *const kUpName[kUpPaths] = {"plain", "offset/accumulate", "masked", "fill", "general"};
+std::uint64_t g_up_path_calls[kUpPaths], g_up_path_qw[kUpPaths], g_up_path_shown[2][kUpPaths];
+
 // VU1 unpack statistics for the 30 s log line (unit 1 only, which runs on the VU thread): calls, quadwords through the fast path
-// and through the general loop, and the time of every 16th call (clock reads cost on the Vita), scaled up when printed.
+// and through the general loop, and the time of every 64th call (clock reads cost on the Vita), scaled up when printed.
 std::uint64_t g_up_calls, g_up_fast_qw, g_up_slow_qw, g_up_sampled_us, g_up_sampled_n;
 std::uint64_t g_up_shown[5];
 
@@ -148,7 +261,7 @@ void unpack_inner(int unit, std::uint32_t cmd, const std::uint32_t *data);
 
 void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     if (unit != 1) return unpack_inner(unit, cmd, data);
-    if ((++g_up_calls & 15u) != 0) return unpack_inner(unit, cmd, data);
+    if ((++g_up_calls & 63u) != 0) return unpack_inner(unit, cmd, data);
     const std::uint64_t t0 = platform::clock_us();
     unpack_inner(unit, cmd, data);
     g_up_sampled_us += platform::clock_us() - t0;
@@ -186,12 +299,20 @@ void unpack_inner(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     std::uint8_t *mem = dry ? g_dry_run : vu_data(unit);
     const std::uint32_t wrap = vu_qwords(unit);
     if (!masked && u.mode == 0 && !(wl > cl) && !(vn == 3 && vl == 3)) {
-        if (unit == 1) g_up_fast_qw += num;
+        if (unit == 1) g_up_fast_qw += num, ++g_up_path_calls[kUpPlain], g_up_path_qw[kUpPlain] += num;
         kFastUnpack[vl][vn][usn ? 1 : 0](mem, wrap - 1, addr, wl, cl - wl, reinterpret_cast<const std::uint8_t *>(data), num);
         u.num = 0;
         return;
     }
     if (unit == 1) g_up_slow_qw += num;
+    if (!(vn == 3 && vl == 3) && fast_unpack()) {
+        const std::uint32_t path = masked ? kUpMasked : wl > cl ? kUpFill : kUpOffset;
+        if (unit == 1) ++g_up_path_calls[path], g_up_path_qw[path] += num;
+        kSlowUnpack[vl][vn][usn ? 1 : 0](u, mem, wrap - 1, addr, cl, wl, masked, u.mode, reinterpret_cast<const std::uint8_t *>(data), num);
+        u.num = 0;
+        return;
+    }
+    if (unit == 1) ++g_up_path_calls[kUpGeneral], g_up_path_qw[kUpGeneral] += num;
     for (std::uint32_t n = 0; n < num; ++n) {
         const bool fill = wl > cl && cycle >= cl;
         std::uint32_t value[4] = {0, 0, 0, 0};
@@ -236,8 +357,7 @@ void unpack_inner(int unit, std::uint32_t cmd, const std::uint32_t *data) {
     u.num = 0;
 }
 
-std::uint32_t data_words(int unit, std::uint32_t cmd) {
-    const Unit &u = state(unit);
+std::uint32_t data_words(const Unit &u, std::uint32_t cmd) {
     const std::uint32_t op = (cmd >> 24) & 0x7Fu;
     const std::uint32_t num = (cmd >> 16) & 0xFFu;
     switch (op) {
@@ -308,7 +428,7 @@ std::size_t run(int unit, const std::uint32_t *words, std::size_t count) {
     while (pos < count && !u.stalled) {
         const std::uint32_t cmd = words[pos];
         const std::size_t start = pos + 1;
-        const std::uint32_t need = data_words(unit, cmd);
+        const std::uint32_t need = data_words(u, cmd);
         if (start + need > count) break;
         execute(unit, cmd, words + start);
         pos = start + need;
@@ -336,6 +456,16 @@ void unpack_report() {
     std::fprintf(stderr, "[vu] VIF1 unpacks since last: %llu calls, %llu quadwords on the fast path, %llu on the general loop; sampled %.2f us a call, about %.0f ms in all\n",
                  static_cast<unsigned long long>(calls), static_cast<unsigned long long>(fast), static_cast<unsigned long long>(slow), n ? static_cast<double>(us) / static_cast<double>(n) : 0.0,
                  n ? static_cast<double>(us) / static_cast<double>(n) * static_cast<double>(calls) / 1e3 : 0.0);
+    std::string paths;
+    for (int i = 0; i < kUpPaths; ++i) {
+        const std::uint64_t c = g_up_path_calls[i] - g_up_path_shown[0][i], q = g_up_path_qw[i] - g_up_path_shown[1][i];
+        g_up_path_shown[0][i] = g_up_path_calls[i], g_up_path_shown[1][i] = g_up_path_qw[i];
+        if (!c) continue;
+        char part[80];
+        std::snprintf(part, sizeof part, "%s%s %llu calls %llu qw", paths.empty() ? "" : ", ", kUpName[i], static_cast<unsigned long long>(c), static_cast<unsigned long long>(q));
+        paths += part;
+    }
+    std::fprintf(stderr, "[vu] VIF1 unpack paths (PS2_FAST_UNPACK %s): %s\n", fast_unpack() ? "on" : "off", paths.c_str());
     g_up_shown[0] = g_up_calls, g_up_shown[1] = g_up_fast_qw, g_up_shown[2] = g_up_slow_qw, g_up_shown[3] = g_up_sampled_us, g_up_shown[4] = g_up_sampled_n;
 }
 

@@ -16,9 +16,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <chrono>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 #include <string>
 #include <functional>
 #include <mutex>
@@ -300,6 +302,42 @@ struct PartTimer {  // platform::clock_us: steady_clock is a slow system call on
     ~PartTimer() { into += platform::clock_us() - start; }
 };
 
+// PS2_FAST_IMAGE=0 switches the fast image paths off (the code that was here before them runs instead). Default on: native/tools/gswrite
+// compares both against a write_row reference on random transfers of every format.
+int g_fast_image = -1;
+bool fast_image() {
+    if (g_fast_image < 0) {
+        const char *e = std::getenv("PS2_FAST_IMAGE");
+        g_fast_image = (e && e[0] == '0') ? 0 : 1;
+        std::fprintf(stderr, "[gs] PS2_FAST_IMAGE %s\n", g_fast_image ? "on" : "off");
+    }
+    return g_fast_image != 0;
+}
+
+// Image transfer bytes by path and time by format class, for the stats line.
+enum ImagePath { kPT8Block, kPT8Row, kPC32Block, kPC32Row, kPT4, kPC16, kPHi, kPC24, kPOld, kPaths };
+const char *const kPathName[kPaths] = {"T8 blocks", "T8 rows", "C32 blocks", "C32 rows", "T4", "C16", "T8H/T4H", "C24", "other/off"};
+const char *const kClassName[7] = {"T8", "C32", "T4", "C16", "T8H/T4H", "C24", "other"};
+std::uint64_t g_img_path_bytes[kPaths], g_img_path_shown[kPaths], g_img_class_us[7], g_img_class_shown[7];
+
+std::uint32_t image_class(std::uint32_t psm) {
+    switch (psm) {
+    case PSMT8: return 0;
+    case PSMCT32: return 1;
+    case PSMT4: return 2;
+    case PSMCT16: return 3;
+    case PSMT8H: case PSMT4HL: case PSMT4HH: return 4;
+    case PSMCT24: return 5;
+    default: return 6;
+    }
+}
+
+struct ImageClassTimer {  // one extra clock read per call: the start comes from the PartTimer
+    std::uint64_t start;
+    std::uint32_t cls;
+    ~ImageClassTimer() { g_img_class_us[cls] += platform::clock_us() - start; }
+};
+
 std::uint8_t g_carry[4];
 std::size_t g_carried = 0;
 // Image transfer bytes and calls by format, for the stats line (no clock reads: they cost).
@@ -310,12 +348,98 @@ std::uint64_t g_image_bytes[64], g_image_calls[64];
 // write_row (checked against it on random data, see native/tools/gswrite).
 void write_row8_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in);
 void write_row32_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in);
+// The same for the other formats (nib: the first source pixel is the high nibble of its byte; PSMT4 / PSMT4HL / PSMT4HH).
+void write_row16_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in);
+void write_row_hi_raw(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in, bool nib);
+void write_row4_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in, bool nib);
+void write_row24_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in);
+// Whole bands of 16 rows (PSMT8) / 8 rows (PSMCT32) written block by block; src points at the first pixel of the band, stride in bytes.
+void write_band8(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t width, const std::uint8_t *src);
+void write_band32(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t width, const std::uint8_t *src);
+
+void advance_transfer(std::uint32_t n, std::uint32_t rrw, std::uint32_t rrh) {
+    if ((g_transfer.x += n) >= rrw) {
+        g_transfer.x = 0;
+        if (++g_transfer.y >= rrh) g_transfer.active = false;
+    }
+}
+
+bool fast_format(std::uint32_t psm) {
+    switch (psm) {
+    case PSMT8: case PSMCT32: case PSMCT16: case PSMT8H: case PSMT4HL: case PSMT4HH: case PSMT4: return true;
+    default: return false;
+    }
+}
+
+// The fast paths for the formats fast_format accepts (destination base page aligned). Same order and wrapping as the general loop in feed_image.
+void image_fast(std::uint32_t psm, const std::uint8_t *data, std::size_t bytes, std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dsax, std::uint32_t dsay,
+                std::uint32_t rrw, std::uint32_t rrh) {
+    const std::uint32_t bits = bits_per_pixel(psm);
+    const std::size_t total = bytes * 8;
+    for (std::size_t bit = 0; bit + bits <= total && g_transfer.active;) {
+        const std::uint32_t tx = g_transfer.x;
+        const std::uint32_t x = (dsax + tx) & 0x7FFu, y = (dsay + g_transfer.y) & 0x7FFu;
+        const std::size_t left = (total - bit) / bits;
+        const std::uint8_t *from = data + bit / 8;
+        if (tx == 0 && x + rrw <= 2048 && g_transfer.y < rrh) {
+            const std::size_t rows_left = rrh - g_transfer.y;
+            if (psm == PSMT8 && !(x & 15u) && !(rrw & 15u) && !(y & 15u) && rows_left >= 16 && left >= static_cast<std::size_t>(rrw) * 16) {
+                write_band8(dbp, dbw, x, y, rrw, from);
+                g_img_path_bytes[kPT8Block] += static_cast<std::uint64_t>(rrw) * 16;
+                bit += static_cast<std::size_t>(rrw) * 16 * 8;
+                if ((g_transfer.y += 16) >= rrh) g_transfer.active = false;
+                continue;
+            }
+            if (psm == PSMCT32 && !(x & 7u) && !(rrw & 7u) && !(y & 7u) && rows_left >= 8 && left >= static_cast<std::size_t>(rrw) * 8) {
+                write_band32(dbp, dbw, x, y, rrw, from);
+                g_img_path_bytes[kPC32Block] += static_cast<std::uint64_t>(rrw) * 32;
+                bit += static_cast<std::size_t>(rrw) * 8 * 32;
+                if ((g_transfer.y += 8) >= rrh) g_transfer.active = false;
+                continue;
+            }
+        }
+        const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>({left, rrw - tx, 2048 - x}));
+        const bool nib = (bit & 4u) != 0;
+        switch (psm) {
+        case PSMT8: write_row8_raw(dbp, dbw, x, y, n, from); g_img_path_bytes[kPT8Row] += n; break;
+        case PSMCT32: write_row32_raw(dbp, dbw, x, y, n, from); g_img_path_bytes[kPC32Row] += n * 4ull; break;
+        case PSMCT16: write_row16_raw(dbp, dbw, x, y, n, from); g_img_path_bytes[kPC16] += n * 2ull; break;
+        case PSMT4: write_row4_raw(dbp, dbw, x, y, n, from, nib); g_img_path_bytes[kPT4] += (n + 1) / 2; break;
+        default: write_row_hi_raw(psm, dbp, dbw, x, y, n, from, nib); g_img_path_bytes[kPHi] += bits == 8 ? n : (n + 1) / 2; break;
+        }
+        bit += static_cast<std::size_t>(n) * bits;
+        advance_transfer(n, rrw, rrh);
+    }
+}
+
+// PSMCT24 from the bytes: whole pixels straight into the buffer, the odd bytes at either end through g_carry as before.
+void image24_fast(const std::uint8_t *data, std::size_t bytes, std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dsax, std::uint32_t dsay, std::uint32_t rrw,
+                  std::uint32_t rrh) {
+    std::size_t i = 0;
+    for (; i < bytes && g_transfer.active && g_carried; ++i) {
+        g_carry[g_carried++] = data[i];
+        if (g_carried == 3) {
+            transfer_pixel(g_carry[0] | (g_carry[1] << 8) | (g_carry[2] << 16));
+            g_carried = 0;
+        }
+    }
+    while (g_transfer.active && bytes - i >= 3) {
+        const std::uint32_t x = (dsax + g_transfer.x) & 0x7FFu, y = (dsay + g_transfer.y) & 0x7FFu;
+        const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>({(bytes - i) / 3, rrw - g_transfer.x, 2048 - x}));
+        write_row24_raw(dbp, dbw, x, y, n, data + i);
+        g_img_path_bytes[kPC24] += n * 3ull;
+        i += static_cast<std::size_t>(n) * 3;
+        advance_transfer(n, rrw, rrh);
+    }
+    for (; i < bytes && g_transfer.active; ++i) g_carry[g_carried++] = data[i];
+}
 
 void feed_image(const std::uint8_t *data, std::size_t bytes) {
     const PartTimer timed(g_part_us[0], "image transfers");
     const std::uint32_t image_psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
     g_image_bytes[image_psm] += bytes;
     ++g_image_calls[image_psm];
+    const ImageClassTimer class_timer{timed.start, image_class(image_psm)};
 #ifdef PS2_GPU
     if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
 #endif
@@ -323,7 +447,19 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
     if (!g_transfer.active || (g_state.trxdir & 3u) != 0) return;
     const std::uint32_t psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
     const std::uint32_t bits = bits_per_pixel(psm);
+    // A row (or what the data holds of it) at a time; transfer_pixel's order and wrapping.
+    const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+    const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu;
+    const std::uint32_t dsax = static_cast<std::uint32_t>(pos >> 32) & 0x7FFu, dsay = static_cast<std::uint32_t>(pos >> 48) & 0x7FFu;
+    const std::uint32_t rrw = static_cast<std::uint32_t>(reg) & 0xFFFu, rrh = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
+    // The fast paths take the raw page pointer, which is only the wrapped address when the buffer starts on a page.
+    const bool fast = fast_image() && !(dbp & 31u) && rrw;
     if (bits == 24) {
+        if (fast && psm == PSMCT24) {
+            image24_fast(data, bytes, dbp, dbw, dsax, dsay, rrw, rrh);
+            return;
+        }
+        g_img_path_bytes[kPOld] += bytes;
         for (std::size_t i = 0; i < bytes && g_transfer.active; ++i) {
             g_carry[g_carried++] = data[i];
             if (g_carried == 3) {
@@ -333,12 +469,12 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
         }
         return;
     }
-    // A row (or what the data holds of it) at a time; transfer_pixel's order and wrapping.
-    const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
-    const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu;
-    const std::uint32_t dsax = static_cast<std::uint32_t>(pos >> 32) & 0x7FFu, dsay = static_cast<std::uint32_t>(pos >> 48) & 0x7FFu;
-    const std::uint32_t rrw = static_cast<std::uint32_t>(reg) & 0xFFFu, rrh = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
     if (!rrw) return;
+    if (fast && fast_format(psm)) {
+        image_fast(psm, data, bytes, dbp, dbw, dsax, dsay, rrw, rrh);
+        return;
+    }
+    g_img_path_bytes[kPOld] += bytes;
     std::uint32_t values[256];
     for (std::size_t bit = 0; bit + bits <= bytes * 8 && g_transfer.active;) {
         const std::uint32_t x = (dsax + g_transfer.x) & 0x7FFu;
@@ -725,6 +861,145 @@ void write_row32_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::u
         for (; x < stop; ++x, in += 4) std::memcpy(page + line[x & 63], in, 4);
     }
 }
+
+// ---- fast image writers (destination base page aligned, so g_memory + wrap(page) + offset never leaves the 4 MB) ----
+inline std::uint8_t *page_ptr(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t pw, std::uint32_t ph) {
+    return g_memory + wrap(page_address(bp, bw, x, y, pw, ph));
+}
+
+void write_row16_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in) {
+    const std::uint32_t *line = g_off16[y & 63];
+    for (const std::uint32_t end = x + n; x < end;) {
+        std::uint8_t *page = page_ptr(bp, bw, x, y, 64, 64);
+        const std::uint32_t stop = std::min(end, (x | 63u) + 1);
+        for (; x < stop; ++x, in += 2) std::memcpy(page + line[x & 63], in, 2);
+    }
+}
+
+// PSMT8H / PSMT4HL / PSMT4HH only change the top byte of the 32-bit pixel (the little-endian byte 3).
+void write_row_hi_raw(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in, bool nib) {
+    const std::uint32_t *line = g_off32[y & 31];
+    for (const std::uint32_t end = x + n; x < end;) {
+        std::uint8_t *page = page_ptr(bp, bw, x, y, 64, 32);
+        const std::uint32_t stop = std::min(end, (x | 63u) + 1);
+        if (psm == PSMT8H) {
+            for (; x < stop; ++x) page[line[x & 63] + 3] = *in++;
+        } else {
+            for (; x < stop; ++x) {
+                const std::uint8_t v = nib ? static_cast<std::uint8_t>(*in++ >> 4) : static_cast<std::uint8_t>(*in & 15u);
+                nib = !nib;
+                std::uint8_t &b = page[line[x & 63] + 3];
+                b = psm == PSMT4HL ? static_cast<std::uint8_t>((b & 0xF0u) | v) : static_cast<std::uint8_t>((b & 0x0Fu) | (v << 4));
+            }
+        }
+    }
+}
+
+void write_row4_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in, bool nib) {
+    const std::uint32_t *line = g_off4[y & 127];
+    for (const std::uint32_t end = x + n; x < end;) {
+        std::uint8_t *page = page_ptr(bp, bw, x, y, 128, 128);
+        const std::uint32_t stop = std::min(end, (x | 127u) + 1);
+        for (; x < stop; ++x) {
+            const std::uint8_t v = nib ? static_cast<std::uint8_t>(*in++ >> 4) : static_cast<std::uint8_t>(*in & 15u);
+            nib = !nib;
+            const std::uint32_t o = line[x & 127];
+            std::uint8_t &b = page[o >> 1];
+            b = (o & 1u) ? static_cast<std::uint8_t>((b & 0x0Fu) | (v << 4)) : static_cast<std::uint8_t>((b & 0xF0u) | v);
+        }
+    }
+}
+
+void write_row24_raw(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, const std::uint8_t *in) {
+    const std::uint32_t *line = g_off32[y & 31];
+    for (const std::uint32_t end = x + n; x < end;) {
+        std::uint8_t *page = page_ptr(bp, bw, x, y, 64, 32);
+        const std::uint32_t stop = std::min(end, (x | 63u) + 1);
+        for (; x < stop; ++x, in += 3) std::memcpy(page + line[x & 63], in, 3);  // the alpha byte stays
+    }
+}
+
+// PSMT8 16x16 block: destination byte -> source (row * 16 + column), the same layout as g_off8 inside a block.
+struct T8Map {
+    std::uint8_t src[256];
+};
+constexpr T8Map make_t8_map() {
+    constexpr int words[2][2][8] = {{{0, 1, 4, 5, 8, 9, 12, 13}, {2, 3, 6, 7, 10, 11, 14, 15}}, {{8, 9, 12, 13, 0, 1, 4, 5}, {10, 11, 14, 15, 2, 3, 6, 7}}};
+    T8Map m{};
+    for (int wy = 0; wy < 16; ++wy)
+        for (int wx = 0; wx < 16; ++wx) {
+            const int column = wy / 4, r = wy % 4;
+            const int table = ((r & 2) >> 1) ^ (column & 1);
+            const int byte = ((wx & 8) >> 2) + ((r & 2) >> 1);
+            m.src[column * 64 + words[table][r & 1][wx & 7] * 4 + byte] = static_cast<std::uint8_t>(wy * 16 + wx);
+        }
+    return m;
+}
+constexpr T8Map kT8Map = make_t8_map();
+
+template <std::size_t... J>
+inline void t8_block_impl(std::uint8_t *dst, const std::uint8_t *const *r, std::index_sequence<J...>) {
+#define PS2_T8_BYTE(k) (static_cast<std::uint32_t>(r[kT8Map.src[(k)] >> 4][kT8Map.src[(k)] & 15u]))
+    ((void)[&] {
+        const std::uint32_t v = PS2_T8_BYTE(4 * J) | (PS2_T8_BYTE(4 * J + 1) << 8) | (PS2_T8_BYTE(4 * J + 2) << 16) | (PS2_T8_BYTE(4 * J + 3) << 24);
+        std::memcpy(dst + 4 * J, &v, 4);
+    }(), ...);
+#undef PS2_T8_BYTE
+}
+
+inline void t8_block(std::uint8_t *dst, const std::uint8_t *src, std::size_t stride) {
+    const std::uint8_t *r[16];
+    for (std::size_t k = 0; k < 16; ++k) r[k] = src + k * stride;
+    t8_block_impl(dst, r, std::make_index_sequence<64>{});
+}
+
+void write_band8(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t width, const std::uint8_t *src) {
+    std::uint8_t *page = nullptr;
+    for (std::uint32_t i = 0; i < width; i += 16, x += 16) {
+        if (!page || !(x & 127u)) page = page_ptr(bp, bw, x, y, 128, 64);
+        t8_block(page + (g_off8[y & 63][x & 127] & ~255u), src + i, width);
+    }
+}
+
+// PSMCT32 8x8 block: row wy, pixel pair p (8 bytes) goes to column (wy/2) * 64 + (wy & 1) * 8 + p * 16.
+inline void c32_block(std::uint8_t *dst, const std::uint8_t *src, std::size_t stride) {
+    for (std::uint32_t wy = 0; wy < 8; ++wy, src += stride) {
+        std::uint8_t *d = dst + (wy >> 1) * 64 + (wy & 1) * 8;
+        std::memcpy(d, src, 8);
+        std::memcpy(d + 16, src + 8, 8);
+        std::memcpy(d + 32, src + 16, 8);
+        std::memcpy(d + 48, src + 24, 8);
+    }
+}
+
+void write_band32(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t width, const std::uint8_t *src) {
+    std::uint8_t *page = nullptr;
+    for (std::uint32_t i = 0; i < width; i += 8, x += 8) {
+        if (!page || !(x & 63u)) page = page_ptr(bp, bw, x, y, 64, 32);
+        c32_block(page + (g_off32[y & 31][x & 63] & ~255u), src + static_cast<std::size_t>(i) * 4, static_cast<std::size_t>(width) * 4);
+    }
+}
+
+void image_report() {
+    std::string paths, classes;
+    for (int i = 0; i < kPaths; ++i) {
+        const std::uint64_t d = g_img_path_bytes[i] - g_img_path_shown[i];
+        g_img_path_shown[i] = g_img_path_bytes[i];
+        if (!d) continue;
+        char part[64];
+        std::snprintf(part, sizeof part, "%s%s %.2f MB", paths.empty() ? "" : ", ", kPathName[i], static_cast<double>(d) / 1e6);
+        paths += part;
+    }
+    for (int i = 0; i < 7; ++i) {
+        const std::uint64_t d = g_img_class_us[i] - g_img_class_shown[i];
+        g_img_class_shown[i] = g_img_class_us[i];
+        if (!d) continue;
+        char part[48];
+        std::snprintf(part, sizeof part, "%s%s %.0f ms", classes.empty() ? "" : ", ", kClassName[i], static_cast<double>(d) / 1e3);
+        classes += part;
+    }
+    if (!paths.empty()) std::fprintf(stderr, "[gs] image paths (PS2_FAST_IMAGE %s) since last: %s; time by format: %s\n", fast_image() ? "on" : "off", paths.c_str(), classes.c_str());
+}
 } // namespace
 
 void init() {
@@ -1000,7 +1275,10 @@ void kick(bool draw) {
                     const RenderDoing doing("CPU raster draws");
                     raster::draw(s, s.queue, needed);
                 }
-                else hw::draw(s, s.queue, needed);
+                else {
+                    const RenderDoing doing("primitives into batches (hw::draw)");  // for the sampler: separates this from the GIF decode around it
+                    hw::draw(s, s.queue, needed);
+                }
             }
         } else if (cpu_raster() && draws()) {
             raster::draw(s, s.queue, needed);
@@ -1217,6 +1495,160 @@ void write_packed(std::uint32_t reg, const Reg128 &q) {
     case 0xF: break;
     default: write(reg, q.d[0]); break;
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PS2_FAST_GIF (default on; PS2_FAST_GIF=0 or PS2_TRACE_GSSEQ switches it off): PACKED qwords of a
+// GIF tag go to write_packed_run, which decodes the hot registers (RGBAQ, ST, UV, XYZF2, XYZ2)
+// with 32-bit operations straight into State / Vertex, then kicks through kick_fast. Every
+// effect on State, on g_writes and on what hw::draw sees is the one of write_packed -> write ->
+// vertex -> kick (those stay as they are, and are the reference for native/tools/gifpath).
+int g_fast_gif = -1;  // -1 not read yet; the test harness sets it
+
+bool fast_gif() {
+    if (g_fast_gif < 0) {
+        const char *e = std::getenv("PS2_FAST_GIF");
+        g_fast_gif = (e && std::strcmp(e, "0") == 0) || std::getenv("PS2_TRACE_GSSEQ") ? 0 : 1;
+        std::fprintf(stderr, "[gs] PS2_FAST_GIF %s (PACKED run decode, Setup serial, cached race clock)\n", g_fast_gif ? "on" : "off");
+    }
+    return g_fast_gif != 0;
+}
+
+namespace {
+
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the fast GIF path reads State's 64-bit registers as two 32-bit words");
+static_assert(offsetof(Vertex, g) == offsetof(Vertex, r) + 1 && offsetof(Vertex, b) == offsetof(Vertex, r) + 2 && offsetof(Vertex, a) == offsetof(Vertex, r) + 3, "RGBA are one word");
+
+// How many vertices a primitive type needs (kick).
+constexpr std::uint8_t kNeeded[8] = {1, 2, 2, 3, 3, 3, 2, 1};
+
+inline void kick_fast(bool draw) {
+    State &s = g_state;
+    const std::uint32_t prim = static_cast<std::uint32_t>(s.prim) & 7u;
+    const int needed = kNeeded[prim];
+    if (s.count < needed) return;
+    if (draw) {
+        if (hw::on()) {
+            if (frameskip()) {
+                const std::uint64_t p = (s.prmodecont & 1u) ? s.prim : ((s.prim & 7u) | (s.prmode & ~7ull));
+                g_fb_stale[s.ctx[(p >> 9) & 1u].frame & 0x1FFu] = g_skip_frame;
+            }
+            if (draws() && !g_skip_frame) {
+                if (hw::draw_on_cpu(s, s.queue, needed)) {
+                    const RenderDoing doing("CPU raster draws");
+                    raster::draw(s, s.queue, needed);
+                }
+                else {
+                    const RenderDoing doing("primitives into batches (hw::draw)");
+                    hw::draw(s, s.queue, needed);
+                }
+            }
+        } else if (cpu_raster() && draws()) {
+            raster::draw(s, s.queue, needed);
+        }
+#ifdef PS2_GPU
+        if (gpu_on()) gpu::draw(s, s.queue, needed);
+#endif
+        capture::prim(s, needed);
+        ++g_primitives;
+    }
+    switch (prim) {
+    case 2:
+        s.queue[0] = s.queue[1];
+        s.count = 1;
+        break;
+    case 4:
+        s.queue[0] = s.queue[1];
+        s.queue[1] = s.queue[2];
+        s.count = 2;
+        break;
+    case 5:
+        s.queue[1] = s.queue[2];
+        s.count = 2;
+        break;
+    default:
+        s.count = 0;
+        break;
+    }
+}
+
+// vertex() with the colour as one word and S, T, Q copied as the words they are.
+inline void vertex_fast(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, bool draw) {
+    State &s = g_state;
+    if (s.count >= 3) s.count = 2;
+    Vertex &v = s.queue[s.count++];
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    v.f = f;
+    std::uint32_t w[2];
+    std::memcpy(w, &s.rgbaq, 8);  // colour, Q
+    std::memcpy(&v.r, &w[0], 4);
+    std::memcpy(&v.q, &w[1], 4);
+    std::memcpy(w, &s.st, 8);
+    std::memcpy(&v.s, &w[0], 4);
+    std::memcpy(&v.t, &w[1], 4);
+    std::memcpy(w, &s.uv, 8);
+    v.u = w[0] & 0x3FFFu;
+    v.v = (w[0] >> 16) & 0x3FFFu;
+    kick_fast(draw);
+}
+
+}  // namespace
+
+std::uint32_t write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint32_t regs_lo, std::uint32_t regs_hi, std::uint32_t nreg,
+                               std::uint32_t nloop, std::uint32_t &reg_io, std::uint32_t &loop_io) {
+    State &s = g_state;
+    std::uint32_t reg = reg_io, loop = loop_io, n = 0;
+    while (n < count) {
+        std::uint32_t w[4];
+        std::memcpy(w, data + static_cast<std::size_t>(n) * 16, 16);
+        ++n;
+        const std::uint32_t id = ((reg < 8 ? regs_lo : regs_hi) >> ((reg & 7u) * 4u)) & 0xFu;
+        switch (id) {
+        case 0x1: {
+            const std::uint32_t pair[2] = {(w[0] & 0xFFu) | ((w[1] & 0xFFu) << 8) | ((w[2] & 0xFFu) << 16) | (w[3] << 24), [&] { std::uint32_t b; std::memcpy(&b, &s.q, 4); return b; }()};
+            std::memcpy(&s.rgbaq, pair, 8);
+            break;
+        }
+        case 0x2: {
+            const std::uint32_t pair[2] = {w[0], w[1]};
+            std::memcpy(&s.st, pair, 8);
+            std::memcpy(&s.q, &w[2], 4);
+            break;
+        }
+        case 0x3: {
+            const std::uint32_t pair[2] = {(w[0] & 0x3FFFu) | ((w[1] & 0x3FFFu) << 16), 0};
+            std::memcpy(&s.uv, pair, 8);
+            break;
+        }
+        case 0x4: {
+            const bool adc = (w[3] >> 15) & 1u;
+            ++g_writes[adc ? 0x0C : 0x04];
+            vertex_fast(w[0] & 0xFFFFu, w[1] & 0xFFFFu, (w[2] >> 4) & 0xFFFFFFu, static_cast<std::uint8_t>((w[3] >> 4) & 0xFFu), !adc);
+            break;
+        }
+        case 0x5: {
+            const bool adc = (w[3] >> 15) & 1u;
+            ++g_writes[adc ? 0x0D : 0x05];
+            vertex_fast(w[0] & 0xFFFFu, w[1] & 0xFFFFu, w[2], static_cast<std::uint8_t>(s.fog >> 56), !adc);
+            break;
+        }
+        default: {
+            Reg128 q;
+            std::memcpy(&q, w, 16);
+            write_packed(id, q);
+            break;
+        }
+        }
+        if (++reg >= nreg) {
+            reg = 0;
+            if (++loop >= nloop) break;
+        }
+    }
+    reg_io = reg;
+    loop_io = loop;
+    return n;
 }
 
 void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(data, static_cast<std::size_t>(qwords) * 16); }
@@ -1578,6 +2010,7 @@ void render_times() {
         g_image_bytes[f] = g_image_calls[f] = 0;
     }
     if (!line.empty()) std::fprintf(stderr, "[gs] image transfers since last by format: %s\n", line.c_str());
+    image_report();
 }
 
 Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms) {

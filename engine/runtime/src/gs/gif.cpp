@@ -10,6 +10,13 @@
 #include <cstring>
 #include <vector>
 
+namespace ps2::gs {
+bool fast_gif();
+// gs.cpp: PACKED qwords of the tag under way (see there).
+std::uint32_t write_packed_run(const std::uint8_t *data, std::uint32_t count, std::uint32_t regs_lo, std::uint32_t regs_hi, std::uint32_t nreg,
+                               std::uint32_t nloop, std::uint32_t &reg_io, std::uint32_t &loop_io);
+}
+
 namespace ps2::gif {
 
 namespace {
@@ -69,6 +76,57 @@ void walk(Path &p, const std::uint8_t *data, std::uint32_t qwc, Sink &sink) {
             if (p.loop >= p.nloop) p.active = false;
             break;
         }
+        }
+    }
+}
+
+// walk() with the PACKED qwords of a tag handed to gs::write_packed_run in one go (PS2_FAST_GIF).
+// The Path ends up as walk() leaves it.
+template <typename Sink>
+void walk_fast(Path &p, const std::uint8_t *data, std::uint32_t qwc, Sink &sink) {
+    std::uint32_t i = 0;
+    while (i < qwc) {
+        if (p.active && p.flg == 0) {
+            i += gs::write_packed_run(data + static_cast<std::size_t>(i) * 16, qwc - i, static_cast<std::uint32_t>(p.regs),
+                                      static_cast<std::uint32_t>(p.regs >> 32), p.nreg, p.nloop, p.reg, p.loop);
+            if (p.loop >= p.nloop) {
+                p.reg = 0;
+                p.active = false;
+            }
+            continue;
+        }
+        // The rest is walk()'s loop body, for the qword at i.
+        Reg128 q;
+        std::memcpy(&q, data + static_cast<std::size_t>(i) * 16, 16);
+        if (!p.active) {
+            p.nloop = static_cast<std::uint32_t>(q.d[0]) & 0x7FFFu;
+            p.eop = (q.d[0] >> 15) & 1u;
+            p.flg = static_cast<std::uint32_t>(q.d[0] >> 58) & 3u;
+            p.nreg = static_cast<std::uint32_t>(q.d[0] >> 60) & 0xFu;
+            if (!p.nreg) p.nreg = 16;
+            p.regs = q.d[1];
+            p.loop = 0;
+            p.reg = 0;
+            sink.tag(p, q);
+            p.active = p.nloop != 0;
+            ++i;
+            continue;
+        }
+        if (p.flg == 1) {
+            for (int half = 0; half < 2 && p.active; ++half) {
+                sink.reglist(static_cast<std::uint32_t>(p.regs >> (p.reg * 4)) & 0xFu, q.d[half]);
+                if (++p.reg >= p.nreg) {
+                    p.reg = 0;
+                    if (++p.loop >= p.nloop) p.active = false;
+                }
+            }
+            ++i;
+        } else {
+            const std::uint32_t run = std::min(qwc - i, p.nloop - p.loop);
+            sink.image(data + static_cast<std::size_t>(i) * 16, run);
+            p.loop += run;
+            i += run;
+            if (p.loop >= p.nloop) p.active = false;
         }
     }
 }
@@ -241,7 +299,8 @@ void render_reset() {
 
 void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
     GsSink sink{path};
-    walk(g_paths[path], data, qwc, sink);
+    if (gs::fast_gif()) walk_fast(g_paths[path], data, qwc, sink);
+    else walk(g_paths[path], data, qwc, sink);
 }
 
 void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {

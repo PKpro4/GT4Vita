@@ -41,6 +41,8 @@ extern "C" void (*vgl_scene_hook)(int kind, uint32_t value, uint32_t fb);  // to
 #include <unordered_map>
 #include <vector>
 
+namespace ps2::gs { extern int g_fast_gif; }  // gs.cpp: PS2_FAST_GIF, 1 once read and on
+
 namespace ps2::gs::hw {
 
 namespace {
@@ -67,11 +69,13 @@ struct Timed {  // platform::clock_us: steady_clock is a slow system call on the
 
 void trace(const char *fmt, ...);
 bool g_gpu_busy = false;
+std::uint64_t g_gpu_epoch = 1;  // bumped by each real glFinish: GL work issued in an earlier epoch is done
 void gpu_wait() {
     if (!g_gpu_busy) return;
     trace("  GPU wait");
     const Timed timed(g_us.wait, "GPU wait");
     g_gpu_busy = false;
+    ++g_gpu_epoch;
 #ifdef __vita__
     glFinish();
 #endif
@@ -262,9 +266,43 @@ struct Target {
     char drew[96] = {};      // the last draw into it, for the CLUT stats line
     std::uint32_t zbp = ~0u; // Z buffer last drawn with (depth lives with the target, as in vitaGL)
     std::uint64_t used = 0;
+    std::uint64_t gpu_read_epoch = 0, gpu_write_epoch = 0;  // g_gpu_epoch when GL work last sampled / drew into tex (PS2_GPU_EPOCH_WAIT)
     std::uint32_t uid = 0;   // never reused: Setup::gpu_clut names the target holding kept CLUTs by it
 };
 std::uint32_t g_target_uids = 0;
+
+// PS2_GPU_EPOCH_WAIT=1 (default off, timing-related): a CPU read or write of a target's texture memory
+// waits for the GPU (glFinish) only if GL work that samples or draws into that texture was issued since
+// the last glFinish. Every GL call that samples a target's texture or draws into it must call
+// gpu_sampled / gpu_drew; a missed call is a race, so the list is: target_fbo, upload (staging draw),
+// move_pages (both), copy_target, bind_texture (direct, remap, kept CLUT), present.
+struct GpuNotes {
+    std::uint64_t waits[2], wait_us[2], skipped[2];  // [0] upload, [1] download
+    std::uint64_t fresh_in, fresh_out;               // fresh 8 x 8 blocks, and the uploads they went out as
+} g_gpu_notes{}, g_gpu_notes_shown{};
+bool gpu_epoch_wait() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_GPU_EPOCH_WAIT");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+void gpu_sampled(Target &t) { t.gpu_read_epoch = g_gpu_epoch; }
+void gpu_drew(Target &t) { t.gpu_write_epoch = g_gpu_epoch; }
+// The wait before the CPU reads (for_write false: GL writes must be done) or writes (GL reads and writes must be done) t.
+void gpu_wait_for(const Target &t, bool cpu_writes, int who) {
+    if (gpu_epoch_wait() && t.gpu_write_epoch != g_gpu_epoch && (!cpu_writes || t.gpu_read_epoch != g_gpu_epoch)) {
+        if (g_gpu_busy) ++g_gpu_notes.skipped[who];
+        return;
+    }
+    const std::uint64_t before = g_us.wait;
+    const bool busy = g_gpu_busy;
+    gpu_wait();
+    if (busy) {
+        ++g_gpu_notes.waits[who];
+        g_gpu_notes.wait_us[who] += g_us.wait - before;
+    }
+}
 
 std::vector<std::unique_ptr<Target>> g_targets;
 
@@ -758,6 +796,9 @@ void note_program_pixels(std::uint32_t bits, const Batch &b, GLenum mode);
 
 std::uint32_t g_generation = ~0u;
 Setup g_setup{};
+// PS2_FAST_GIF (gs.cpp): g_setup_serial counts the values g_setup took (update_setup); a batch opened
+// by draw() remembers the one it copied (0: unknown), so draw() can tell "same Setup" without memcmp.
+std::uint32_t g_setup_serial = 1, g_batch_serial = 0;
 float g_ofx = 0, g_ofy = 0;
 bool g_iip = true, g_valid = false;
 double g_zscale = 1.0;
@@ -1574,6 +1615,7 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
         texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
         const GLuint fbo = g_slots[t.slot].fbo;
+        gpu_drew(t);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h);
         if (fbo != g_last_fbo) {
@@ -1610,7 +1652,7 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     // Straight into the texture memory: vitaGL's glTexSubImage2D moves a recently sampled
     // texture to new memory, and the framebuffer it is attached to would keep the old one.
     // Rows are bw * 64 texels, already the 8-texel stride vitaGL uses.
-    gpu_wait();
+    gpu_wait_for(t, true, 0);
     std::uint32_t *out = static_cast<std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D)) + static_cast<std::size_t>(y0) * t.w + x0;
     const std::uint32_t stride = t.w;
 #else
@@ -1674,14 +1716,51 @@ void flush_fresh(Target &t) {
         for (std::uint32_t c = 0; c < per_row && c < 64; ++c) {
             const std::uint32_t p = first + r * per_row + c;
             if (!(t.cols[r] >> c & 1) || p >= kPages || !g_fresh[p]) continue;
-            if (fresh_kind(t.psm))
+            if (fresh_kind(t.psm)) {
+                // PS2_GPU_FRESH_MERGE (default OFF; PS2_GPU_FRESH_MERGE=1: on): the blocks of one page go out as
+                // rectangles made of exactly the fresh blocks (same pixels, from the same RAM, into the same
+                // target; blocks do not overlap, so their order does not matter) instead of one upload each.
+                static const bool merge = [] {
+                    const char *e = std::getenv("PS2_GPU_FRESH_MERGE");
+                    return e && *e && *e != '0';  // default OFF until a Vita run shows identical pictures (test 63 lesson)
+                }();
+                std::uint8_t grid[4] = {};  // per block row: bit x = block at (x, row) is fresh
+                std::uint32_t blocks = 0;
                 for (std::uint32_t b = 0; b < 32; ++b)
                     if (g_fresh[p] >> b & 1) {
                         const std::uint8_t at = kAt[zfmt][b];
+                        if (merge) {
+                            grid[at >> 4] |= static_cast<std::uint8_t>(1u << (at & 15u));
+                            ++blocks;
+                            continue;
+                        }
                         const std::uint32_t x = c * 64 + (at & 15u) * 8, y = r * 32 + (at >> 4) * 8;
                         upload(t, x, y, x + 8, y + 8, kUpChanged);
                         ++g_count.fresh_sent;
+                        ++g_gpu_notes.fresh_in;
+                        ++g_gpu_notes.fresh_out;
                     }
+                for (std::uint32_t by = 0; merge && by < 4; ++by)
+                    for (std::uint32_t bx = 0; bx < 8;) {
+                        if (!(grid[by] >> bx & 1)) {
+                            ++bx;
+                            continue;
+                        }
+                        std::uint32_t ex = bx;
+                        while (ex < 8 && (grid[by] >> ex & 1)) ++ex;
+                        const std::uint8_t run = static_cast<std::uint8_t>(((1u << ex) - 1) & ~((1u << bx) - 1));
+                        std::uint32_t ey = by + 1;
+                        while (ey < 4 && (grid[ey] & run) == run) ++ey;
+                        for (std::uint32_t y = by; y < ey; ++y) grid[y] &= static_cast<std::uint8_t>(~run);
+                        upload(t, c * 64 + bx * 8, r * 32 + by * 8, c * 64 + ex * 8, r * 32 + ey * 8, kUpChanged);
+                        ++g_gpu_notes.fresh_out;
+                        bx = ex;
+                    }
+                if (merge) {
+                    g_count.fresh_sent += blocks;
+                    g_gpu_notes.fresh_in += blocks;
+                }
+            }
             clear_fresh(p);
         }
     }
@@ -1784,7 +1863,7 @@ void download(Target &t, int why, Pages want = kAllPages) {
     } restore{t, kept};
     const Timed timed(g_us.download, "downloads from GL");
     const Timed timed_why(g_why[why].us, "downloads from GL");
-    gpu_wait();
+    gpu_wait_for(t, false, 1);
     std::uint32_t pw, ph;
     page_dims(t.psm, pw, ph);
     const std::uint32_t per_row = pages_per_row(t), base = t.bp * 256;
@@ -1916,6 +1995,7 @@ void depth_on(Target &t) {
 // The framebuffer target t draws through, 0 if no render target can be had right now.
 GLuint target_fbo(Target &t) {
     const Timed timed(g_us.fbo, "framebuffer setup");
+    gpu_drew(t);  // every path below returns a framebuffer GL then draws into
     if (t.slot >= 0 && g_slots[t.slot].owner == &t) {
         g_slots[t.slot].used = ++g_use_clock;
         return g_slots[t.slot].fbo;
@@ -2111,6 +2191,8 @@ void move_pages(Target &o, Target &t, Pages shared) {
     });
     if (!moved) return;
     if (g_read_copy.of == &t) g_read_copy.of = nullptr;
+    gpu_drew(t);
+    gpu_sampled(o);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h);
     if (fbo != g_last_fbo) {
@@ -2526,6 +2608,7 @@ void use_palette(const Setup &s, const Target &into, Bound &out) {
             if (tp->uid == s.gpu_clut) t = tp.get();
         if (t && t != &into) {
             out.pal_tex = t->tex;
+            gpu_sampled(*const_cast<Target *>(t));
             out.pc[2] = 1.0f / static_cast<float>(t->w);
             out.pc[3] = 1.0f / static_cast<float>(t->ah);
             ++g_count.gpu_clut_batches;
@@ -2582,6 +2665,7 @@ GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
     const float u0 = static_cast<float>(x0) / tw, u1 = static_cast<float>(x1) / tw, v0 = static_cast<float>(y0) / th, v1 = static_cast<float>(y1) / th;
     const float quad[16] = {ax, ay, u0, v0, bx, ay, u1, v0, ax, by, u0, v1, bx, by, u1, v1};
     glBindFramebuffer(GL_FRAMEBUFFER, g_scratch_fbo[i]);
+    gpu_sampled(const_cast<Target &>(t));
     glViewport(0, 0, static_cast<GLsizei>(g_scratch_w[i]), static_cast<GLsizei>(g_scratch_h[i]));
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -2710,6 +2794,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         out.norm_h = 1.0f / static_cast<float>(t.ah);
         out.off_y = static_cast<float>((s.tbp - t.bp) / 32 / t.bw * 32);
         out.tex = t.tex;
+        gpu_sampled(t);
         if (&t == &into) {
             // The GS reads the frame it draws into; GL may not, so sample a copy.
             out.tex = copy_target(1, t, 0, 0, static_cast<int>(t.w), static_cast<int>(t.h));
@@ -2727,6 +2812,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         out.remap = true;
         out.remap4 = remap_four;
         out.tex = t.tex;
+        gpu_sampled(t);
         out.norm_w = 1.0f / static_cast<float>(t.w);
         out.norm_h = 1.0f / static_cast<float>(t.ah);
         if (&t == &into) {
@@ -3441,6 +3527,7 @@ void filter_emit(const Setup &strip) {
     if (b.open && (std::memcmp(&b.s, &l, sizeof l) != 0 || std::memcmp(b.lut, g_filter.lut, sizeof b.lut) != 0)) flush();
     if (!b.open) {
         b.open = true;
+        g_batch_serial = 0;
         b.s = l;
         std::memcpy(b.lut, g_filter.lut, sizeof b.lut);
         b.minx = b.miny = 1e9f;
@@ -3651,10 +3738,42 @@ void update_setup(const State &st) {
     // The race colour filter's draws do not end a batch (filter_draw takes them, or draw() ends it).
     if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0 && !filter_shaped(st, s)) flush();
     g_setup = s;
+    if (!++g_setup_serial) ++g_setup_serial;
+}
+
+// The race colour filter's draws (filter_shaped) for the Setup g_setup holds, worked out once per Setup.
+bool g_shaped = false;
+std::uint32_t g_shaped_serial = 0;
+inline bool setup_shaped() {
+    if (g_shaped_serial != g_setup_serial) {
+        g_shaped_serial = g_setup_serial;
+        g_shaped = pass_shaped(g_setup) || strip_shaped(g_setup);
+    }
+    return g_shaped;
+}
+
+// Whether the race effect buffers' draws are dropped now: seen + 2 s has not passed. A clock read
+// costs 0.7 us on the Vita, so with PS2_FAST_GIF the time is read again for a new `seen`, and
+// then only after 64 calls (once it is past, it stays past until `seen` changes).
+bool race_window_open(std::uint64_t seen) {
+    static std::uint64_t c_seen = 0, c_now = 0;
+    static std::uint32_t c_calls = 0;
+    if (seen != c_seen) {
+        c_seen = seen;
+        c_now = platform::clock_us();
+        c_calls = 0;
+    } else if (c_now - c_seen >= 2000000u) {
+        return false;
+    } else if (++c_calls >= 64) {
+        c_now = platform::clock_us();
+        c_calls = 0;
+    }
+    return c_now - c_seen < 2000000u;
 }
 
 void draw(const State &st, const Vertex *v, int count) {
-    if (!ensure()) return;
+    if (!g_ready && !ensure()) return;
+    const bool fast = ps2::gs::g_fast_gif > 0;
     update_setup(st);
     if (!g_valid) return;
     if (g_skip_all) return;
@@ -3667,15 +3786,22 @@ void draw(const State &st, const Vertex *v, int count) {
         // PS2_FAST_RACE=0 keeps them.
         if (g_fast_race) {
             const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
-            if (seen && platform::clock_us() - seen < 2000000u) return;
+            if (seen && (fast ? race_window_open(seen) : platform::clock_us() - seen < 2000000u)) return;
         }
     }
-    if (filter_draw(st, v)) return;
+    if (fast ? ((st.prim & 7u) == 6 && !filter_off() && setup_shaped() && filter_draw(st, v)) : filter_draw(st, v)) return;
     Batch &b = g_batch;
-    if (b.open && std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) flush();
+    if (b.open) {
+        if (!fast || g_batch_serial != g_setup_serial) {
+            if (std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) flush();
+            else g_batch_serial = g_setup_serial;  // equal: the batch holds this Setup (a no-op for the old path, which never reads it)
+        }
+    }
     if (!b.open) {
         b.open = true;
+        g_batch_serial = g_setup_serial;
         b.s = g_setup;
+        if (fast && b.v.capacity() == 0) b.v.reserve(8192);
         b.minx = b.miny = 1e9f;
         b.maxx = b.maxy = -1e9f;
     }
@@ -4076,6 +4202,7 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     // GS row 0 is the top of the picture and GL's y points up.
     const float quad[16] = {-sx, sy, u0, v0, sx, sy, u1, v0, -sx, -sy, u0, v1, sx, -sy, u1, v1};
     glUseProgram(g_blit);
+    gpu_sampled(*t);
     glBindTexture(GL_TEXTURE_2D, t->tex);
     texture_params(GL_LINEAR, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quad);
@@ -4462,6 +4589,21 @@ void stats() {
         skipped_shown = g_count.write_skipped;
         moved_shown = g_count.moved_pages;
         batches_shown = g_count.moved_batches;
+    }
+    {
+        const GpuNotes &n = g_gpu_notes, &o = g_gpu_notes_shown;
+        if (n.fresh_in != o.fresh_in || n.waits[0] != o.waits[0] || n.waits[1] != o.waits[1] || n.skipped[0] != o.skipped[0] || n.skipped[1] != o.skipped[1])
+            std::fprintf(stderr,
+                         "[hw] gpu notes since last: fresh blocks %llu sent as %llu uploads (PS2_GPU_FRESH_MERGE %s); GPU waits (waited, ms; skipped as the GPU "
+                         "held no work on that texture) before upload writes %llu, %.0f ms, skipped %llu; before download reads %llu, %.0f ms, skipped %llu "
+                         "(PS2_GPU_EPOCH_WAIT %s)\n",
+                         static_cast<unsigned long long>(n.fresh_in - o.fresh_in), static_cast<unsigned long long>(n.fresh_out - o.fresh_out),
+                         std::getenv("PS2_GPU_FRESH_MERGE") && *std::getenv("PS2_GPU_FRESH_MERGE") && *std::getenv("PS2_GPU_FRESH_MERGE") != '0' ? "on" : "off",
+                         static_cast<unsigned long long>(n.waits[0] - o.waits[0]), static_cast<double>(n.wait_us[0] - o.wait_us[0]) / 1e3,
+                         static_cast<unsigned long long>(n.skipped[0] - o.skipped[0]), static_cast<unsigned long long>(n.waits[1] - o.waits[1]),
+                         static_cast<double>(n.wait_us[1] - o.wait_us[1]) / 1e3, static_cast<unsigned long long>(n.skipped[1] - o.skipped[1]),
+                         gpu_epoch_wait() ? "on" : "off");
+        g_gpu_notes_shown = n;
     }
     {
         static std::uint64_t switches = 0, px = 0, on = 0, lent = 0;
