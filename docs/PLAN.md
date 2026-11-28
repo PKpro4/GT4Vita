@@ -166,3 +166,16 @@ pass skips need natives (render_reflection 0x003411D0, projection shadow, back m
   windows). None of them alone gets there.
 - Next test: read the IOP lines of test 52/53 (which thread, which PC, which library calls) and decide
   between a native for that loop and not loading modules the game never uses.
+
+## After test 59 (2026-11-28): the hybrid + native renderer plan, with honest numbers
+
+- Menus: overlay 35-45 fps now (goal 30 reached for menus). Race: 2.5-3.9 fps, held by the VU1 thread and the render thread together.
+- docs/NATIVE_RENDERER_DESIGN.md (study agent, code reading only, nothing run): all 72 VU1 .bin are one 16 KB image; ~66% of VU1 time is the
+  clip+cull variant (entries 1C78, 27A8, 2908, 2978), the guest never builds vertices (REF tags to VIF packets stored in the model data).
+  Stages and guessed race fps: (1) native NEON draw stage replacing the hot VU1 entries: VU1 time 8.4 s -> ~1.5 s per 30 s, race stays ~2.5 (render thread
+  full) but the VU/EE ceiling goes 4.6 -> 7-9; (2) skip per-vertex GS decode for known draw kinds: ~3.1-3.4 fps; (3) full native renderer without VRAM
+  emulation: bounded by the EE side, ~8-12 fps; 30 fps would also need EE speedups (the EE alone is ~120 ms a frame in a race).
+- So there is no single change that gets races to 30 fps; it is a sequence, each step measured on the Vita. Next coding tasks T1-T8 are in section 5 of
+  the design doc (first: run native/tools/dl_dump.py on the race dump that test 60 writes; per-entry counters; a live-out mask for check_native; a
+  hand-written 27A8).
+- Hybrid (decomp-compiled functions on guest memory): a second study agent is building the converter (native/arm-compile/BIASED_POINTERS.md).
