@@ -2488,3 +2488,8 @@ Not done: render scale (needs the GL sites the GPU agent just edited), framebuff
   upstream/gt4-decomp-waimate and vitaGL: no new commits. The Track B compile census was run on the older decomp commit; re-run it before relying on the counts.
 - Search results (news only, not verified at the repos): ran-j/PS2Recomp (PC static recompiler, C++), a 'GT4Recomp' fan project reported by gamegpu.com (Windows, v1.2.3, claims 60 fps, repo not found),
   erinxocon/gitaroo-man-native (a PS2Recomp port), snuri00/ps2-web-recomp (ours already has it in upstream/), Vita3K (tiled-GPU Vulkan renderer notes), vitaGL perf work (wololo.net, Dec 2024). Nothing found for PS2 on Vita/ARM.
+
+### Test 65 (2026-11-28 night, built blind, test 64 log not yet read)
+
+- VU1 natives added: 2058, 1B88, 1508 (1M chains each, 0 mismatches; 2300 and 10A8 not written). Note engine/games/ is gitignored: vu1_natives.* are not in git.
+- PS2_RENDER_SCALE (hw.cpp, docs/RENDER_SCALE_NOTES.md, native/tools/renderscale): 640-wide PSMCT32 targets at bp 6720 only, snaps to eighths 0.5-1.0; 1.0 = identity by code argument, not binary compare. Estimated GPU time on the frame 40-55% at 0.5, 65-75% at 0.75. options_test65.txt has 0.75; options_noscale.txt / options_scale50.txt.

@@ -252,6 +252,99 @@ std::uint32_t from_gl(std::uint32_t psm, std::uint32_t c) {
 
 // ---------------------------------------------------------------- GL objects
 
+// ---------------------------------------------------------------- render scale: pure arithmetic
+// PS2_RENDER_SCALE (docs/RENDER_SCALE_NOTES.md). A scaled target's GL texture is k/8 of its logical size
+// (k 4..8, so scales are multiples of 1/8 and the 8 x 8 blocks and 64 x 32 pages land on whole pixels).
+// Logical coordinates are GS pixels. k == 8 is the identity in every function here (native/tools/renderscale
+// compiles this block alone and checks that). RS-PURE-BEGIN
+namespace rscale {
+constexpr int kFull = 8;
+// The k for a requested scale: nearest eighth, 4 (0.5) to 8 (1.0). 8 means off.
+inline int snap(double s) {
+    if (!(s > 0.0)) return kFull;
+    const int k = static_cast<int>(s * 8.0 + 0.5);
+    return k < 4 ? 4 : k > 8 ? 8 : k;
+}
+// A scaled GL size must be whole pixels, and on a multiple of 8 (the texture row stride on the Vita).
+inline bool fits(std::uint32_t w, std::uint32_t ah, int k) { return (w * static_cast<std::uint32_t>(k)) % 64u == 0 && (ah * static_cast<std::uint32_t>(k)) % 8u == 0; }
+inline std::uint32_t gl_size(std::uint32_t v, int k) { return v * static_cast<std::uint32_t>(k) / 8u; }
+// The scissor box, in GL pixels, of the inclusive logical box x0..x1, y0..y1: edges rounded to the nearest GL pixel,
+// at least 1 wide, kept inside gw x gh.
+inline void scissor(int x0, int y0, int x1, int y1, int k, int gw, int gh, int out[4]) {
+    int a = (x0 * k + 4) / 8, b = ((x1 + 1) * k + 4) / 8, c = (y0 * k + 4) / 8, d = ((y1 + 1) * k + 4) / 8;
+    if (a >= gw) a = gw - 1;
+    if (c >= gh) c = gh - 1;
+    if (b > gw) b = gw;
+    if (d > gh) d = gh;
+    if (b <= a) b = a + 1;
+    if (d <= c) d = c + 1;
+    out[0] = a, out[1] = c, out[2] = b - a, out[3] = d - c;
+}
+// The logical box a GL pixel box x0..x1 (exclusive ends) covers, rounded outward.
+inline int logical_floor(int v, int k) { return v * 8 / k; }
+inline int logical_ceil(int v, int k) { return (v * 8 + k - 1) / k; }
+// The GL pixels (exclusive ends) covering the logical box, rounded outward.
+inline int gl_floor(int v, int k) { return v * k / 8; }
+inline int gl_ceil(int v, int k) { return (v * k + 7) / 8; }
+// Logical rect (rx0, ry0, rw x rh, rows rw apart in src) averaged into GL pixels dx0..dx1, dy0..dy1 (exclusive ends) of dst:
+// GL pixel d takes the logical pixels [floor(d * 8 / k), ceil((d + 1) * 8 / k)) inside the rect (rounded average).
+inline void box_down(const std::uint32_t *src, int rx0, int ry0, int rw, int rh, int k, std::uint32_t *dst, int dstride, int dx0, int dy0, int dx1, int dy1) {
+    for (int dy = dy0; dy < dy1; ++dy) {
+        int ly0 = dy * 8 / k, ly1 = ((dy + 1) * 8 + k - 1) / k;
+        ly0 = ly0 < ry0 ? ry0 : ly0, ly1 = ly1 > ry0 + rh ? ry0 + rh : ly1;
+        if (ly1 <= ly0) ly0 = ly1 = (ly0 < ry0 ? ry0 : ry0 + rh - 1), ++ly1;
+        for (int dx = dx0; dx < dx1; ++dx) {
+            int lx0 = dx * 8 / k, lx1 = ((dx + 1) * 8 + k - 1) / k;
+            lx0 = lx0 < rx0 ? rx0 : lx0, lx1 = lx1 > rx0 + rw ? rx0 + rw : lx1;
+            if (lx1 <= lx0) lx0 = lx1 = (lx0 < rx0 ? rx0 : rx0 + rw - 1), ++lx1;
+            std::uint32_t r = 0, g = 0, b = 0, a = 0;
+            for (int y = ly0; y < ly1; ++y) {
+                const std::uint32_t *row = src + static_cast<std::size_t>(y - ry0) * rw - rx0;
+                for (int x = lx0; x < lx1; ++x) {
+                    const std::uint32_t c = row[x];
+                    r += c & 255u, g += (c >> 8) & 255u, b += (c >> 16) & 255u, a += c >> 24;
+                }
+            }
+            const std::uint32_t n = static_cast<std::uint32_t>((lx1 - lx0) * (ly1 - ly0)), h = n / 2;
+            dst[static_cast<std::size_t>(dy - dy0) * dstride + (dx - dx0)] = (r + h) / n | ((g + h) / n) << 8 | ((b + h) / n) << 16 | ((a + h) / n) << 24;
+        }
+    }
+}
+// Per channel (a * (16 - f) + b * f + 8) / 16, f 0..15; equal inputs come back unchanged.
+inline std::uint32_t lerp16(std::uint32_t a, std::uint32_t b, std::uint32_t f) {
+    const std::uint32_t rb = ((a & 0x00FF00FFu) * (16u - f) + (b & 0x00FF00FFu) * f + 0x00080008u) >> 4 & 0x00FF00FFu;
+    const std::uint32_t ag = (((a >> 8) & 0x00FF00FFu) * (16u - f) + ((b >> 8) & 0x00FF00FFu) * f + 0x00080008u) >> 4 & 0x00FF00FFu;
+    return rb | ag << 8;
+}
+// Position of logical pixel x's centre among the GL pixels, in 1/16 GL pixel from the first GL pixel's centre.
+inline int up_pos(int x, int k) { return (2 * x + 1) * k - 8; }
+// The GL columns (or rows) [lo, hi) needed to build logical x0..x1 (exclusive end) in a GL size of g.
+inline void up_range(int x0, int x1, int k, int g, int &lo, int &hi) {
+    lo = up_pos(x0, k) >> 4, hi = (up_pos(x1 - 1, k) >> 4) + 2;
+    lo = lo < 0 ? 0 : lo, hi = hi > g ? g : hi;
+    if (hi <= lo) hi = lo + 1;
+}
+// Logical pixels x0..x1, y0..y1 (exclusive ends) from the GL pixels, bilinear. sbuf holds GL columns from sx0 and rows from sy0
+// (stride sstride), at least what up_range says; gw x gh is the GL size, for clamping. out is (x1 - x0) wide.
+inline void bilinear_up(const std::uint32_t *sbuf, int sstride, int sx0, int sy0, int gw, int gh, int k, int x0, int y0, int x1, int y1, std::uint32_t *out) {
+    for (int y = y0; y < y1; ++y) {
+        const int uy = up_pos(y, k);
+        int j0 = uy >> 4, j1 = j0 + 1;
+        const std::uint32_t fy = static_cast<std::uint32_t>(uy & 15);
+        j0 = j0 < 0 ? 0 : j0 > gh - 1 ? gh - 1 : j0, j1 = j1 < 0 ? 0 : j1 > gh - 1 ? gh - 1 : j1;
+        const std::uint32_t *r0 = sbuf + static_cast<std::size_t>(j0 - sy0) * sstride - sx0, *r1 = sbuf + static_cast<std::size_t>(j1 - sy0) * sstride - sx0;
+        for (int x = x0; x < x1; ++x) {
+            const int ux = up_pos(x, k);
+            int i0 = ux >> 4, i1 = i0 + 1;
+            const std::uint32_t fx = static_cast<std::uint32_t>(ux & 15);
+            i0 = i0 < 0 ? 0 : i0 > gw - 1 ? gw - 1 : i0, i1 = i1 < 0 ? 0 : i1 > gw - 1 ? gw - 1 : i1;
+            *out++ = lerp16(lerp16(r0[i0], r0[i1], fx), lerp16(r1[i0], r1[i1], fx), fy);
+        }
+    }
+}
+}  // namespace rscale
+// RS-PURE-END
+
 struct Target {
     std::uint32_t bp, bw, psm, w, h;
     std::uint32_t ah = 0;    // rows of its texture (h or more: see Slot)
@@ -268,6 +361,10 @@ struct Target {
     std::uint64_t used = 0;
     std::uint64_t gpu_read_epoch = 0, gpu_write_epoch = 0;  // g_gpu_epoch when GL work last sampled / drew into tex (PS2_GPU_EPOCH_WAIT)
     std::uint32_t uid = 0;   // never reused: Setup::gpu_clut names the target holding kept CLUTs by it
+    // PS2_RENDER_SCALE: the GL texture is gw x gh = (w x ah) * sk / 8; sk 8 (scaled false) is a normal target, gw == w, gh == ah.
+    bool scaled = false;
+    int sk = 8;
+    std::uint32_t gw = 0, gh = 0;
 };
 std::uint32_t g_target_uids = 0;
 
@@ -305,6 +402,74 @@ void gpu_wait_for(const Target &t, bool cpu_writes, int who) {
 }
 
 std::vector<std::unique_ptr<Target>> g_targets;
+
+// PS2_RENDER_SCALE=<0.5..1.0> (default off; 1.0 is exactly the old behaviour): the full-frame 640-wide PSMCT32 colour
+// targets at the bases of PS2_RENDER_SCALE_BP (default 6720) are drawn at k/8 of their size. Which targets qualify, what reads
+// them and why, and every GL site: docs/RENDER_SCALE_NOTES.md. A target that something needs exact pixels from (index or
+// 16-bit reads, CLUTs) goes back to full size for the rest of the run (demote_scale).
+struct RenderScaleStats {
+    std::uint64_t made, demoted, refused_made;                  // scaled targets created; given back; creations kept at 1.0
+    std::uint64_t down_n, down_px, down_gpu;                    // RAM into a scaled target (resampled down): uploads, logical pixels, drawn from a staging texture
+    std::uint64_t up_n, up_px;                                  // a scaled target into RAM (resampled up): downloads, logical pixels
+    std::uint64_t moves_refused;                                // overlap page copies between a scaled and a full-size target (go through RAM)
+    std::uint64_t batches, logical_px, shaded_px;               // GL draws into scaled targets; pixels they cover on the PS2 and as GL shades them
+    std::uint64_t sampled_direct, sampled_copy, shown;          // draws sampling a scaled target's texture; copies of one; presents of one
+} g_rs_stats{}, g_rs_shown{};
+struct RenderScale {
+    bool read = false;
+    int k = 8;
+    std::vector<std::uint32_t> bps;
+    std::vector<std::uint64_t> refused;  // bp | bw << 16 | psm << 24: kept at 1.0 for the rest of the run
+};
+RenderScale g_rs;
+void render_scale_read() {
+    if (g_rs.read) return;
+    g_rs.read = true;
+    const char *e = std::getenv("PS2_RENDER_SCALE");
+    if (!e || !*e) return;
+    char *end = nullptr;
+    const double v = std::strtod(e, &end);
+    if (end == e || *end) {
+        std::fprintf(stderr, "[hw] render scale: PS2_RENDER_SCALE=%s is not a number: off\n", e);
+        return;
+    }
+    g_rs.k = rscale::snap(v);
+    const char *b = std::getenv("PS2_RENDER_SCALE_BP");
+    for (const char *q = (b && *b) ? b : "6720"; *q;) {
+        char *z = nullptr;
+        const unsigned long n = std::strtoul(q, &z, 10);
+        if (z == q) { ++q; continue; }
+        g_rs.bps.push_back(static_cast<std::uint32_t>(n));
+        q = z;
+    }
+    std::fprintf(stderr, "[hw] render scale: PS2_RENDER_SCALE=%s -> %d/8 = %.3f (%s) for 640-wide PSMCT32 targets at bp", e, g_rs.k, g_rs.k / 8.0,
+                 g_rs.k == 8 ? "off, as before" : "on");
+    for (std::uint32_t n : g_rs.bps) std::fprintf(stderr, " %u", n);
+    std::fprintf(stderr, "\n");
+}
+std::uint64_t rs_key(const Target &t) { return t.bp | static_cast<std::uint64_t>(t.bw) << 16 | static_cast<std::uint64_t>(t.psm) << 24; }
+// The k a new target of this layout gets: 8 (full size) unless it is in the one class understood. Conservative: anything else is 8.
+int scale_for(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t w, std::uint32_t ah) {
+    render_scale_read();
+    if (g_rs.k >= 8 || psm != PSMCT32 || bw != 10 || w != 640) return 8;
+    if (std::find(g_rs.bps.begin(), g_rs.bps.end(), bp) == g_rs.bps.end()) return 8;
+    if (std::find(g_rs.refused.begin(), g_rs.refused.end(), bp | static_cast<std::uint64_t>(bw) << 16 | static_cast<std::uint64_t>(psm) << 24) != g_rs.refused.end()) {
+        ++g_rs_stats.refused_made;
+        return 8;
+    }
+    if (!rscale::fits(w, ah, g_rs.k)) return 8;
+    return g_rs.k;
+}
+// The pixels of a draw / upload into target t, padded for GL pixels that straddle the edge of a logical box.
+void read_copy_drawn(const void *t, int x0, int y0, int x1, int y1);
+void rc_drawn(const Target &t, int x0, int y0, int x1, int y1) {
+    if (t.scaled) {
+        const int pad = (8 + t.sk - 1) / t.sk;
+        x0 = std::max(0, x0 - pad), y0 = std::max(0, y0 - pad), x1 += pad, y1 += pad;
+    }
+    read_copy_drawn(&t, x0, y0, x1, y1);
+}
+void demote_scale(Target &t, const char *why);
 
 // A CLUT left on the GPU (clut_on_gpu, test 25): GT4 draws a race's CLUTs with the GS and
 // loads each right away; loading them on the CPU waited for the GPU every time (2,610 CLUT
@@ -668,11 +833,11 @@ void start() {
 }
 #endif
 // The target a framebuffer draws, for the GPU time line (called where hw.cpp binds one).
-void label(GLuint fbo, std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t h) {
+void label(GLuint fbo, std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t h, int k = 8) {
 #ifdef __vita__
-    if (g_on) g_fb_key[fbo] = std::uint64_t{bp} | std::uint64_t{bw} << 16 | std::uint64_t{psm} << 24 | std::uint64_t{h} << 32;
+    if (g_on) g_fb_key[fbo] = std::uint64_t{bp} | std::uint64_t{bw} << 16 | std::uint64_t{psm} << 24 | std::uint64_t{h} << 32 | (k != 8 ? std::uint64_t(k) << 56 : 0);
 #else
-    (void)fbo, (void)bp, (void)bw, (void)psm, (void)h;
+    (void)fbo, (void)bp, (void)bw, (void)psm, (void)h, (void)k;
 #endif
 }
 void report() {
@@ -709,12 +874,19 @@ void report() {
         if (k == kDisplay) std::snprintf(one, sizeof one, "; display: %llu scenes %.0f ms", static_cast<unsigned long long>(m.n), m.us / 1e3);
         else if (k == kOther) std::snprintf(one, sizeof one, "; other framebuffers: %llu scenes %.0f ms", static_cast<unsigned long long>(m.n), m.us / 1e3);
         else
-            std::snprintf(one, sizeof one, "; bp %u bw %u psm %02X h %u: %llu scenes %.0f ms", static_cast<unsigned>(k & 0xFFFF), static_cast<unsigned>(k >> 16 & 0xFF),
-                          static_cast<unsigned>(k >> 24 & 0xFF), static_cast<unsigned>(k >> 32 & 0xFFFF), static_cast<unsigned long long>(m.n), m.us / 1e3);
+            std::snprintf(one, sizeof one, "; bp %u bw %u psm %02X h %u%s: %llu scenes %.0f ms", static_cast<unsigned>(k & 0xFFFF), static_cast<unsigned>(k >> 16 & 0xFF),
+                          static_cast<unsigned>(k >> 24 & 0xFF), static_cast<unsigned>(k >> 32 & 0xFFFF), k >> 56 ? " (scaled)" : "", static_cast<unsigned long long>(m.n), m.us / 1e3);
         line += one;
     }
     std::fprintf(stderr, "[hw] GPU time since last (from the GPU's own scene-done writes): busy %.0f ms in %llu scenes, %llu not timed%s\n", busy / 1e3,
                  static_cast<unsigned long long>(scenes), static_cast<unsigned long long>(g_lost), line.c_str());
+    {
+        // Render scale: the scenes of scaled targets, and of the same targets' base at full size (a demoted or refused one), apart.
+        std::uint64_t sn = 0, sus = 0;
+        for (const auto &e : all)
+            if (e.first != kDisplay && e.first != kOther && (e.first >> 56)) sn += e.second.n, sus += e.second.us;
+        if (sn) std::fprintf(stderr, "[hw] render scale GPU time since last: scaled targets %llu scenes %.0f ms (%.1f ms a scene)\n", static_cast<unsigned long long>(sn), sus / 1e3, sus / 1e3 / static_cast<double>(sn));
+    }
     g_sum.clear();
     g_lost = 0;
 #endif
@@ -1572,6 +1744,53 @@ void texture_params(GLenum filter, GLenum wrap_s, GLenum wrap_t) {
 
 // ---------------------------------------------------------------- targets
 
+// A scaled target, CPU side: RAM pixels x0..x1, y0..y1 (logical, exclusive ends) box-filtered into its texture memory (the
+// non-slot upload path). The GL pixels written are the ones that round to the box, as the scissor does.
+void upload_scaled_cpu(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) {
+    const int k = t.sk, w = static_cast<int>(x1 - x0), h = static_cast<int>(y1 - y0);
+    int dx0 = (static_cast<int>(x0) * k + 4) / 8, dy0 = (static_cast<int>(y0) * k + 4) / 8, dx1 = (static_cast<int>(x1) * k + 4) / 8, dy1 = (static_cast<int>(y1) * k + 4) / 8;
+    dx0 = std::min(dx0, static_cast<int>(t.gw) - 1), dy0 = std::min(dy0, static_cast<int>(t.gh) - 1);
+    dx1 = std::min(std::max(dx1, dx0 + 1), static_cast<int>(t.gw)), dy1 = std::min(std::max(dy1, dy0 + 1), static_cast<int>(t.gh));
+    g_pixels.resize(static_cast<std::size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+        std::uint32_t *row = g_pixels.data() + static_cast<std::size_t>(y) * w;
+        read_row(t.psm, t.bp, t.bw, x0, y0 + static_cast<std::uint32_t>(y), static_cast<std::uint32_t>(w), row);
+    }
+    static std::vector<std::uint32_t> scaled;
+    const int sw = dx1 - dx0, sh = dy1 - dy0;
+    scaled.resize(static_cast<std::size_t>(sw) * sh);
+    rscale::box_down(g_pixels.data(), static_cast<int>(x0), static_cast<int>(y0), w, h, k, scaled.data(), sw, dx0, dy0, dx1, dy1);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+#ifdef __vita__
+    gpu_wait_for(t, true, 0);
+    std::uint32_t *out = static_cast<std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D)) + static_cast<std::size_t>(dy0) * t.gw + dx0;
+    for (int y = 0; y < sh; ++y, out += t.gw) std::memcpy(out, scaled.data() + static_cast<std::size_t>(y) * sw, static_cast<std::size_t>(sw) * 4);
+#else
+    glTexSubImage2D(GL_TEXTURE_2D, 0, dx0, dy0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, scaled.data());
+#endif
+}
+
+// A scaled target, CPU side: logical pixels x0..x1, y0..y1 of t, bilinear from its texture (tex_mem: the texture memory on the
+// Vita, null elsewhere, where the bound g_read_fbo is read). Returns rows (x1 - x0) wide.
+const std::uint32_t *scaled_download(const Target &t, const std::uint32_t *tex_mem, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1) {
+    static std::vector<std::uint32_t> from, up;
+    const int k = t.sk, gw = static_cast<int>(t.gw), gh = static_cast<int>(t.gh);
+    int sx0, sx1, sy0, sy1;
+    rscale::up_range(static_cast<int>(x0), static_cast<int>(x1), k, gw, sx0, sx1);
+    rscale::up_range(static_cast<int>(y0), static_cast<int>(y1), k, gh, sy0, sy1);
+    const int sw = sx1 - sx0, sh = sy1 - sy0;
+    from.resize(static_cast<std::size_t>(sw) * sh);
+#ifdef __vita__
+    for (int y = 0; y < sh; ++y) std::memcpy(from.data() + static_cast<std::size_t>(y) * sw, tex_mem + static_cast<std::size_t>(sy0 + y) * gw + sx0, static_cast<std::size_t>(sw) * 4);
+#else
+    (void)tex_mem;
+    glReadPixels(sx0, sy0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, from.data());
+#endif
+    up.resize(static_cast<std::size_t>(x1 - x0) * (y1 - y0));
+    rscale::bilinear_up(from.data(), sw, sx0, sy0, gw, gh, k, static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1), up.data());
+    return up.data();
+}
+
 // Sends GL the pixels x0..x1, y0..y1 (exclusive ends) of t from RAM.
 void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1, int why) {
     const Timed timed(g_us.upload, "uploads to GL");
@@ -1596,6 +1815,10 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     ++bc.n;
     bc.px += static_cast<std::uint64_t>(x1 - x0) * (y1 - y0);
     const std::uint32_t w = x1 - x0;
+    if (t.scaled) {
+        ++g_rs_stats.down_n;
+        g_rs_stats.down_px += static_cast<std::uint64_t>(w) * (y1 - y0);
+    }
     // A target that has its framebuffer gets the pixels by a draw from a staging texture: no
     // GPU wait (test 49; on the Vita each wait cost about 5 ms, 30 a race frame). vitaGL frees a
     // re-specified texture only once the GPU is done with it. PS2_UPLOAD_WAIT=1: the old way.
@@ -1613,22 +1836,22 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, staging);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
-        texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+        texture_params(t.scaled ? GL_LINEAR : GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);  // scaled: a (box) filter down to the target
         const GLuint fbo = g_slots[t.slot].fbo;
         gpu_drew(t);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h);
+        gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h, t.sk);
         if (fbo != g_last_fbo) {
             g_last_fbo = fbo;
             ++g_count.fb_switches;
-            g_count.fb_switch_px += static_cast<std::uint64_t>(t.w) * t.ah;
+            g_count.fb_switch_px += static_cast<std::uint64_t>(t.gw) * t.gh;
             trace("  framebuffer switch to bp %u bw %u psm %02X h %u (upload)", t.bp, t.bw, t.psm, t.h);
         }
         const float tw = static_cast<float>(t.w), th = static_cast<float>(t.ah);
         const float ax = static_cast<float>(x0) / tw * 2 - 1, bx = static_cast<float>(x1) / tw * 2 - 1;
         const float ay = static_cast<float>(y0) / th * 2 - 1, by = static_cast<float>(y1) / th * 2 - 1;
         const float quad[16] = {ax, ay, 0, 0, bx, ay, 1, 0, ax, by, 0, 1, bx, by, 1, 1};
-        glViewport(0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
+        glViewport(0, 0, static_cast<GLsizei>(t.gw), static_cast<GLsizei>(t.gh));
         glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
@@ -1644,7 +1867,15 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
         ++g_count.gpu_uploads;
         ++g_count.uploads;
         g_count.upload_px += static_cast<std::uint64_t>(w) * (y1 - y0);
-        read_copy_drawn(&t, static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1));
+        if (t.scaled) ++g_rs_stats.down_gpu;
+        rc_drawn(t, static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1));
+        return;
+    }
+    if (t.scaled) {
+        upload_scaled_cpu(t, x0, y0, x1, y1);
+        ++g_count.uploads;
+        g_count.upload_px += static_cast<std::uint64_t>(w) * (y1 - y0);
+        rc_drawn(t, static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1));
         return;
     }
     glBindTexture(GL_TEXTURE_2D, t.tex);
@@ -1672,7 +1903,7 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
 #endif
     ++g_count.uploads;
     g_count.upload_px += static_cast<std::uint64_t>(w) * (y1 - y0);
-    read_copy_drawn(&t, static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1));
+    rc_drawn(t, static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1));
 }
 
 void forget_needed(Target &t) {
@@ -1833,6 +2064,11 @@ void upload_needed(Target &t) {
 // Hands the dirty pages among `want` to RAM (all of them by default).
 void download(Target &t, int why, Pages want = kAllPages) {
     if (!dirty_in(t, want)) return;
+    // A CLUT or a CPU read of a scaled target needs its exact pixels, which GL no longer has: full size from now on.
+    if (t.scaled && (why == kWhyClut || why == kWhyTransfer)) {
+        demote_scale(t, why == kWhyClut ? "a CLUT is loaded from it" : "the CPU reads it back (image transfer)");
+        return;
+    }
     // Fresh blocks are newer in RAM than in GL: kept over the download, and the page then goes
     // to GL whole when it next uses t.
     std::vector<std::pair<std::uint32_t, std::array<std::uint8_t, 256>>> kept;
@@ -1895,21 +2131,40 @@ void download(Target &t, int why, Pages want = kAllPages) {
             if (x0 >= x1 || y0 >= y1) continue;
             const std::uint32_t w = x1 - x0;
 #ifdef __vita__
-            const std::uint32_t *in = texels + static_cast<std::size_t>(y0) * t.w + x0;
-            const std::uint32_t stride = t.w;
+            const std::uint32_t *in = texels + static_cast<std::size_t>(y0) * t.gw + x0;
+            std::uint32_t stride = t.gw;
 #else
-            g_pixels.resize(static_cast<std::size_t>(w) * (y1 - y0));
-            glReadPixels(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), GL_RGBA, GL_UNSIGNED_BYTE,
-                         g_pixels.data());
-            const std::uint32_t *in = g_pixels.data();
-            const std::uint32_t stride = w;
+            const std::uint32_t *in;
+            std::uint32_t stride = w;
+            if (!t.scaled) {
+                g_pixels.resize(static_cast<std::size_t>(w) * (y1 - y0));
+                glReadPixels(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), GL_RGBA, GL_UNSIGNED_BYTE,
+                             g_pixels.data());
+                in = g_pixels.data();
+            }
 #endif
+            bool in_ram = false;  // rows already in cached memory (resampled)
+            (void)in_ram;
+            if (t.scaled) {
+#ifdef __vita__
+                in = scaled_download(t, texels, x0, y0, x1, y1);
+#else
+                in = scaled_download(t, nullptr, x0, y0, x1, y1);
+#endif
+                stride = w;
+                in_ram = true;
+                ++g_rs_stats.up_n;
+                g_rs_stats.up_px += static_cast<std::uint64_t>(w) * (y1 - y0);
+            }
             for (std::uint32_t y = y0; y < y1; ++y, in += stride) {
 #ifdef __vita__
                 // Texture memory is uncached: one block copy per row reads it many times faster
                 // than pixel by pixel.
-                std::memcpy(g_row, in, static_cast<std::size_t>(w) * 4);
-                const std::uint32_t *src = g_row;
+                const std::uint32_t *src = in;
+                if (!in_ram) {
+                    std::memcpy(g_row, in, static_cast<std::size_t>(w) * 4);
+                    src = g_row;
+                }
 #else
                 const std::uint32_t *src = in;
 #endif
@@ -2005,7 +2260,7 @@ GLuint target_fbo(Target &t) {
     int pick = -1, same = -1, any = -1;
     for (int i = 0; i < static_cast<int>(g_slots.size()); ++i) {
         const Slot &l = g_slots[i];
-        const bool fits = l.w == t.w && l.h == t.ah;
+        const bool fits = l.w == t.gw && l.h == t.gh;
         if (fits && !l.owner) pick = i;
         if (fits && (same < 0 || l.used < g_slots[same].used)) same = i;
         if (any < 0 || l.used < g_slots[any].used) any = i;
@@ -2013,8 +2268,8 @@ GLuint target_fbo(Target &t) {
     const bool room = render_targets() + 1 <= kRenderTargets;
     if (pick < 0 && g_slots.size() < kSlots && room) {
         Slot l;
-        l.w = t.w;
-        l.h = t.ah;
+        l.w = t.gw;
+        l.h = t.gh;
         glGenRenderbuffers(1, &l.depth);
         glBindRenderbuffer(GL_RENDERBUFFER, l.depth);
         glRenderbufferStorage(GL_RENDERBUFFER, kDepthFormat, static_cast<GLsizei>(l.w), static_cast<GLsizei>(l.h));
@@ -2039,15 +2294,15 @@ GLuint target_fbo(Target &t) {
         pick = same;
     } else if (pick < 0 && any >= 0 && room) {
         pick = any;
-        g_slots[pick].w = t.w;  // vitaGL replaces the render target of a resized framebuffer
-        g_slots[pick].h = t.ah;
+        g_slots[pick].w = t.gw;  // vitaGL replaces the render target of a resized framebuffer
+        g_slots[pick].h = t.gh;
         glBindRenderbuffer(GL_RENDERBUFFER, g_slots[pick].depth);
-        glRenderbufferStorage(GL_RENDERBUFFER, kDepthFormat, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
+        glRenderbufferStorage(GL_RENDERBUFFER, kDepthFormat, static_cast<GLsizei>(t.gw), static_cast<GLsizei>(t.gh));
         ++g_deleted[g_deleted_at];
         ++g_resized;
     }
     if (pick < 0) {
-        if (!g_starved++) std::fprintf(stderr, "[hw] out of GXM render targets: skipping draws until vitaGL frees some (wanted %ux%u)\n", t.w, t.ah);
+        if (!g_starved++) std::fprintf(stderr, "[hw] out of GXM render targets: skipping draws until vitaGL frees some (wanted %ux%u)\n", t.gw, t.gh);
         return 0;
     }
     Slot &l = g_slots[pick];
@@ -2082,13 +2337,45 @@ Target *make_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     t.span = span_of(bp, bw, psm, 0, 0, t.w, t.h);
     t.uid = ++g_target_uids;
     t.stale = true;  // filled from RAM by find_target
+    t.gw = t.w, t.gh = t.ah;
+    if (const int k = scale_for(bp, bw, psm, t.w, t.ah); k < 8) {
+        t.scaled = true, t.sk = k;
+        t.gw = rscale::gl_size(t.w, k), t.gh = rscale::gl_size(t.ah, k);
+        ++g_rs_stats.made;
+        static int said = 0;
+        if (++said <= 8 || (said & (said - 1)) == 0)
+            std::fprintf(stderr, "[hw] render scale: target bp %u bw %u psm %02X h %u drawn at %d/8 = %.3f: texture %ux%u instead of %ux%u (made %d)\n", bp, bw, psm, height,
+                         k, k / 8.0, t.gw, t.gh, t.w, t.ah, said);
+    }
     glGenTextures(1, &t.tex);
     glBindTexture(GL_TEXTURE_2D, t.tex);
     texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(t.gw), static_cast<GLsizei>(t.gh), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     ++g_count.targets;
     g_targets.push_back(std::move(made));
     return g_targets.back().get();
+}
+
+// Gives a scaled target back its full size, for good (its base is kept at 1.0 from now on): its pixels go to RAM (resampled up, the
+// last time), its texture is made again full size and filled from RAM. In place, so pointers to the target stay good.
+void demote_scale(Target &t, const char *why) {
+    if (!t.scaled) return;
+    ++g_rs_stats.demoted;
+    if (std::find(g_rs.refused.begin(), g_rs.refused.end(), rs_key(t)) == g_rs.refused.end()) g_rs.refused.push_back(rs_key(t));
+    std::fprintf(stderr, "[hw] render scale: bp %u bw %u psm %02X goes back to full size (%s); this base stays at 1.0\n", t.bp, t.bw, t.psm, why);
+    download(t, kWhyEvict);  // t.scaled is still set: the pixels GL has come up to RAM
+    if (g_gpu_clut.on && g_gpu_clut.t == &t) materialize_clut(kClutDropped);
+    if (g_read_copy.of == &t) g_read_copy.of = nullptr;
+    if (t.slot >= 0 && g_slots[t.slot].owner == &t) g_slots[t.slot].owner = nullptr;
+    t.slot = -1;
+    glDeleteTextures(1, &t.tex);
+    t.scaled = false, t.sk = 8, t.gw = t.w, t.gh = t.ah;
+    glGenTextures(1, &t.tex);
+    glBindTexture(GL_TEXTURE_2D, t.tex);
+    texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(t.gw), static_cast<GLsizei>(t.gh), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    upload(t, 0, 0, t.w, t.h, kUpNew);
+    forget_needed(t);
 }
 
 // Drops the least recently used targets beyond kTargetPixels (their pixels go to RAM first).
@@ -2098,7 +2385,7 @@ void evict_targets(const Target *keep) {
         std::size_t oldest = g_targets.size();
         for (std::size_t i = 0; i < g_targets.size(); ++i) {
             const Target &t = *g_targets[i];
-            total += static_cast<std::uint64_t>(t.w) * t.ah;
+            total += static_cast<std::uint64_t>(t.gw) * t.gh;
             // Nor the target holding the kept CLUTs the batch being drawn reads.
             if (&t != keep && !(g_batch.s.gpu_clut && t.uid == g_batch.s.gpu_clut) && (oldest == g_targets.size() || t.used < g_targets[oldest]->used)) oldest = i;
         }
@@ -2115,7 +2402,7 @@ void evict_targets(const Target *keep) {
 // 30 s). Calls f(o page k, row, column, source x, y, t's row, column, x, y) for each page of
 // `shared` GL drew in o; false when one of them cannot be copied (then none is).
 template <class F> bool each_move(const Target &o, const Target &t, Pages shared, F f) {
-    if (o.psm != t.psm) return false;
+    if (o.psm != t.psm || o.sk != t.sk) return false;  // a scaled and a full-size target go through RAM (resampled)
     const std::int64_t diff = static_cast<std::int64_t>(o.bp) - static_cast<std::int64_t>(t.bp);  // blocks; 32 a page
     if (diff % 32) return false;
     std::uint32_t pw, ph;
@@ -2140,6 +2427,7 @@ template <class F> bool each_move(const Target &o, const Target &t, Pages shared
 
 bool can_move(const Target &o, const Target &t, Pages shared) {
     if (no_page_moves()) return false;
+    if (o.sk != t.sk && o.psm == t.psm) ++g_rs_stats.moves_refused;
     return each_move(o, t, shared, [](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
                                       std::uint32_t) { return true; });
 }
@@ -2194,13 +2482,13 @@ void move_pages(Target &o, Target &t, Pages shared) {
     gpu_drew(t);
     gpu_sampled(o);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h);
+    gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h, t.sk);
     if (fbo != g_last_fbo) {
         g_last_fbo = fbo;
         ++g_count.fb_switches;
-        g_count.fb_switch_px += static_cast<std::uint64_t>(t.w) * t.ah;
+        g_count.fb_switch_px += static_cast<std::uint64_t>(t.gw) * t.gh;
     }
-    glViewport(0, 0, static_cast<GLsizei>(t.w), static_cast<GLsizei>(t.ah));
+    glViewport(0, 0, static_cast<GLsizei>(t.gw), static_cast<GLsizei>(t.gh));
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
@@ -2338,6 +2626,7 @@ struct Bound {
     float norm_w = 1, norm_h = 1, off_x = 0, off_y = 0;
     bool direct = false, rgb24 = false, palette = false, remap = false, remap4 = false;  // remap4: PSMT4 (make_remap4_table)
     bool zswap = false, alpha_index = false;  // kZSwap, kAlphaIdx (with direct)
+    bool scaled_src = false;                  // direct from a scaled target (render scale): sampled with the linear filter
     float palette_row = 0;  // u_palrow
     float rp[4] = {};       // u_rp, for remap
     GLuint pal_tex = 0;     // the target holding a kept CLUT (kPalTarget), else g_palettes is used
@@ -2568,6 +2857,7 @@ void materialize_clut(int why) {
 // pixel at the addresses load_clut reads; false when it does not. Remembered per bp, bw, cbp.
 std::unordered_map<std::uint64_t, std::uint32_t> g_clut_places;  // ox | oy << 16 | 1 << 31, or 0: none
 bool clut_place(const Target &t, std::uint32_t cbp, std::uint32_t &ox, std::uint32_t &oy) {
+    if (t.scaled) return false;  // a CLUT is read texel for texel: never from a scaled target (render scale)
     if ((t.psm != PSMCT32 && t.psm != PSMZ32) || cbp < t.bp || !t.bw) return false;
     // A PSMZ32 target (test 49: the race's bp 13664) orders its blocks differently, but a CLUT's
     // four blocks are still one 16 x 16 square in it.
@@ -2606,7 +2896,7 @@ void use_palette(const Setup &s, const Target &into, Bound &out) {
         const Target *t = nullptr;
         for (const auto &tp : g_targets)
             if (tp->uid == s.gpu_clut) t = tp.get();
-        if (t && t != &into) {
+        if (t && t != &into && !t->scaled) {
             out.pal_tex = t->tex;
             gpu_sampled(*const_cast<Target *>(t));
             out.pc[2] = 1.0f / static_cast<float>(t->w);
@@ -2647,10 +2937,16 @@ void evict_textures() {
 // Leaves the scratch framebuffer bound and blending, depth test and scissor off.
 GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
     const Timed timed(g_us.copy, "target copies");
-    if (t.w > g_scratch_w[i] || t.h > g_scratch_h[i]) {
+    // A scaled target is copied in GL pixels (the copy is read at gl_FragCoord of a draw into a target of the same scale): the box
+    // rounds outward, and every size and coordinate below is in GL pixels. With k == 8 each of these is the logical value.
+    const int k = t.sk;
+    x0 = rscale::gl_floor(x0, k), y0 = rscale::gl_floor(y0, k), x1 = rscale::gl_ceil(x1, k), y1 = rscale::gl_ceil(y1, k);
+    const std::uint32_t need_w = t.gw, need_h = static_cast<std::uint32_t>(rscale::gl_ceil(static_cast<int>(t.h), k));
+    if (t.scaled) ++g_rs_stats.sampled_copy;
+    if (need_w > g_scratch_w[i] || need_h > g_scratch_h[i]) {
         if (g_scratch_w[i]) ++g_deleted[g_deleted_at];  // vitaGL replaces the render target of a resized framebuffer
-        g_scratch_w[i] = std::max(g_scratch_w[i], t.w);
-        g_scratch_h[i] = std::max(g_scratch_h[i], t.h);
+        g_scratch_w[i] = std::max(g_scratch_w[i], need_w);
+        g_scratch_h[i] = std::max(g_scratch_h[i], need_h);
         glBindTexture(GL_TEXTURE_2D, g_scratch[i]);
         texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(g_scratch_w[i]), static_cast<GLsizei>(g_scratch_h[i]), 0, GL_RGBA, GL_UNSIGNED_BYTE,
@@ -2659,7 +2955,7 @@ GLuint copy_target(int i, const Target &t, int x0, int y0, int x1, int y1) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_scratch[i], 0);
     }
     const float sw = static_cast<float>(g_scratch_w[i]), sh = static_cast<float>(g_scratch_h[i]);
-    const float tw = static_cast<float>(t.w), th = static_cast<float>(t.ah);
+    const float tw = static_cast<float>(t.gw), th = static_cast<float>(t.gh);
     const float ax = static_cast<float>(x0) / sw * 2 - 1, bx = static_cast<float>(x1) / sw * 2 - 1;
     const float ay = static_cast<float>(y0) / sh * 2 - 1, by = static_cast<float>(y1) / sh * 2 - 1;
     const float u0 = static_cast<float>(x0) / tw, u1 = static_cast<float>(x1) / tw, v0 = static_cast<float>(y0) / th, v1 = static_cast<float>(y1) / th;
@@ -2725,6 +3021,11 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         Target &t = *tp;
         const Pages pages = pages_in(t, span.first, span.end);
         if (!dirty_in(t, pages)) continue;
+        if (t.scaled && storage(s.tpsm) != PSMCT32 && storage(s.tpsm) != PSMZ32) {
+            // Index and 16-bit reads need the exact words GL no longer has: full size, and this texture comes from RAM (render scale).
+            demote_scale(t, "read as an index or 16-bit texture");
+            continue;
+        }
         const std::uint32_t skip = t.bw ? (s.tbp >= t.bp ? (s.tbp - t.bp) / 32 / t.bw : 0) : 0;
         // Sampled in place also: a Z-format texture read from a colour target or the reverse,
         // unfiltered (GT4 copies each race frame into its Z buffer as PSMZ24, test 29: a
@@ -2795,11 +3096,16 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         out.off_y = static_cast<float>((s.tbp - t.bp) / 32 / t.bw * 32);
         out.tex = t.tex;
         gpu_sampled(t);
+        if (t.scaled) {
+            out.scaled_src = true;  // sampled with GL's linear filter (the lower-resolution picture, smoothed)
+            ++g_rs_stats.sampled_direct;
+        }
         if (&t == &into) {
             // The GS reads the frame it draws into; GL may not, so sample a copy.
             out.tex = copy_target(1, t, 0, 0, static_cast<int>(t.w), static_cast<int>(t.h));
             out.norm_w = 1.0f / static_cast<float>(g_scratch_w[1]);
             out.norm_h = 1.0f / static_cast<float>(g_scratch_h[1]);
+            if (t.scaled) out.norm_w *= static_cast<float>(t.sk) / 8.0f, out.norm_h *= static_cast<float>(t.sk) / 8.0f;  // texels are logical, the copy is in GL pixels
         }
         ++g_count.direct;
         return true;
@@ -3196,21 +3502,27 @@ void run(Batch &b) {
         return;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    gpu_time::label(fbo, t->bp, t->bw, t->psm, t->h);
+    gpu_time::label(fbo, t->bp, t->bw, t->psm, t->h, t->sk);
     if (fbo != g_last_fbo) {
         g_last_fbo = fbo;
         ++g_count.fb_switches;
-        g_count.fb_switch_px += static_cast<std::uint64_t>(t->w) * t->ah;
+        g_count.fb_switch_px += static_cast<std::uint64_t>(t->gw) * t->gh;
         trace("  framebuffer switch to bp %u bw %u psm %02X h %u", t->bp, t->bw, t->psm, t->h);
     }
-    glViewport(0, 0, static_cast<GLsizei>(t->w), static_cast<GLsizei>(t->ah));
+    glViewport(0, 0, static_cast<GLsizei>(t->gw), static_cast<GLsizei>(t->gh));
     for (const Pass &p : passes)
         if (p.depth_write || (p.depth_test && p.depth_func != GL_ALWAYS)) {
             depth_on(*t);
             break;
         }
     glEnable(GL_SCISSOR_TEST);
-    glScissor(sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1);
+    if (t->scaled) {
+        int box[4];
+        rscale::scissor(sx0, sy0, sx1, sy1, t->sk, static_cast<int>(t->gw), static_cast<int>(t->gh), box);
+        glScissor(box[0], box[1], box[2], box[3]);
+    } else {
+        glScissor(sx0, sy0, sx1 - sx0 + 1, sy1 - sy0 + 1);
+    }
 
     if (copy) {
         glActiveTexture(GL_TEXTURE1);
@@ -3230,7 +3542,7 @@ void run(Batch &b) {
             glActiveTexture(GL_TEXTURE0);
         }
         glBindTexture(GL_TEXTURE_2D, tex.tex);
-        const GLenum filter = s.bilinear && !tex.palette ? GL_LINEAR : GL_NEAREST;
+        const GLenum filter = (s.bilinear && !tex.palette) || tex.scaled_src ? GL_LINEAR : GL_NEAREST;
         const auto gl_wrap = [&](std::uint32_t wm) { return !tex.direct && !tex.remap && wm == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE; };
         texture_params(filter, gl_wrap(s.wms), gl_wrap(s.wmt));
     }
@@ -3325,7 +3637,13 @@ void run(Batch &b) {
         if (x0 <= x1 && y0 <= y1) {
             mark_dirty(*t, static_cast<std::uint32_t>(std::max(x0, 0)), static_cast<std::uint32_t>(std::max(y0, 0)), static_cast<std::uint32_t>(x1),
                        static_cast<std::uint32_t>(y1));
-            read_copy_drawn(t, x0, y0, x1 + 1, y1 + 1);
+            rc_drawn(*t, x0, y0, x1 + 1, y1 + 1);
+            if (t->scaled) {
+                ++g_rs_stats.batches;
+                const std::uint64_t px = static_cast<std::uint64_t>(x1 - x0 + 1) * static_cast<std::uint64_t>(y1 - y0 + 1) * passes.size();
+                g_rs_stats.logical_px += px;
+                g_rs_stats.shaded_px += px * static_cast<std::uint64_t>(t->sk) * static_cast<std::uint64_t>(t->sk) / 64u;
+            }
             std::snprintf(t->drew, sizeof t->drew, "%dx%d at %d,%d tme %u tbp %u psm %02X abe %u", x1 - x0 + 1, y1 - y0 + 1, x0, y0, s.tme, s.tme ? s.tbp : 0u,
                           s.tme ? s.tpsm : 0u, s.abe);
         }
@@ -4203,6 +4521,7 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     const float quad[16] = {-sx, sy, u0, v0, sx, sy, u1, v0, -sx, -sy, u0, v1, sx, -sy, u1, v1};
     glUseProgram(g_blit);
     gpu_sampled(*t);
+    if (t->scaled) ++g_rs_stats.shown;
     glBindTexture(GL_TEXTURE_2D, t->tex);
     texture_params(GL_LINEAR, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quad);
@@ -4383,9 +4702,28 @@ void report_program_pixels() {
 }
 }  // namespace
 
+// The render scale line (nothing when PS2_RENDER_SCALE is off): scaled targets made / given back, resample edges, draws and the pixels
+// they shade against what the PS2 draws. Scenes and GPU ms of the scaled targets are on the GPU time lines.
+void report_render_scale() {
+    if (g_rs.k >= 8) return;
+    const RenderScaleStats &a = g_rs_stats, &b = g_rs_shown;
+    const auto d = [](std::uint64_t x, std::uint64_t y) { return static_cast<unsigned long long>(x - y); };
+    std::fprintf(stderr,
+                 "[hw] render scale %d/8 since last: targets made %llu (kept at 1.0 %llu), given back %llu; resample edges: RAM down into scaled %llu (%.2f Mpx, %llu as GPU draws), "
+                 "scaled up to RAM %llu (%.2f Mpx), page moves sent through RAM %llu; draws into scaled targets %llu (%.1f Mpx on the PS2, %.1f Mpx shaded = %.0f%%); "
+                 "scaled targets sampled by draws %llu, copied %llu, shown %llu\n",
+                 g_rs.k, d(a.made, b.made), d(a.refused_made, b.refused_made), d(a.demoted, b.demoted), d(a.down_n, b.down_n), static_cast<double>(a.down_px - b.down_px) / 1e6,
+                 d(a.down_gpu, b.down_gpu), d(a.up_n, b.up_n), static_cast<double>(a.up_px - b.up_px) / 1e6, d(a.moves_refused, b.moves_refused), d(a.batches, b.batches),
+                 static_cast<double>(a.logical_px - b.logical_px) / 1e6, static_cast<double>(a.shaded_px - b.shaded_px) / 1e6,
+                 a.logical_px > b.logical_px ? 100.0 * static_cast<double>(a.shaded_px - b.shaded_px) / static_cast<double>(a.logical_px - b.logical_px) : 0.0,
+                 d(a.sampled_direct, b.sampled_direct), d(a.sampled_copy, b.sampled_copy), d(a.shown, b.shown));
+    g_rs_shown = g_rs_stats;
+}
+
 void stats() {
     if (!g_wanted) return;
     gpu_time::report();
+    report_render_scale();
     report_program_pixels();
     // Since the last stats line: draw includes texture decodes, copies and the uploads and
     // downloads a draw needs; download includes its GPU wait.

@@ -284,7 +284,7 @@ int main(int argc, char **argv) {
                 break;
             }
             (void)pc0; (void)top; (void)expect_out; (void)extent_bad; (void)extent_n;
-            if (et < 0) break;
+            if (et < 0 || getenv("STAGE")) break;
             e = ent_of(static_cast<std::uint32_t>(et));
         }
     }
