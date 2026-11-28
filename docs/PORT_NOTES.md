@@ -2291,3 +2291,21 @@ What the flip cycle does: the game waits for 2 vblanks per turn instead of 1 (as
 its media scenes). The vblank counter ("fps" on the overlay) roughly doubles because each picture is
 shown for two vblanks; the number of new pictures per second does NOT go up, and IOP work per turn
 doubles (it follows emulated time). Game speed relative to real time goes up.
+
+### Track B: full ARM compile and symbol census (2026-11-28)
+
+- `build_vita2.py` over all 30,497 waimate sources with the arity-fixed copies (PRE), the patched
+  cc1plus (`GCC_PS2_VPTR=1 GCC_PS2_VTABLE=1`) and the Vita hardfp compiler: **30,455 compile, 42 fail**
+  (the same 42 as before: 10 asm constraints, 3 `__builtin_args_info`, 2 `__builtin_eh_return`,
+  2 `unable to emulate TI`, VU0 `vcallms`, a few strictness cases).
+- Symbols over all 30,456 objects (nm): 35,566 defined, 45,014 referenced, **29,830 referenced but
+  not defined**: 25,018 `D_xxxxxxxx` (game data and bss not lifted to C; they live in the retail
+  image), 2,141 `func_xxxxxxxx` (asm and non-lifted functions), 1,604 `_Z...` (C++ library and
+  vtables), the rest libc/libgcc/`__aeabi_*`. 1,825 symbols are defined more than once (the
+  decomp's local statics and per-file helpers; they need `localweak`/rename as in linux32).
+- Meaning: the code side builds. What stops a run is the data side: 25,018 data symbols must be
+  placed in a guest-memory image at their PS2 offsets, and the Vita cannot map 0x00100000
+  (test 44). So the next gate is the pointer scheme: either relocate the image's absolute pointers
+  by a load-time base (`native/tools/pointer_map.py` classifies them) or put a base add in every
+  access. Not decided; each needs a real link and a Vita run to prove.
+- Not done tonight: the link, the kernel/SIF/GS layer, the renderer. No game code was run.
