@@ -2459,3 +2459,10 @@ how much the cheaper palette reads already give.
 - Test 62 changes: `write_row8_raw` / `write_row32_raw` in gs.cpp for PSMT8 / PSMCT32 image transfers (no widening, page base once per run; equal to write_row on
   random data, native/tools/gswrite); NEON fingerprint in hw.cpp (4 x 32-bit lanes, 64 B a step; only compared with itself); VIF1 unpack counters.
 - Test 61: native VU1 entry 27A8 (PS2_VU_NATIVE=1, PS2_VU_NATIVE_CHECK=1 checks every call), see native/tools/vu1native/REPORT.md.
+
+### Test 63 result (2026-11-28 evening)
+
+- Native VU1 (27A8, 1C78, 1C58, 1C50, 1C48, 2978, 2908): 584,624 calls, 9,134 checked, 0 differed. Menus and the car-selection map were drawn wrong (ghosted layers, wrong colours,
+  blue minimap), which test 62 did not show: the suspect is PS2_CLUT_NOFLUSH (a CLUT load no longer closed the open batch, so draws in that batch saw the next CLUT). Removed
+  from options; kept native VU1 on. Slow-motion audio (PS2_AUDIO_RT=2, rate 0.23, 4-7% of real time produced) sounds like a horror film: not usable; removed.
+- Entries 2978/2908: 'buffer overlap' shape fallbacks are 26-29% of their calls (41,916 of 157,637; 45,215 of 173,910): the shape check is too strict there.
