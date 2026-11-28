@@ -312,7 +312,7 @@ int main(int argc, char **argv) {
                         for (int i = 0; i < 64; ++i) {
                             work.r = set[i].r; std::memcpy(work.mem, set[i].mem, 16384);  // chain programs write; keep the copy cheap and equal
                             g_top = 0; g_kicks.clear();
-                            if (kind == 3) work.r.vi[2] = 0; run_chain(work, kind == 2 ? 7 : kind == 3 ? 9 : 0, native);
+                            if (kind == 3) { work.r.vi[2] = 0; const std::uint16_t cnt = 40; std::memcpy(work.mem + 192 * 16, &cnt, 2); } run_chain(work, kind == 2 ? 7 : kind == 3 ? 9 : 0, native);
                         }
                     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / ((N / 64) * 64);
                     if (us < best) best = us;

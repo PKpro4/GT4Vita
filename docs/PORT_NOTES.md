@@ -2481,3 +2481,10 @@ Built (each has a switch; proof = synthetic harness on the PC, nothing run on a 
 - PS2_GPU_FRESH_MERGE (default OFF in code, try with options_try_merge.txt) and PS2_GPU_EPOCH_WAIT (default OFF, options_try_epoch.txt): GPU-side, docs/RENDERER_GPU_NOTES.md. Unproven on a Vita.
 - options_bench64.txt: A-B-A-B race bench of dropping bp 6720 bw 2 (the 128x256 target, 1-1.8 s GPU per 30 s).
 Not done: render scale (needs the GL sites the GPU agent just edited), framebuffer-switch merging (order proof), faster convert().
+
+### Upstream update and project search (2026-11-28)
+
+- upstream/gt4-decomp fast-forwarded to 9bcd578cb (31 new commits): 30,394 of 30,874 functions match (98.4%), 93.1% of code bytes (README, commit 0aef39dff). upstream/GT3-revisited to fb5b7b6 (166 commits).
+  upstream/gt4-decomp-waimate and vitaGL: no new commits. The Track B compile census was run on the older decomp commit; re-run it before relying on the counts.
+- Search results (news only, not verified at the repos): ran-j/PS2Recomp (PC static recompiler, C++), a 'GT4Recomp' fan project reported by gamegpu.com (Windows, v1.2.3, claims 60 fps, repo not found),
+  erinxocon/gitaroo-man-native (a PS2Recomp port), snuri00/ps2-web-recomp (ours already has it in upstream/), Vita3K (tiled-GPU Vulkan renderer notes), vitaGL perf work (wololo.net, Dec 2024). Nothing found for PS2 on Vita/ARM.
