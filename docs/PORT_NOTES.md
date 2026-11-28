@@ -2377,3 +2377,14 @@ game (translated code is not read from guest memory); they would need native hoo
   (`PS2_FAST_RACE=0` keeps them); VIF1 V4-32 unpacks without skipping copy whole runs of quadwords;
   CLUT counters as in 55. options.txt on the card is the normal one (bench options saved as
   options_bench55.txt). Expected: races 2.2 -> ~3.9 fps if the stretch result carries over; not yet seen.
+
+### Test 57 (2026-11-28): wild experiments, all switchable (owner away: "just try")
+
+- `PS2_NEAREST_PAL=1` (step `nearest=1`): palette textures (PSMT8/T4) are read without bilinear, 2 dependent
+  reads a pixel instead of 8; blockier textures. `PS2_SKIP_FB=6720:2+...` (step `skipfb=`): draws into a base
+  with that width are dropped (bp 6720 bw 2 = the 128 x 256 map, 2.4-2.9 s of 17 s GPU time in test 55; cars may
+  look wrong). `PS2_FAST_RACE=0` / step `fast=0`: effect buffers drawn again.
+- Card: options.txt = self-running race bench (copy options_bench57.txt): from the race start, 100 frames each:
+  fast race (baseline), nearest palettes, nearest + skip 6720:2, baseline, fast race off, fast race on. Read the
+  `[bench]` clock lines for fps per stretch. options_wild.txt = both experiments on for normal play;
+  options_safe.txt = normal (test 56 behaviour).

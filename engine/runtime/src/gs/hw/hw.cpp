@@ -467,6 +467,22 @@ std::unordered_map<std::string, std::uint64_t> g_clut_from;
 // Measuring switches (PS2_GL_FLAT, PS2_SKIP_FBP, PS2_SKIP_ALL, and the PS2_BENCH timetable below): the picture is wrong on purpose.
 bool g_flat = false, g_skip_all = false, g_no_remap4 = false;
 std::vector<std::uint32_t> g_skip;  // frame-buffer bases whose draws are dropped
+// Experiments (options file / PS2_BENCH steps): palette textures without bilinear (PS2_NEAREST_PAL, step nearest=1), draws
+// into a base with a given width dropped (PS2_SKIP_FB=6720:2+..., step skipfb=...), race effect buffers dropped (PS2_FAST_RACE=0 / step fast=0).
+bool g_nearest_pal = false, g_fast_race = true;
+std::vector<std::pair<std::uint32_t, std::uint32_t>> g_skip_fb;
+void set_skip_fb(const char *e) {
+    g_skip_fb.clear();
+    for (const char *q = e; *q;) {
+        char *end;
+        const unsigned long a = std::strtoul(q, &end, 10);
+        if (*end != ':') break;
+        const unsigned long w = std::strtoul(end + 1, &end, 10);
+        g_skip_fb.emplace_back(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(w));
+        if (*end != '+') break;
+        q = end + 1;
+    }
+}
 std::unordered_map<std::string, std::uint64_t> g_write_from, g_move_from, g_texdown_from;  // ... and why textures download
 const char *const kWhyNotShort[13] = {"format", "16-bit", "width", "below", "mid-row", "past end", "?", "T8 region repeat", "zswap filtered", "T8 below",
                                       "T8 mid-page", "T8 past target", "T8 second target"};  // why CPU writes download; which targets hand pages over
@@ -811,6 +827,7 @@ Setup make_setup(const State &st) {
         s.tcc = (c.tex0 >> 34) & 1u;
         s.tfx = static_cast<std::uint32_t>(c.tex0 >> 35) & 3u;
         s.bilinear = (c.tex1 >> 5) & 1u;
+        if (g_nearest_pal && (s.tpsm == PSMT8 || s.tpsm == PSMT8H || s.tpsm == PSMT4 || s.tpsm == PSMT4HL || s.tpsm == PSMT4HH)) s.bilinear = 0;  // 2 reads a pixel, not 8
         s.wms = static_cast<std::uint32_t>(c.clamp) & 3u;
         s.wmt = static_cast<std::uint32_t>(c.clamp >> 2) & 3u;
         if (s.wms >= 2) {
@@ -3591,15 +3608,12 @@ void draw(const State &st, const Vertex *v, int count) {
     if (!g_valid) return;
     if (g_skip_all) return;
     for (const std::uint32_t f : g_skip) if (f == g_setup.fbp) return;
+    for (const auto &f : g_skip_fb) if (f.first == g_setup.fbp && f.second == g_setup.fbw) return;
     if (g_setup.fbp == 12224u || g_setup.fbp == 12576u || g_setup.fbp == 11936u) {
         // Race effect buffers (blur/bloom/heat haze, RENDERER_MAP): test 54/55 measured 2.2 -> 3.9 fps
         // with their draws dropped, only while a race is on (the colour filter drew in the last 2 s).
         // PS2_FAST_RACE=0 keeps them.
-        static const bool fast_race = [] {
-            const char *e = std::getenv("PS2_FAST_RACE");
-            return !e || std::strcmp(e, "0") != 0;
-        }();
-        if (fast_race) {
+        if (g_fast_race) {
             const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
             if (seen && platform::clock_us() - seen < 2000000u) return;
         }
@@ -4059,6 +4073,9 @@ void bench_apply(const std::string &what) {
             else if (k == "all") g_skip_all = v != "0";
             else if (k == "remap4") g_no_remap4 = v == "0";
             else if (k == "skip") set_skip(v.c_str());
+            else if (k == "nearest") g_nearest_pal = v != "0";
+            else if (k == "skipfb") set_skip_fb(v.c_str());
+            else if (k == "fast") g_fast_race = v != "0";
         }
         if (e == std::string::npos) break;
         i = e + 1;
@@ -4088,6 +4105,9 @@ void frame_shown() {
         if (std::getenv("PS2_SKIP_ALL")) g_skip_all = true;
         if (std::getenv("PS2_NO_REMAP4")) g_no_remap4 = true;
         if (const char *e = std::getenv("PS2_SKIP_FBP")) set_skip(e);
+        if (std::getenv("PS2_NEAREST_PAL")) g_nearest_pal = true;
+        if (const char *e = std::getenv("PS2_SKIP_FB")) set_skip_fb(e);
+        if (const char *e = std::getenv("PS2_FAST_RACE")) g_fast_race = std::strcmp(e, "0") != 0;
         if (const char *e = std::getenv("PS2_BENCH")) {
             const std::string all = e;
             for (std::size_t i = 0; i < all.size();) {
