@@ -288,6 +288,10 @@ void transfer_pixel(std::uint32_t value) {
 
 // Microseconds of GIF packet time in image transfers, local copies and CLUT loads.
 std::uint64_t g_part_us[3], g_part_us_shown[3];
+// Inside CLUT loads (test 55 log: 10 s of 30 s in a race, the 256-entry copy itself should be ~1 us):
+// loads seen, loads kept on the GPU / skipped (returned early), the time in before_clut_load +
+// before_read, and the time in the copy loop.
+std::uint64_t g_clut_n[3], g_clut_n_shown[3], g_clut_us[2], g_clut_us_shown[2];
 struct PartTimer {  // platform::clock_us: steady_clock is a slow system call on the Vita
     std::uint64_t &into;
     std::uint64_t start = platform::clock_us();
@@ -425,7 +429,12 @@ void load_clut(std::uint64_t tex0) {
     if (hw::on()) {
         // GT4 races load most CLUTs right after drawing them on the GPU: those stay there,
         // and the CPU does not wait for the GPU to finish (docs/PORT_NOTES.md, test 25).
-        if (eight && !csm && cpsm == PSMCT32 && (hw::filter_skips_clut(cbp) || hw::clut_on_gpu(cbp))) return;
+        ++g_clut_n[0];
+        if (eight && !csm && cpsm == PSMCT32 && (hw::filter_skips_clut(cbp) || hw::clut_on_gpu(cbp))) {
+            ++g_clut_n[1];
+            return;
+        }
+        const std::uint64_t t_before = platform::clock_us();
         hw::before_clut_load(eight && !csm);
         std::uint32_t first, end;
         const std::uint32_t cformat = cpsm == 0 ? PSMCT32 : cpsm;
@@ -438,6 +447,8 @@ void load_clut(std::uint64_t tex0) {
             end = std::min((cbp + blocks) * 256u, kMemorySize);
         }
         hw::before_read(first, end, hw::kReadClut);
+        g_clut_us[0] += platform::clock_us() - t_before;
+        ++g_clut_n[2];
     }
     if (eight && !csm && (cpsm == PSMCT32 || cpsm == PSMCT24)) {
         // The common case (most of a race's CLUT loads): 256 32-bit entries in CSM1 order, at
@@ -1493,6 +1504,11 @@ void render_times() {
                  (g_render_us[0] - g_render_us_shown[0]) / 1e3, (g_part_us[0] - g_part_us_shown[0]) / 1e3, (g_part_us[1] - g_part_us_shown[1]) / 1e3,
                  (g_part_us[2] - g_part_us_shown[2]) / 1e3, (g_render_us[1] - g_render_us_shown[1]) / 1e3,
                  (g_render_us[2] - g_render_us_shown[2]) / 1e3, (g_render_us[3] - g_render_us_shown[3]) / 1e3);
+    std::fprintf(stderr, "[gs] CLUT loads since last: %llu seen, %llu left on the GPU or skipped, %llu done on the CPU, %.0f ms of those in before_clut_load/before_read\n",
+                 static_cast<unsigned long long>(g_clut_n[0] - g_clut_n_shown[0]), static_cast<unsigned long long>(g_clut_n[1] - g_clut_n_shown[1]),
+                 static_cast<unsigned long long>(g_clut_n[2] - g_clut_n_shown[2]), (g_clut_us[0] - g_clut_us_shown[0]) / 1e3);
+    std::copy(std::begin(g_clut_n), std::end(g_clut_n), std::begin(g_clut_n_shown));
+    std::copy(std::begin(g_clut_us), std::end(g_clut_us), std::begin(g_clut_us_shown));
     std::copy(std::begin(g_render_us), std::end(g_render_us), std::begin(g_render_us_shown));
     std::copy(std::begin(g_part_us), std::end(g_part_us), std::begin(g_part_us_shown));
     if (frameskip())

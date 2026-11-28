@@ -2345,3 +2345,20 @@ in-model LOD threshold 0x6238A4 = 400.0. `options_lod.txt` = options_fast_race.t
 To try: rename it to options.txt, play a race. Compare race fps with test 54's 3.8 (effects skipped
 only). Code-word patches in the study (jr ra for mirrors/shadows) do NOT work on the recompiled
 game (translated code is not read from guest memory); they would need native hooks.
+
+### Test 55 results (LOD pokes) and test 56 build (2026-11-28)
+
+- LOD pokes (tex_level 1, farClip 1, threshold 400.0) with effect buffers skipped: race 2.0-2.8 fps, VU1
+  calls per 30 s fell (301k -> 218-263k) but each call got slower (27A8: 103 -> 128 us) and total
+  VU1 time stayed ~10-12.6 s. No gain over test 54 (effects skipped alone: 3.8 fps in its stretch;
+  the stretches are different parts of the race, so this is not a clean A/B). The pokes are kept as
+  patches_lod.txt but options.txt is back to the test 54 bench.
+- The log shows the real limit now: the **render thread is 100% busy** (GIF packets 31.6 s per 30 s):
+  CLUT loads 10.2 s, image transfers 3.0 s, sampled: GIF packets 34%, texture decodes 15%, CLUT loads
+  11%, GPU wait 10%, draw calls 8%. VU1 thread waits 12.4 s on the render ring. GPU busy 10.6-12.6 s.
+  CLUT downloads are only ~0.5 s, so the 10 s are CPU work inside `load_clut` (the 256-entry copy
+  should be ~1 us each).
+- Test 56 (on the card as GT4Vita.vpk / GT4Vita_test55.vpk file name is the same build) adds
+  `[gs] CLUT loads since last: N seen, N left on the GPU or skipped, N done on the CPU, X ms in
+  before_clut_load/before_read`. Read that line next: if X is most of the 10 s the cost is the flush
+  inside before_read, if not it is the copy loop or the timer reads.
