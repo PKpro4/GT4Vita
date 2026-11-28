@@ -2388,3 +2388,20 @@ game (translated code is not read from guest memory); they would need native hoo
   fast race (baseline), nearest palettes, nearest + skip 6720:2, baseline, fast race off, fast race on. Read the
   `[bench]` clock lines for fps per stretch. options_wild.txt = both experiments on for normal play;
   options_safe.txt = normal (test 56 behaviour).
+
+### Lower internal resolution: what I looked at while the owner was away (2026-11-28, nothing built)
+
+Owner finding: a lower display setting made the menus run faster. The race frame is 640 x 448 (bp 6720 bw 10), GPU
+time on it 8-12 s of 17 s per 30 s. Options considered for a renderer-side "render scale":
+1. Real scaler (target allocated at s * size, viewport/scissor scaled): touches 23 GL sites in hw.cpp (viewport
+   at 1577, 2109, 3076, 3993; scissor 3083; uploads, downloads, target copies, texelFetch users such as the
+   CLUT-in-target reads and the PSMT8 remap). Only safe for a target nobody reads by texel or from the CPU;
+   the 640 x 448 frame is also read back (texture downloads 4-5 Mpx per 30 s, crossfade copies). Needs a
+   resample on every upload/download of a scaled target. Largest change, best saving (shading cost / s^2).
+2. Field rendering by `discard` on alternate rows: does NOT save shading on the SGX (discard masks output, the
+   shader still runs), and leaves combing. Rejected.
+3. Field rendering by a stencil stripe mask (stencil test fails before shading on a tile-based GPU): would save
+   half the pixels, but needs a stencil surface on the frame target and a stripe mask per frame; unknown in
+   vitaGL's depth/stencil handling. Not tried.
+Plan: option 1 for the main frame only, behind PS2_RENDER_SCALE (off by default), after the test 57 bench says
+how much the cheaper palette reads already give.
