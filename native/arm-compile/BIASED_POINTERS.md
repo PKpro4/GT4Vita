@@ -22,9 +22,9 @@ Files (all new, under native/):
 
 | mode | how | total vs plain ARM | notes |
 |---|---|---|---|
-| EXTERN (default) | `extern char *gt4_guest_base` | 1084 vs 892 (+21%) | reloaded after every call and every `char` store (aliasing) |
-| CONST `-DGT4_GUEST_BASE_CONST` | `extern char *const`, defined non-const in the runtime under the same asm name | 1062 (+19%) | GCC may keep the base in a register for the whole function |
-| FIXED `-DGT4_GUEST_BASE_FIXED=0x40000000` | `g_ram` mmap'ed at a fixed address (MAP_FIXED) | 988 (+11%) | constant is hoisted into one register; best code; needs a free 32 MB window on the Vita (kubridge/`sceKernelAllocMemBlock` address from the probe, STUDY_DECOMP 1.6 step 1) |
+| EXTERN (default) | `extern char *gt4_guest_base` | 948 vs 792 plain (+20%) | reloaded after every call and every `char` store (aliasing) |
+| CONST `-DGT4_GUEST_BASE_CONST` | `extern char *const`, defined non-const in the runtime under the same asm name | 924 (+17%) | GCC may keep the base in a register for the whole function |
+| FIXED `-DGT4_GUEST_BASE_FIXED=0x40000000` | `g_ram` mmap'ed at a fixed address (MAP_FIXED) | 888 (+12%) | constant is hoisted into one register; best code; needs a free 32 MB window on the Vita (kubridge/`sceKernelAllocMemBlock` address from the probe, STUDY_DECOMP 1.6 step 1) |
 
 Each deref costs one extra `add` (ARM has no reg+reg+imm addressing) which is hoisted out of loops when the pointer is not
 advanced; the table above is static size, not speed (no timing was done, qemu is not a timing tool).
@@ -130,7 +130,12 @@ case 0x00449440u: {                                   // SPEC row decode
 
 ## 6. Survey (how far the mechanical conversion goes without human work)
 
-SURVEY_PLACEHOLDER
+`biastest/survey.sh libstream 500` (syntax-only compile, ARM g++ gnu++11, all 500 first files of src/libstream compile unconverted):
+340 of 500 (68%) also compile after `biasptr.py` with zero manual edits (319 before the `&D_`/libc-prototype fixes). The 160 failures are
+dominated by: calls through function-pointer members (about 18), header macros and `include/` types that still hold host pointers
+(`(char *)&D_x`, `(int *)&buf` into `GP<void>` parameters), C++ references/STL, and string literals. That is a compile-time
+count, NOT a correctness count: only the 7 functions of section 3 were proven equivalent. Reproduce:
+`WORK=/tmp/x native/arm-compile/biastest/survey.sh libstream 500` (about 4 min).
 
 ## 7. Approach (B): GCC patch 0003 (GCC_PS2_BIASED=1)  -  not built, recommendation: defer
 
