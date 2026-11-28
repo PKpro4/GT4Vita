@@ -1,0 +1,34 @@
+# GT4Vita options. KEY=VALUE sets a switch, lines starting with - are runner arguments
+# (for example --press 5000:cross). Delete this file to get the defaults back.
+
+# Emulation, VU1 and graphics run on the Vita's three cores. PS2_ONE_THREAD=1 puts them
+# all on one (slower; the mode before 00.05).
+# PS2_ONE_THREAD=1
+# GPU renderer (vitaGL; needs ur0:data/libshacccg.suprx). PS2_GS=cpu is the software
+# rasterizer (add PS2_DRAW_EVERY=60 to draw one frame per emulated second);
+# PS2_GS=none draws nothing (fastest, black screen).
+PS2_GS=hw
+# GT4_ISO=ux0:data/gt4vita/gt4.iso
+# PS2_MUTE=1 turns the sound off (the game runs the same).
+PS2_MUTE=1
+# Test 36 speed switches (delete a line, or put # in front, to turn it off):
+# draw only every 2nd frame (2 = every 3rd)
+#PS2_FRAMESKIP=1  (off since test 38: breaks the race colours and is not faster)
+# menu movies: skip the in-between pictures (background less smooth)
+PS2_MOVIE_SKIP_B=1
+
+# Test 44: memory probe for the native build, one memory range per start (results in probe.txt)
+#PS2_PROBE_ADDR=1  (off after test 44: ranges 4-7 not tried yet; probe_next.txt says which is next)
+
+# Test 52: menus at 30 turns per second (the game waits 2 vblanks per turn, not in races).
+# The overlay fps roughly doubles; new pictures per second do not. PS2_MENU_FLIP2=0 turns it off.
+# PS2_MENU_FLIP2=0
+
+# options_fast_race.txt (test 53): rename this file to options.txt to try it.
+# Skips the blur/bloom effect buffers (GS bases 12224, 12576, 11936) from the first race frame
+# on, not in menus. In test 50 this made the race about 30% faster (3.41 vs 2.63 fps).
+PS2_BENCH_RACE=1
+PS2_BENCH=1:skip=12224+12576+11936
+
+# test 55: coarser scenery level, cull at the far plane, later LOD switch (docs/STUDY_LOD.md)
+--patches ux0:data/gt4vita/patches_lod.txt

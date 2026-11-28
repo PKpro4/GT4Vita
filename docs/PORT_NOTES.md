@@ -2335,3 +2335,13 @@ doubles (it follows emulated time). Game speed relative to real time goes up.
   buffers skipped 3.8, normal again ~2.2-2.6. So the VU1/emulation ceiling is now ~4.6 fps (was 1.46) and
   skipping the blur/bloom buffers is worth about +50%. Emulation thread waits 89-92% on the VU ring.
 - Next lever for races: less geometry per frame (draw distance, LODs): study agent writes docs/STUDY_LOD.md.
+
+### Test 55 files (2026-11-28, no new VPK): LOD pokes via the existing --patches option
+
+docs/STUDY_LOD.md (study agent, static analysis, nothing measured): the game's own draw-distance
+controls are data words. `patches_lod.txt` (card: data/gt4vita/) pokes `tex_level` 0x6238B0 = 1
+(scenery level 1, every vblank), `farClip` 0x623890 = 1 (cull instead of clip at the far plane) and the
+in-model LOD threshold 0x6238A4 = 400.0. `options_lod.txt` = options_fast_race.txt + `--patches`.
+To try: rename it to options.txt, play a race. Compare race fps with test 54's 3.8 (effects skipped
+only). Code-word patches in the study (jr ra for mirrors/shadows) do NOT work on the recompiled
+game (translated code is not read from guest memory); they would need native hooks.
