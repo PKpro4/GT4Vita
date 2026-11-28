@@ -50,3 +50,15 @@ than on the PC, not less, but treat that as unmeasured. Not done: NEON-specific 
 Chunk modes: inside, random, mirrored (winding flip), collapsed (all vertices equal: all culled), extreme (1e-30..3e38, denormals,
 +-0), on-plane (|x|=w exactly, w+1ulp), zero w, near/far, outside (trivial rejects); 1-4 strips, 3-14 vertices each (up to 62 total),
 random garbage everywhere else in memory, random initial registers/CLIP, vi14 on/off.
+
+## Update: more entries (2908, 2978, 1C78, 1C58, 1C50, 1C48) and the guard-band hand-over
+* The "clipper" 2E08 starts with a guard-band test (three vertices * vf23, CLIP, FCAND). If the triangle passes, the translated code just
+  returns (JR vi15) to 2908 or 2978 (vi15 = 0x521 / 0x52F). The native code now does that part itself and leaves with the same escape pc,
+  so 2908/2978 (own keys) are hand-written too (same loop body, entered from the registers; pre-check `shape_resume`). Only a triangle that
+  fails the guard-band test (real clipper) goes to the translated program from the unchanged registers (counter "clipper fallbacks").
+* 1C78/1C58/1C50 do the stub (XTOP, LQI vf2, vi14) on a register copy and run the same core; 1C48 = loader + escape to 1C58.
+* Shape fallback: the old +8 slack in the output-overlap test rejected 62/63-vertex chunks on the second buffer (TOP=435: output ends at 870 =
+  the scratch qword). Now exact (total+1). Counters split the reasons (strip count / table / overlap / state).
+* Test: `build.sh N seed bench` runs random chunks through the whole chain (27A8 or a stub, then the escapes 2908/2978/1C58) and compares each
+  step; 1/6 of the resume steps are fuzzed (denormals, vi7, vi9, vi8, ...). 1,000,000 chunks, seed 11 (seed 1 degenerates, rs becomes 0): 0 mismatches.
+* PS2_VU_NATIVE_ONLY=27A8,2978 limits the set.

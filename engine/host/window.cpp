@@ -336,11 +336,170 @@ struct PaceTimer {
     }
 };
 
+
+// ---- PS2_AUDIO_RT=1|2 (experiment, off by default) --------------------------------------------
+// The SPU2 is mixed on the emulation thread in emulated time and calls queue_audio() with 32
+// frames per batch. With the switch on, those batches go into a lock-free single-producer ring
+// (never blocks, drops when full) and an SDL audio callback thread plays from it: waits for a
+// pre-buffer (adaptive, grows on every underrun), fades out cleanly on underrun and fades in on
+// restart instead of crackling. Mode 2 additionally plays at the measured production rate (down
+// to 0.25x, linear interpolation) so slow emulation gives continuous slowed-down sound instead of
+// bursts and silence. The SPU2 itself is untouched: it mixes exactly as with the switch off.
+constexpr std::uint32_t kRtFrames = 32768;  // power of two, ~680 ms
+constexpr std::uint32_t kRtMinTarget = 48 * 40, kRtMaxTarget = 48 * 400;
+
+struct RtAudio {
+    int mode = 0;
+    std::int16_t ring[kRtFrames * 2] = {};
+    std::atomic<std::uint64_t> head{0}, tail{0};     // frames written / read
+    std::atomic<std::uint32_t> target{48 * 80};     // pre-buffer in frames
+    std::atomic<std::uint64_t> produced{0}, consumed{0}, dropped{0}, underruns{0}, silence{0};
+    // callback-thread state
+    bool playing = false;
+    std::uint32_t fade_in = 0;
+    std::int16_t last[2] = {0, 0};
+    double frac = 0.0, rate = 1.0, est = 1.0;
+    std::uint64_t last_produced = 0, last_ticks = 0, ok_since = 0;
+    // emulation-thread log state
+    Uint32 log_at = 0;
+    std::uint64_t log_produced = 0, log_consumed = 0, log_under = 0;
+};
+RtAudio g_rt;
+
+std::uint32_t rt_fill() { return static_cast<std::uint32_t>(g_rt.head.load(std::memory_order_acquire) - g_rt.tail.load(std::memory_order_acquire)); }
+
+void rt_callback(void *, Uint8 *stream, int len) {
+    RtAudio &r = g_rt;
+    auto *out = reinterpret_cast<std::int16_t *>(stream);
+    const int frames = len / 4;
+    const Uint32 now = SDL_GetTicks();
+    if (r.mode == 2 && now - r.last_ticks >= 250) {  // production rate relative to real time
+        if (r.last_ticks) {
+            const std::uint64_t p = r.produced.load(std::memory_order_relaxed);
+            const double e = static_cast<double>(p - r.last_produced) / (48.0 * (now - r.last_ticks));
+            r.est = r.est * 0.7 + std::min(e, 1.0) * 0.3;
+            r.last_produced = p;
+        }
+        r.last_ticks = now;
+        if (!r.last_produced) r.last_produced = r.produced.load(std::memory_order_relaxed);
+    }
+    std::uint64_t tail = r.tail.load(std::memory_order_relaxed);
+    const std::uint64_t head = r.head.load(std::memory_order_acquire);
+    const std::uint32_t target = r.target.load(std::memory_order_relaxed);
+    if (!r.playing && head - tail >= target) {
+        r.playing = true;
+        r.fade_in = 192;
+        r.frac = 0.0;
+    }
+    int n = 0;
+    if (r.playing) {
+        double rate = 1.0;
+        if (r.mode == 2 && r.est < 0.98) {
+            rate = std::max(0.25, r.est);
+            const std::uint64_t fill = head - tail;
+            if (fill < target / 2) rate *= 0.9;
+            else if (fill > target + target / 2) rate = std::min(1.0, rate * 1.05);
+        }
+        r.rate = rate;
+        for (; n < frames; ++n) {
+            const std::uint64_t avail = head - tail;
+            const std::uint32_t pos = static_cast<std::uint32_t>(tail) & (kRtFrames - 1);
+            if (avail < 2) {  // underrun: ramp the last value to zero, then wait for a new pre-buffer
+                r.playing = false;
+                r.underruns.fetch_add(1, std::memory_order_relaxed);
+                r.target.store(std::min(kRtMaxTarget, target + target / 2), std::memory_order_relaxed);
+                r.ok_since = now;
+                const int ramp = std::min(frames - n, 96);
+                for (int i = 0; i < ramp; ++i, ++n) {
+                    const std::int32_t g = 96 - i;
+                    out[n * 2] = static_cast<std::int16_t>(r.last[0] * g / 96);
+                    out[n * 2 + 1] = static_cast<std::int16_t>(r.last[1] * g / 96);
+                }
+                break;
+            }
+            const std::uint32_t nx = (pos + 1) & (kRtFrames - 1);
+            std::int32_t l, rr;
+            if (rate >= 1.0) {
+                l = r.ring[pos * 2];
+                rr = r.ring[pos * 2 + 1];
+            } else {
+                l = static_cast<std::int32_t>(r.ring[pos * 2] + (r.ring[nx * 2] - r.ring[pos * 2]) * r.frac);
+                rr = static_cast<std::int32_t>(r.ring[pos * 2 + 1] + (r.ring[nx * 2 + 1] - r.ring[pos * 2 + 1]) * r.frac);
+            }
+            r.last[0] = static_cast<std::int16_t>(l);
+            r.last[1] = static_cast<std::int16_t>(rr);
+            if (r.fade_in) {
+                const std::int32_t g = 192 - static_cast<std::int32_t>(r.fade_in--);
+                l = l * g / 192;
+                rr = rr * g / 192;
+            }
+            out[n * 2] = static_cast<std::int16_t>(l);
+            out[n * 2 + 1] = static_cast<std::int16_t>(rr);
+            r.frac += rate;
+            while (r.frac >= 1.0) {
+                r.frac -= 1.0;
+                ++tail;
+            }
+        }
+        r.tail.store(tail, std::memory_order_release);
+        r.consumed.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+        if (r.playing && now - r.ok_since > 5000 && r.target.load(std::memory_order_relaxed) > kRtMinTarget) {  // calm: shrink slowly
+            r.target.store(std::max(kRtMinTarget, target - target / 8), std::memory_order_relaxed);
+            r.ok_since = now;
+        }
+    }
+    if (n < frames) {
+        std::memset(out + n * 2, 0, static_cast<std::size_t>(frames - n) * 4);
+        r.silence.fetch_add(static_cast<std::uint64_t>(frames - n), std::memory_order_relaxed);
+        if (!r.playing) r.last[0] = r.last[1] = 0;
+    }
+}
+
+void rt_queue(const std::int16_t *samples, std::size_t frames) {
+    static const bool mute = std::getenv("PS2_MUTE") != nullptr;
+    if (mute) return;
+    RtAudio &r = g_rt;
+    const std::uint64_t head = r.head.load(std::memory_order_relaxed);
+    const std::uint64_t used = head - r.tail.load(std::memory_order_acquire);
+    std::size_t n = frames;
+    if (used + n > kRtFrames) {  // never block the emulation: drop what does not fit
+        n = used >= kRtFrames ? 0 : kRtFrames - used;
+        r.dropped.fetch_add(frames - n, std::memory_order_relaxed);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint32_t pos = static_cast<std::uint32_t>(head + i) & (kRtFrames - 1);
+        r.ring[pos * 2] = samples[i * 2];
+        r.ring[pos * 2 + 1] = samples[i * 2 + 1];
+    }
+    r.head.store(head + n, std::memory_order_release);
+    r.produced.fetch_add(n, std::memory_order_relaxed);
+    const Uint32 now = SDL_GetTicks();
+    if (!r.log_at) r.log_at = now;
+    if (now - r.log_at >= 30000) {
+        const std::uint64_t p = r.produced.load(), c = r.consumed.load(), u = r.underruns.load();
+        std::fprintf(stderr, "[audio-rt] 30 s: produced %llu consumed %llu frames (%.0f%% of real time), underruns %llu (total %llu), silence %llu, dropped %llu, fill %.0f ms, target %.0f ms, rate %.2f\n",
+                     static_cast<unsigned long long>(p - r.log_produced), static_cast<unsigned long long>(c - r.log_consumed), 100.0 * static_cast<double>(p - r.log_produced) / (48.0 * (now - r.log_at)),
+                     static_cast<unsigned long long>(u - r.log_under), static_cast<unsigned long long>(u), static_cast<unsigned long long>(r.silence.load()),
+                     static_cast<unsigned long long>(r.dropped.load()), rt_fill() / 48.0, r.target.load() / 48.0, r.rate);
+        r.log_at = now;
+        r.log_produced = p;
+        r.log_consumed = c;
+        r.log_under = u;
+    }
+}
+
+// Bytes queued for pacing and the limit above which the emulation waits.
+Uint32 audio_queued_bytes() { return g_rt.mode ? rt_fill() * 4u : SDL_GetQueuedAudioSize(g_audio); }
+Uint32 audio_pace_limit_bytes() {
+    if (!g_rt.mode) return 80 * kAudioBytesPerMs;
+    return std::max<Uint32>(80 * kAudioBytesPerMs, g_rt.target.load(std::memory_order_relaxed) * 4u + 40 * kAudioBytesPerMs);
+}
+
 void pace() {
     const PaceTimer timer;
     if (g_audio) {
         // The audio device clock paces emulation: wait while more than ~80 ms of sound is queued.
-        while (SDL_GetQueuedAudioSize(g_audio) > 80 * kAudioBytesPerMs) SDL_Delay(1);
+        while (audio_queued_bytes() > audio_pace_limit_bytes()) SDL_Delay(1);
         return;
     }
     const std::uint64_t frequency = SDL_GetPerformanceFrequency();
@@ -404,7 +563,7 @@ void show_speed() {
     const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms(), emu = emu_idle(), vu = ps2::vu_thread_idle_ms(), gs = ps2::thread_waited_ms(2);
     const std::uint64_t interpreted = ps2::vu1_interpreted_calls();
     char title[256];
-    const double queued = g_audio ? SDL_GetQueuedAudioSize(g_audio) / static_cast<double>(kAudioBytesPerMs) : 0.0;
+    const double queued = g_audio ? audio_queued_bytes() / static_cast<double>(kAudioBytesPerMs) : 0.0;
     std::snprintf(title, sizeof title, "ps2-web-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  idle emu %.0f%% vu %.0f%% gs %.0f%%  RAM %.0f MB  audio %.0f ms",
                   static_cast<double>(frames) / seconds, (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0),
                   (emu - emu_start) / (seconds * 10.0), (vu - vu_start) / (seconds * 10.0), (gs - gs_start) / (seconds * 10.0), resident_mb(), queued);
@@ -474,14 +633,30 @@ bool open_window(bool fullscreen) {
     }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     SDL_AudioSpec want{}, have{};
+    const char *rt_env = std::getenv("PS2_AUDIO_RT");  // options.txt has set the environment by now
+    const int rt_mode = rt_env && *rt_env == '2' ? 2 : (rt_env && *rt_env == '1' ? 1 : 0);
     want.freq = 48000;
     want.format = AUDIO_S16SYS;
     want.channels = 2;
     want.samples = 1024;
-    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (rt_mode) {
+        want.callback = rt_callback;
+        g_rt.mode = rt_mode;
+        g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+        if (!g_audio) g_rt.mode = 0;
+        else if (have.freq != 48000 || have.channels != 2 || have.format != AUDIO_S16SYS) {
+            std::fprintf(stderr, "[audio-rt] device gave %d Hz %d ch, not 48000 Hz stereo s16: switch ignored\n", have.freq, have.channels);
+            SDL_CloseAudioDevice(g_audio);
+            g_rt.mode = 0;
+            want.callback = nullptr;
+            g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+        } else std::fprintf(stderr, "[audio-rt] on (mode %d): ring %u frames, device buffer %d frames\n", rt_mode, kRtFrames, have.samples);
+    } else {
+        g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    }
     if (g_audio) {
         SDL_PauseAudioDevice(g_audio, 0);
-        ps2::set_audio_sink(queue_audio);
+        ps2::set_audio_sink(g_rt.mode ? rt_queue : queue_audio);
     }
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);

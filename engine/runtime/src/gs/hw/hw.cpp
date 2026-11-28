@@ -3500,9 +3500,16 @@ bool filter_draw(const State &st, const Vertex *v) {
 
 // An open batch that leaves bytes [first, end) alone: one of strips reading kept CLUTs or of
 // filter blocks (their colours do not come from g_state.clut), drawing nowhere in them.
+bool clut_noflush() {
+    static const bool any = std::getenv("PS2_CLUT_NOFLUSH") != nullptr;
+    return any;
+}
+
 bool batch_spares(std::uint32_t first, std::uint32_t end) {
     const Batch &b = g_batch;
-    return b.open && (b.s.gpu_clut || b.s.lut) &&
+    // PS2_CLUT_NOFLUSH=1 (experiment): any open batch that draws nowhere near this CLUT stays open, not only the ones reading kept CLUTs; a CLUT load
+    // then no longer closes every batch (each flush costs a GL submit; test 62's showroom spent 6-19 s of 30 s in CLUT loads).
+    return b.open && (clut_noflush() || b.s.gpu_clut || b.s.lut) &&
            !span_of(b.s.fbp, b.s.fbw, b.s.fpsm, 0, 0, std::max<std::uint32_t>(b.s.fbw, 1) * 64, static_cast<std::uint32_t>(std::max(0.0f, std::ceil(b.maxy))) + 1)
                 .hits(first, end);
 }
@@ -3729,7 +3736,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
     if (!g_ready) return;
     if (why != kWhyWrite && end - first < kMemorySize) trace("CPU reads bytes %X-%X (%s)", first, end, kWhyName[why]);
     if (end - first < kMemorySize) check_depth({first, end}, "the CPU reads or writes a Z buffer (depth is kept on the GPU only)");
-    if (!g_batch.s.lut || !batch_spares(first, end)) flush();  // a filter batch stays open over the CLUT loads between its blocks
+    if (!((g_batch.s.lut || (why == kWhyClut && clut_noflush())) && batch_spares(first, end))) flush();  // a filter batch stays open over the CLUT loads between its blocks
     apply_written();
     for (auto &t : g_targets)
         if (t->dirty && t->span.hits(first, end)) {

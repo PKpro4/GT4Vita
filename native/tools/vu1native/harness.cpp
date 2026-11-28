@@ -13,6 +13,12 @@
 
 namespace gen {
 void vu1_936075FFBE07F724(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_2E09B6FB7B2F8147(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_FE9D9CC37BF0D9F7(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_53C6FD6DA077A2C8(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_93A63E537839C0A0(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_9BD2076857599529(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_EA8D51D75C3E157A(ps2::Vu0Regs &r, std::uint8_t *mem);
 }
 
 using namespace ps2;
@@ -20,6 +26,7 @@ using namespace ps2;
 static std::uint8_t *g_mem;
 static std::vector<std::uint32_t> g_kicks;       // address, then the packet bytes as words
 static long long g_escape = -1;
+static std::uint32_t g_top = 0;
 
 namespace ps2::vu {
 void kick(int, std::uint32_t address) {
@@ -37,7 +44,7 @@ void kick(int, std::uint32_t address) {
             g_kicks.push_back(v);
         }
 }
-std::uint32_t top(int) { return 0; }
+std::uint32_t top(int) { return g_top; }
 std::uint32_t itop(int) { return 0; }
 void interpret(int, std::uint32_t pc) { g_escape = pc; }
 }
@@ -84,9 +91,10 @@ static void make(Chunk &c, int mode) {
     c.r.clip = rnd() & 0xFFFFFF; c.r.cmsar0 = rnd(); c.r.tpc = rnd();
     c.r.vf[0] = Reg128{}; c.r.vf[0].w[3] = 0x3F800000u;
 
-    std::uint32_t top = (rnd() % 16 == 0) ? 435 : (rnd() % 8 == 0 ? rnd() % 1024 : rnd() % 200);
+    std::uint32_t top = (rnd() % 2 == 0) ? 435 : (rnd() % 16 == 0 ? rnd() % 1024 : 0);
+    g_top = top;
     std::uint32_t strips = 1 + rnd() % 4, len[8], n = 0;
-    const int maxn = (rnd() % 4 == 0) ? 62 : 24;
+    const int maxn = (rnd() % 4 == 0) ? 63 : 24;
     for (std::uint32_t s = 0; s < strips; ++s) { len[s] = 3 + rnd() % 12; if (n + len[s] > (std::uint32_t)maxn) { strips = s ? s : 1; if (!s) len[0] = 3; break; } n += len[s]; }
     n = 0; for (std::uint32_t s = 0; s < strips; ++s) n += len[s];
 
@@ -95,6 +103,8 @@ static void make(Chunk &c, int mode) {
     auto setv = [&](int reg, float x, float y, float z, float w) { c.r.vf[reg].w[0] = fb(x); c.r.vf[reg].w[1] = fb(y); c.r.vf[reg].w[2] = fb(z); c.r.vf[reg].w[3] = fb(w); };
     setv(28, a, 0, 0, 0); setv(29, 0, b, 0, 0); setv(30, 0, 0, frnd(0.1f, 1.f), 1.f); setv(31, 0, 0, 0.5f, frnd(1.5f, 3.f));
     setv(25, 1000, -800, 8.0e5f, 255); setv(26, 2048, 2048, 4.0e6f, 0); setv(24, 4095.f, 4095.f, 1.6e7f, 4095.f); setv(23, 4, 4, 4, 4);
+    if (rnd() % 2) setv(23, 0.25f, 0.25f, 0.25f, 1.f);  // guard band: x,y,z scaled down against w (more triangles pass the test)
+    if (rnd() % 16 == 0) setv(23, 1.f, 1.f, 0.5f, 0.5f);
     if (mode == kMirror) c.r.vf[28].w[0] = fb(-a);
     if (mode == kRandom || mode == kExtreme) for (int rg : {28, 29, 30, 31}) for (int k = 0; k < 4; ++k) c.r.vf[rg].w[k] = fb(mode == kExtreme ? extreme() : frnd(-3, 3));
     if (mode == kZeroW) { setv(30, 0, 0, 0, 0); setv(31, 0, 0, 0, (rnd() & 1) ? 0.f : 1.f); }
@@ -163,57 +173,138 @@ static bool same(const Chunk &a, const Chunk &b, const std::vector<std::uint32_t
     return true;
 }
 
+
+// ---- entries
+using Fn = void (*)(Vu0Regs &, std::uint8_t *);
+struct Ent { const char *name; std::uint32_t pc; Fn gen, nat; };
+static const Ent kEnts[] = {
+    {"27A8", 0x27A8, gen::vu1_936075FFBE07F724, gt4native::vu1_27A8},
+    {"1C78", 0x1C78, gen::vu1_53C6FD6DA077A2C8, gt4native::vu1_1C78},
+    {"1C58", 0x1C58, gen::vu1_93A63E537839C0A0, gt4native::vu1_1C58},
+    {"1C50", 0x1C50, gen::vu1_9BD2076857599529, gt4native::vu1_1C50},
+    {"1C48", 0x1C48, gen::vu1_EA8D51D75C3E157A, gt4native::vu1_1C48},
+    {"2978", 0x2978, gen::vu1_FE9D9CC37BF0D9F7, gt4native::vu1_2978},
+    {"2908", 0x2908, gen::vu1_2E09B6FB7B2F8147, gt4native::vu1_2908},
+};
+static const int kNE = 7;
+static int ent_of(std::uint32_t pc) { for (int i = 0; i < kNE; ++i) if (kEnts[i].pc == pc) return i; return -1; }
+
+// make the registers the host leaves for stub `e` (27A8 state is what make() builds)
+static void prep_stub(Chunk &c, int e) {
+    if (e == 0) return;
+    for (auto &w : c.r.vf[2].w) w = rnd();  // loaded by the stub
+    c.r.vi[2] = (e == 2) ? static_cast<std::uint16_t>(g_top) : static_cast<std::uint16_t>(rnd());
+    c.r.vi[14] = static_cast<std::uint16_t>(rnd());
+    if (e == 1 || e == 3 || e == 4) { /* XTOP */ }
+}
+
+// randomise the state a resume entry finds (states the real clipper test never leaves: the native code must refuse or reproduce them)
+static void fuzz(Chunk &c) {
+    const std::uint32_t pat[] = {0x00000001u, 0x007FFFFFu, 0x7F800000u, 0x7FC00000u, 0xFF800001u, 0x80000000u, 0x00800000u};
+    auto raw = [&](int reg) { for (auto &w : c.r.vf[reg].w) w = (rnd() & 1) ? pat[rnd() % 7] : rnd(); };
+    switch (rnd() % 14) {
+    case 0: raw(4); break;
+    case 1: raw(5); break;
+    case 2: c.r.vi[7] = static_cast<std::uint16_t>(rnd()); break;
+    case 3: c.r.vi[9] = static_cast<std::uint16_t>(rnd() % 70); break;
+    case 4: c.r.vi[8] = static_cast<std::uint16_t>(c.r.vi[6] + rnd() % 400); break;
+    case 5: c.r.vf[9].w[2] = rnd(); c.r.vf[9].w[3] = rnd(); break;
+    case 6: c.r.vi[13] = static_cast<std::uint16_t>(rnd()); c.r.vi[10] = static_cast<std::uint16_t>(rnd()); c.r.vi[11] = static_cast<std::uint16_t>(rnd()); c.r.vi[12] = static_cast<std::uint16_t>(rnd()); break;
+    case 7: raw(27); break;
+    case 8: raw(16); raw(17); break;
+    case 9: raw(23); break;
+    case 10: raw(3); break;
+    case 11: for (auto &w : c.r.acc.w) w = (rnd() & 1) ? pat[rnd() % 7] : rnd(); c.r.clip = rnd() & 0xFFFFFF; c.r.q = rnd(); break;
+    case 12: c.r.vi[6] = static_cast<std::uint16_t>(c.r.vi[6] + rnd() % 5); break;
+    default: raw(2); raw(8); raw(10); raw(11); raw(18); break;
+    }
+}
+
+// run a chain of entries from entry e on c until nothing is left to run; fills `hops`
+static void run_chain(Chunk &c, int e, bool native) {
+    std::uint32_t pc = kEnts[e].pc;
+    for (int hop = 0; hop < 40; ++hop) {
+        const int k = ent_of(pc);
+        if (k < 0) return;
+        g_escape = -1; g_mem = c.mem;
+        (native ? kEnts[k].nat : kEnts[k].gen)(c.r, c.mem);
+        if (g_escape < 0) return;
+        pc = static_cast<std::uint32_t>(g_escape);
+    }
+}
+
 int main(int argc, char **argv) {
     const long total = argc > 1 ? std::atol(argv[1]) : 100000;
     if (argc > 2) rs ^= std::strtoull(argv[2], nullptr, 0) * 0x9E3779B97F4A7C15ull;
     static Chunk base, ta, na;
-    long bad = 0, per_mode[kModes] = {}, fast[kModes] = {};
+    long bad = 0, cmp[kNE] = {}, hops_fuzz = 0;
+    long per_mode[kModes] = {};
+    long extent_bad = 0, extent_n = 0;
     for (long it = 0; it < total; ++it) {
         const int mode = static_cast<int>(rnd() % kModes);
         make(base, mode);
-        ta = base; na = base;
-        g_kicks.clear(); g_escape = -1; g_mem = ta.mem;
-        gen::vu1_936075FFBE07F724(ta.r, ta.mem);
-        const auto kt = g_kicks; const long long et = g_escape;
-        g_kicks.clear(); g_escape = -1; g_mem = na.mem;
-        const std::uint64_t before = gt4native::g_counters27A8[gt4native::kChunks];
-        gt4native::vu1_27A8(na.r, na.mem);
-        const auto kn = g_kicks; const long long en = g_escape;
+        int e = (rnd() % 3 == 0) ? 0 : static_cast<int>(rnd() % 5);
+        prep_stub(base, e);
         ++per_mode[mode];
-        if (gt4native::g_counters27A8[gt4native::kChunks] != before) ++fast[mode];
-        std::string why;
-        if (!same(ta, na, kt, kn, et, en, why)) {
-            if (++bad <= 10) std::printf("MISMATCH iter %ld mode %d: %s\n", it, mode, why.c_str());
+        const std::uint32_t top = g_top;
+        std::uint32_t expect_out = 0;
+        { std::uint32_t n = 0; (void)n; }
+        ta = base;
+        for (int hop = 0; hop < 12 && e >= 0; ++hop) {
+            if (hop > 0 && e >= 5 && rnd() % 6 == 0) { fuzz(ta); ++hops_fuzz; }
+            na = ta;
+            const std::uint32_t pc0 = kEnts[e].pc;
+            g_kicks.clear(); g_escape = -1; g_mem = ta.mem;
+            kEnts[e].gen(ta.r, ta.mem);
+            const auto kt = g_kicks; const long long et = g_escape;
+            g_kicks.clear(); g_escape = -1; g_mem = na.mem;
+            kEnts[e].nat(na.r, na.mem);
+            const auto kn = g_kicks; const long long en = g_escape;
+            ++cmp[e];
+            std::string why;
+            if (!same(ta, na, kt, kn, et, en, why)) {
+                if (++bad <= 10) std::printf("MISMATCH iter %ld mode %d entry %s hop %d: %s\n", it, mode, kEnts[e].name, hop, why.c_str());
+                break;
+            }
+            (void)pc0; (void)top; (void)expect_out; (void)extent_bad; (void)extent_n;
+            if (et < 0) break;
+            e = ent_of(static_cast<std::uint32_t>(et));
         }
     }
-    const char *names[] = {"inside", "random", "mirror", "collapsed", "extreme", "onplane", "zerow", "near", "outside"};
-    std::printf("%ld chunks, %ld mismatches\n", total, bad);
-    for (int m = 0; m < kModes; ++m) std::printf("  %-10s %7ld chunks, %7ld ran the native path\n", names[m], per_mode[m], fast[m]);
-    const auto *c = gt4native::g_counters27A8;
-    std::printf("counters: native chunks %llu, vertices %llu, strips %llu, culled triangles %llu, trivial rejects %llu, clipper fallbacks %llu, shape fallbacks %llu\n",
-                (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2], (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5], (unsigned long long)c[6]);
+    std::printf("%ld chunks, %ld mismatches (%ld fuzzed resume states)\n", total, bad, hops_fuzz);
+    for (int m = 0; m < kModes; ++m) std::printf("  mode %d: %ld chunks\n", m, per_mode[m]);
+    const char *cn[] = {"calls", "native", "vertices", "strips", "culled", "trivial", "clipper fb", "shape fb", "strips#", "table", "overlap", "state", "guard pass"};
+    for (int k = 0; k < kNE; ++k) {
+        const int idx = k == 0 ? gt4native::kE27A8 : k == 1 ? gt4native::kE1C78 : k == 2 ? gt4native::kE1C58 : k == 3 ? gt4native::kE1C50 : k == 4 ? gt4native::kE1C48 : k == 5 ? gt4native::kE2978 : gt4native::kE2908;
+        std::printf("%s: compared %ld:", kEnts[k].name, cmp[k]);
+        for (int i = 0; i < gt4native::kCounters; ++i) std::printf(" %s %llu", cn[i], (unsigned long long)gt4native::g_counters[idx][i]);
+        std::printf("\n");
+    }
 
-    // speed: typical chunks (mode inside), memory reused (the programs do not change their inputs), registers reset
+    // speed: whole chains (27A8 and what the clipper test hands over to), memory reused, registers reset
     if (argc > 3) {
-        const int N = 200000;
-        static Chunk set[64];
-        for (int i = 0; i < 64; ++i) make(set[i], kInside);
-        auto bench = [&](bool native) {
-            double best = 1e30;
-            for (int pass = 0; pass < 5; ++pass) {
-                auto t0 = std::chrono::steady_clock::now();
-                for (int rep = 0; rep < N / 64; ++rep)
-                    for (int i = 0; i < 64; ++i) {
-                        Vu0Regs r = set[i].r; g_mem = set[i].mem; g_kicks.clear();
-                        if (native) gt4native::vu1_27A8(r, set[i].mem); else gen::vu1_936075FFBE07F724(r, set[i].mem);
-                    }
-                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / ((N / 64) * 64);
-                if (us < best) best = us;
-            }
-            return best;
-        };
-        const double a = bench(false), b = bench(true);
-        std::printf("speed (inside-the-frustum chunks, best of 5): translated %.3f us, native %.3f us, %.2fx\n", a, b, a / b);
+        for (int kind = 0; kind < 2; ++kind) {
+            const int N = 100000;
+            static Chunk set[64], work;
+            for (int i = 0; i < 64; ++i) make(set[i], kind == 0 ? kInside : kNear);
+            auto bench = [&](bool native) {
+                double best = 1e30;
+                for (int pass = 0; pass < 5; ++pass) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    for (int rep = 0; rep < N / 64; ++rep)
+                        for (int i = 0; i < 64; ++i) {
+                            work.r = set[i].r; std::memcpy(work.mem, set[i].mem, 16384);  // chain programs write; keep the copy cheap and equal
+                            g_top = 0; g_kicks.clear();
+                            run_chain(work, 0, native);
+                        }
+                    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / ((N / 64) * 64);
+                    if (us < best) best = us;
+                }
+                return best;
+            };
+            const double a = bench(false), b = bench(true);
+            std::printf("speed (%s chunks, whole chain incl. the 16 KB memory copy, best of 5): translated %.3f us, native %.3f us, %.2fx\n", kind == 0 ? "inside" : "crossing", a, b, a / b);
+        }
     }
     return bad ? 1 : 0;
 }

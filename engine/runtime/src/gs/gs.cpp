@@ -291,7 +291,7 @@ std::uint64_t g_part_us[3], g_part_us_shown[3];
 // Inside CLUT loads (test 55 log: 10 s of 30 s in a race, the 256-entry copy itself should be ~1 us):
 // loads seen, loads kept on the GPU / skipped (returned early), the time in before_clut_load +
 // before_read, and the time in the copy loop.
-std::uint64_t g_clut_n[3], g_clut_n_shown[3], g_clut_us[2], g_clut_us_shown[2];
+std::uint64_t g_clut_n[3], g_clut_n_shown[3], g_clut_us[3], g_clut_us_shown[3];
 struct PartTimer {  // platform::clock_us: steady_clock is a slow system call on the Vita
     std::uint64_t &into;
     std::uint64_t start = platform::clock_us();
@@ -454,7 +454,10 @@ void load_clut(std::uint64_t tex0) {
         // GT4 races load most CLUTs right after drawing them on the GPU: those stay there,
         // and the CPU does not wait for the GPU to finish (docs/PORT_NOTES.md, test 25).
         ++g_clut_n[0];
-        if (eight && !csm && cpsm == PSMCT32 && (hw::filter_skips_clut(cbp) || hw::clut_on_gpu(cbp))) {
+        const std::uint64_t t_gpu = platform::clock_us();
+        const bool kept = eight && !csm && cpsm == PSMCT32 && (hw::filter_skips_clut(cbp) || hw::clut_on_gpu(cbp));
+        g_clut_us[2] += platform::clock_us() - t_gpu;  // the filter / keep-on-GPU decision, including the batch flush it may force
+        if (kept) {
             ++g_clut_n[1];
             return;
         }
@@ -1555,9 +1558,9 @@ void render_times() {
                  (g_render_us[0] - g_render_us_shown[0]) / 1e3, (g_part_us[0] - g_part_us_shown[0]) / 1e3, (g_part_us[1] - g_part_us_shown[1]) / 1e3,
                  (g_part_us[2] - g_part_us_shown[2]) / 1e3, (g_render_us[1] - g_render_us_shown[1]) / 1e3,
                  (g_render_us[2] - g_render_us_shown[2]) / 1e3, (g_render_us[3] - g_render_us_shown[3]) / 1e3);
-    std::fprintf(stderr, "[gs] CLUT loads since last: %llu seen, %llu left on the GPU or skipped, %llu done on the CPU, %.0f ms of those in before_clut_load/before_read\n",
+    std::fprintf(stderr, "[gs] CLUT loads since last: %llu seen, %llu left on the GPU or skipped, %llu done on the CPU, %.0f ms of those in before_clut_load/before_read; %.0f ms deciding keep-on-GPU (flushes included)\n",
                  static_cast<unsigned long long>(g_clut_n[0] - g_clut_n_shown[0]), static_cast<unsigned long long>(g_clut_n[1] - g_clut_n_shown[1]),
-                 static_cast<unsigned long long>(g_clut_n[2] - g_clut_n_shown[2]), (g_clut_us[0] - g_clut_us_shown[0]) / 1e3);
+                 static_cast<unsigned long long>(g_clut_n[2] - g_clut_n_shown[2]), (g_clut_us[0] - g_clut_us_shown[0]) / 1e3, (g_clut_us[2] - g_clut_us_shown[2]) / 1e3);
     std::copy(std::begin(g_clut_n), std::end(g_clut_n), std::begin(g_clut_n_shown));
     std::copy(std::begin(g_clut_us), std::end(g_clut_us), std::begin(g_clut_us_shown));
     std::copy(std::begin(g_render_us), std::end(g_render_us), std::begin(g_render_us_shown));
