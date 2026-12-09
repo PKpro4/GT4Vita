@@ -3227,6 +3227,12 @@ void use_palette(const Setup &s, const Target &into, Bound &out) {
 // Past kTextureEntries entries or kTextureTexels, drops the least recently used third.
 void evict_textures() {
     if (g_textures.size() < kTextureEntries && g_texture_texels < kTextureTexels) return;
+    {  // stability: say when the cache cap is reached (first 5 times, then every 100th), so a memory problem shows in the log
+        static unsigned capped = 0;
+        if (++capped <= 5 || capped % 100 == 0)
+            std::fprintf(stderr, "[hw] texture cache capped (#%u): %llu entries, %llu texels; dropping the oldest third\n", capped,
+                         static_cast<unsigned long long>(g_textures.size()), static_cast<unsigned long long>(g_texture_texels));
+    }
     std::vector<std::uint64_t> ages;
     ages.reserve(g_textures.size());
     for (const auto &e : g_textures) ages.push_back(e.second.used);

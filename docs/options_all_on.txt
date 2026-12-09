@@ -49,3 +49,4 @@ PS2_RENDER_DEBUG=1
 # the native batch paths now accept the REAL chunk shape (ST/RGBAQ/XYZF2, REGS 0x412); before this, nothing matched (0x512 was assumed)
 # risky: VU1 programs with an input seen before are replayed from a recording (every 32nd hit re-run and compared; self-disables after 3 mismatches)
 PS2_VU_MEMO=1
+# if the Vita log shows entry 10A8 slower than before (114 us each), turn the hand-written one off: PS2_VU_NATIVE_OFF=6CD954479A2A5D0E
