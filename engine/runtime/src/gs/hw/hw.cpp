@@ -43,6 +43,161 @@ extern "C" void (*vgl_scene_hook)(int kind, uint32_t value, uint32_t fb);  // to
 
 namespace ps2::gs { extern int g_fast_gif; }  // gs.cpp: PS2_FAST_GIF, 1 once read and on
 
+// ---- GL shadow-state cache (PaRappa 2 lessons, section 3). vitaGL's cost is per call, not per pixel,
+// and this file is the only one that talks to GL, so what it sets last is what the context holds. Calls that
+// would set a value the context already has are dropped. PS2_GL_CACHE=0 turns the whole thing off (default
+// on: the picture cannot change when only repeated values are skipped). Groups: binds/program/texture
+// parameters, and the draw state (enable bits, masks, depth, blend), which is forgotten whenever the
+// framebuffer changes, in case the driver resets some of it there.
+namespace glcache {
+bool on() {
+    static const bool v = [] {
+        const char *e = std::getenv("PS2_GL_CACHE");
+        const bool b = !e || std::strcmp(e, "0") != 0;
+        std::fprintf(stderr, "[hw] PS2_GL_CACHE %s (skips GL calls that set the value already held)\n", b ? "on" : "off");
+        return b;
+    }();
+    return v;
+}
+struct Shadow {
+    GLenum unit = 0xFFFFFFFFu;
+    GLuint tex[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+    GLuint prog = ~0u;
+    GLuint fbo = ~0u;
+    std::vector<std::uint64_t> tp;  // per texture id: filter | wrap_s << 16 | wrap_t << 32 | 1 << 63 once set
+    // draw state, -1 = unknown
+    int scissor = -1, depth_test = -1, blend = -1, depth_mask = -1;
+    int mask = -1;  // 4 bits
+    GLenum depth_func = 0, eq = 0, src = 0, dst = 0;
+    std::uint64_t skipped = 0, passed = 0;
+} g;
+inline void forget_draw_state() { g.scissor = g.depth_test = g.blend = g.depth_mask = g.mask = -1, g.depth_func = g.eq = g.src = g.dst = 0; }
+inline void report() {
+    static std::uint64_t n = 0;
+    if (++n % 4096 == 0)
+        std::fprintf(stderr, "[hw] GL cache: %llu calls skipped, %llu passed to GL\n", static_cast<unsigned long long>(g.skipped), static_cast<unsigned long long>(g.passed));
+}
+inline bool skip(bool same) {
+    if (same) ++g.skipped;
+    else ++g.passed;
+    return same;
+}
+inline void active_texture(GLenum u) {
+    if (on() && skip(g.unit == u)) return;
+    g.unit = u;
+    glActiveTexture(u);
+}
+inline void bind_texture(GLenum target, GLuint t) {
+    const GLuint idx = g.unit == 0xFFFFFFFFu ? 0u : g.unit - GL_TEXTURE0;
+    if (on() && target == GL_TEXTURE_2D && idx < 8) {
+        if (skip(g.tex[idx] == t && g.unit != 0xFFFFFFFFu)) return;
+        g.tex[idx] = t;
+    }
+    glBindTexture(target, t);
+}
+inline void delete_textures(GLsizei n, const GLuint *ids) {
+    for (GLsizei i = 0; i < n; ++i) {
+        for (GLuint &b : g.tex)
+            if (b == ids[i]) b = ~0u;
+        if (ids[i] < g.tp.size()) g.tp[ids[i]] = 0;
+    }
+    glDeleteTextures(n, ids);
+}
+inline void forget_texture_params() {
+    // glTexImage2D may rebuild the texture object: forget what was set on the bound texture.
+    const GLuint idx = g.unit == 0xFFFFFFFFu ? 0u : g.unit - GL_TEXTURE0;
+    if (idx < 8 && g.tex[idx] != ~0u && g.tex[idx] < g.tp.size()) g.tp[g.tex[idx]] = 0;
+}
+inline void use_program(GLuint p) {
+    if (on() && skip(g.prog == p)) return;
+    g.prog = p;
+    glUseProgram(p);
+}
+inline void bind_framebuffer(GLenum target, GLuint f) {
+    if (on()) report();
+    if (g.fbo != f) forget_draw_state();
+    g.fbo = f;
+    glBindFramebuffer(target, f);
+}
+inline void enable_cap(GLenum cap, bool en) {
+    int *slot = cap == GL_SCISSOR_TEST ? &g.scissor : cap == GL_DEPTH_TEST ? &g.depth_test : cap == GL_BLEND ? &g.blend : nullptr;
+    if (on() && slot) {
+        if (skip(*slot == (en ? 1 : 0))) return;
+        *slot = en ? 1 : 0;
+    }
+    if (en) glEnable(cap);
+    else glDisable(cap);
+}
+inline void color_mask(GLboolean r, GLboolean g_, GLboolean b, GLboolean a) {
+    const int m = (r ? 1 : 0) | (g_ ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
+    if (on() && skip(g.mask == m)) return;
+    g.mask = m;
+    glColorMask(r, g_, b, a);
+}
+inline void depth_mask(GLboolean m) {
+    if (on() && skip(g.depth_mask == (m ? 1 : 0))) return;
+    g.depth_mask = m ? 1 : 0;
+    glDepthMask(m);
+}
+inline void depth_func(GLenum f) {
+    if (on() && skip(g.depth_func == f)) return;
+    g.depth_func = f;
+    glDepthFunc(f);
+}
+inline void blend_equation(GLenum e, GLenum a) {
+    // Only the (eq, GL_FUNC_ADD) form is used; remember eq and let any other alpha equation through.
+    if (on() && a == GL_FUNC_ADD && skip(g.eq == e)) return;
+    g.eq = a == GL_FUNC_ADD ? e : 0;
+    glBlendEquationSeparate(e, a);
+}
+inline void blend_func(GLenum s, GLenum d, GLenum sa, GLenum da) {
+    if (on() && sa == GL_ONE && da == GL_ZERO && skip(g.src == s && g.dst == d)) return;
+    g.src = sa == GL_ONE && da == GL_ZERO ? s : 0;
+    g.dst = sa == GL_ONE && da == GL_ZERO ? d : 0;
+    glBlendFuncSeparate(s, d, sa, da);
+}
+inline void blend_func2(GLenum s, GLenum d) {
+    g.src = g.dst = 0;  // glBlendFunc sets alpha factors too: not the (x, y, ONE, ZERO) form
+    glBlendFunc(s, d);
+}
+inline void blend_equation1(GLenum e) {
+    g.eq = 0;
+    glBlendEquation(e);
+}
+inline void tex_param(GLenum filter, GLenum ws, GLenum wt) {
+    const GLuint idx = g.unit == 0xFFFFFFFFu ? 0u : g.unit - GL_TEXTURE0;
+    const GLuint id = idx < 8 ? g.tex[idx] : ~0u;
+    if (on() && id != ~0u && id < 65536) {
+        if (g.tp.size() <= id) g.tp.resize(std::max<std::size_t>(id + 1, g.tp.size() * 2), 0);
+        const std::uint64_t key = (1ull << 63) | (static_cast<std::uint64_t>(filter) & 0xFFFF) | ((static_cast<std::uint64_t>(ws) & 0xFFFF) << 16) | ((static_cast<std::uint64_t>(wt) & 0xFFFF) << 32);
+        if (skip(g.tp[id] == key)) return;
+        g.tp[id] = key;
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ws);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wt);
+}
+}  // namespace glcache
+
+// From here on every GL call of this file goes through the shadow state above.
+#define glActiveTexture(u) glcache::active_texture(u)
+#define glBindTexture(t, x) glcache::bind_texture(t, x)
+#define glDeleteTextures(n, p) glcache::delete_textures(n, p)
+#define glUseProgram(p) glcache::use_program(p)
+#define glBindFramebuffer(t, f) glcache::bind_framebuffer(t, f)
+#define glEnable(c) glcache::enable_cap(c, true)
+#define glDisable(c) glcache::enable_cap(c, false)
+#define glColorMask(r, g, b, a) glcache::color_mask(r, g, b, a)
+#define glDepthMask(m) glcache::depth_mask(m)
+#define glDepthFunc(f) glcache::depth_func(f)
+#define glBlendEquationSeparate(e, a) glcache::blend_equation(e, a)
+#define glBlendFuncSeparate(s, d, sa, da) glcache::blend_func(s, d, sa, da)
+#define glBlendFunc(s, d) glcache::blend_func2(s, d)
+#define glBlendEquation(e) glcache::blend_equation1(e)
+#define glTexImage2D(...) (glcache::forget_texture_params(), glTexImage2D(__VA_ARGS__))
+
+
 namespace ps2::gs::hw {
 
 namespace {
@@ -1776,12 +1931,7 @@ bool ensure() {
     return true;
 }
 
-void texture_params(GLenum filter, GLenum wrap_s, GLenum wrap_t) {
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_s);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_t);
-}
+void texture_params(GLenum filter, GLenum wrap_s, GLenum wrap_t) { glcache::tex_param(filter, wrap_s, wrap_t); }
 
 // ---------------------------------------------------------------- targets
 
