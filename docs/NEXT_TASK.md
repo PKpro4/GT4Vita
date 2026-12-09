@@ -16,7 +16,7 @@ Start the native renderer now, in small steps that can each be checked on the Vi
 3. **Only implement GS features that a race really uses.** Count them first (T2), implement only those, and
    fall back to the old path for everything else (clipped chunks, odd states).
 4. One change per test build. Never commit game data, dumps (`race.ram`, `race.spr`), ISOs or generated code.
-5. Ask me to run the Vita and paste `log.txt` after each step; do not claim a speed-up from reasoning alone.
+5. Do not claim a speed-up from reasoning alone: a speed-up counts only when a Vita `log.txt` or a PC measurement shows it.
 
 ## Steps (map to T1-T6 in NATIVE_RENDERER_DESIGN.md section 5)
 1. **T2 counters (1 day).** Per MSCAL operand per 30 s: chunks, vertices, chunks needing clip, culled triangles;
@@ -38,9 +38,19 @@ Start the native renderer now, in small steps that can each be checked on the Vi
    PaRappa 2, so an unrelated CLUT load does not re-decode or flush. Earlier "skip flushes" broke colours, so do not
    skip flushes; make them unnecessary.
 
-## First message to send me when you start
-State which of 1-6 (or Track B) you are doing, the exact files you will touch, how you will measure it, and the switch name.
-Then do step 1 only.
+## Working mode: autonomous and fast (owner's instruction)
+The owner does not want to approve each step. Do not ask for permission or confirmation: decide, build, measure,
+commit and push to main, then continue with the next step. Work as fast as possible:
+- Run steps and both tracks in parallel where they do not touch the same files (use subagents / worktrees).
+- Put several independent changes into ONE test build, each behind its own switch in options.txt, so a single Vita
+  run tests many things. Log each switch's effect separately so one bad change can be turned off without losing the rest.
+- Prefer measured, reversible changes. If a change breaks the picture (compare against the oracle path), turn its
+  switch off by default and move on; do not stop to ask.
+- Keep `docs/PROGRESS.md` current after every step and commit often, so work survives `--resume`.
+- Only stop and wait for the owner for what only they can do: running a build on the real Vita and pasting
+  `log.txt`. When you wait, say exactly which build/switches to test and which numbers to send back.
+Hard limits that stay even in autonomous mode: never commit game data, ISOs, dumps (`race.ram`, `race.spr`) or
+generated game code; do not delete the owner's files or rewrite git history; do not touch anything outside this repo.
 
 ## Track B (second track, after step 1): make the PS2 game code itself faster
 The design doc (4.4) says the EE side alone is ~125 ms a frame, so even a perfect renderer stops at ~8-12 fps.
