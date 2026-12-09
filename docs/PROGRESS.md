@@ -23,3 +23,36 @@ not count. So no renderer/game-code changes were made today. Not guessed on purp
 Track A step 1 (counters per MSCAL operand: chunks, vertices, clip chunks, culled triangles; model vs 2D
 draws; distinct GS states per frame) in the `[vu] VU1 programs` line (engine/runtime/src/system.cpp
 report_vu_time). Track B step 1 (rank hot EE functions over a race with the existing sampler).
+
+## Track B (worker, 2026-12-09): hot EE functions, ranked
+Source: `[ee] game code by last guest PC` lines in the card logs (log_test47/48/50: races and menus), PCs mapped
+to the enclosing function with upstream gt4-decomp (`src/**/func_XXXXXXXX.*`, `config/symbol_addrs.txt`).
+Percent = best share of all emu-thread samples in one window (the window varies; no single function dominates).
+No game was run for this. "Waiting loop" = time spent waiting, nothing to speed up natively.
+
+| # | Function | Hot PC (%) | What | Decomp src | Native candidate |
+|---|---|---|---|---|---|
+| 1 | 0x563F30 (libstream) | 563F78 10.9 | spin/poll loop in libstream (cf. 0x563420 below) | yes (405 B src) | no: waiting loop |
+| 2 | 0x563420 (libstream) | 5634B0 10.1 | same family as 1 | yes | no: waiting loop |
+| 3 | 0x491FC0 | 491FC0 5.6 | engine, whole function hot on its entry PC | yes (1475 B) | yes, first look (see below) |
+| 4 | 0x4AB548 VIF1 handler | 4AB548 1.5 | interrupt handler, render-bound windows | yes | no: interrupt context |
+| 5 | 0x573898 (libstream) | 574A18 6.1 | stream/lock code | yes (3.5 KB) | maybe |
+| 6 | 0x573360 (libstream) | 573738/573470/5733E8 3.5/2.3/2.3 | same unit as 5 | yes (5 KB) | maybe |
+| 7 | 0x3E5FD8 RunwayData::checkHit | 3E6184 3.2 (+3E61D4 2.3, 3E6174, 3E6204) | ray vs course triangles | NO src | top race candidate, needs MIPS reading (T7) |
+| 8 | 0x5AD6C0 (syscall stubs) | 5AE068 3.0 | libstream locks | yes (asm blob) | no |
+| 9 | 0x563868 | 563890 4.9 | libstream | yes (244 B) | no: waiting loop |
+| 10 | 0x395760 (race) | 3957A8 1.9 | race code | yes (746 B) | yes |
+| 11 | 0x4ABA50 | 4ABA80 1.6 | network unit, per-frame bookkeeping | yes (1037 B) | yes |
+| 12 | 0x54FBB8 | 54FC3C 2.3 | libstream | yes (1089 B) | maybe |
+| 13 | 0x49A080 | 49A0E0 1.9 | engine/network unit | yes (444 B) | yes |
+| 14 | 0x327178 MSymbolMap::getSymbolName | 327198 2.3 | script symbol lookup | NO src | MIPS reading |
+| 15 | 0x2F6EC8 hFileIO::read | 2F6EC8 1.4 | file read | NO src | no (I/O) |
+| 16 | 0x492748 | 492AF0 1.1 | engine | yes (1915 B) | yes |
+| 17 | 0x576418 / 0x576640 | 576490, 57667C 0.9/1.6 | libstream | yes | maybe |
+| 18 | 0x5F1CA0 | 5F1CF0 1.0 | script engine lookups | yes (1058 B) | yes |
+| 19 | 0x34E9A0 | 34E9C8 1.4 | race | yes (433 B) | yes, small: best first conversion |
+| 20 | 0x455708 ModelSet2::_render | 455790/4559A0 0.5 | per-model packets, VU0 macro | NO src | key renderer function, Ghidra first |
+
+Reading: after removing waiting loops (1,2,4,8,9) the real work is spread flat: no function above ~6%, so Track B
+alone gives single-digit percent per function. Best order: 0x34E9A0 (433 B), 0x395760, 0x49A080, 0x491FC0, then
+the no-source ones (checkHit, getSymbolName) via Ghidra.
