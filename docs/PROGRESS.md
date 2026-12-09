@@ -219,3 +219,19 @@ reads, -O3 on the hot files, shorter late frames); big wins still need the nativ
 - `PS2_SPEED_DEBUG=1`: `[speed2]` lines every 30 s (disc chunk hits/loads/direct reads; ring waits ended in spin vs slept).
 - Already present, no change: clocks 444/222/222/166, core affinity (render core 0, emu 1, VU 2), GL state cache, VBO-less client arrays (vitaGL copies either way).
 - Skipped (needs a run): thread priorities (Vita priority encoding uncertain), GPU waits before uploads (EPOCH_WAIT is Worker S's), uniform cache (about 0.3% by call count), NEON texture row decode (gather from swizzle table, no NEON gain).
+## Worker S (stripes, test 66 log + screenshots)
+- Test 66 race: 2.4 fps, picture fine except vertical stripes bottom-left (HUD strip; a 640x57 4-bit texture, tbp 7679, is re-decoded ~4x/s). EPOCH_WAIT and render scale were OFF, so the stripes are not from them.
+- Log: STATE_CACHE 0 mismatches, VU natives 0 differed, `PS2_RENDERER=native` 0 batches / 0 dropped (did nothing), NATIVE_BATCH 0 kicks (never engaged).
+- Code review found no certain bug in CLUT_CACHE / CLUT_SAME / GL_CACHE / Setup cache; they stay the suspects (CLUT_CACHE and CLUT_SAME first: new palette logic, stripes look like wrong palette lookups).
+- Added `PS2_GS_DEBUG=1` ([gsdbg] lines every 30 s): GL_CACHE (skipped/passed, forced forgets, sampled compare with real GL state), CLUT_CACHE (spared/declined, palette copy vs batch hash), STATE_CACHE (CLUT memo + Setup cache hits/misses/diffs), CLUT_SAME (loads/same), texture 'unchanged' verdicts re-decoded (STALE lines). Read these first in the next log.
+- `docs/options_test67.txt` = test 66 minus CLUT_CACHE, CLUT_SAME, RENDERER=native, NATIVE_BATCH, STATIC_MODELS, plus GS_DEBUG.
+- Bigger finding (not stripes): 'GPU waits before download reads' 215 waits = 18.2 s of 30 s in one race window. That wait is the real speed killer, not VU1.
+
+## Worker V (VU thread cost) - nothing run, compile-checked only
+Test 66 race log: VU1 14.9 s in 408,746 calls per window; 27A8 94 us, 10A8 114 us, 1C78 79 us, 2978 29 us (39k calls), 2908 24 us (43k calls).
+Per program call the profile did 4 clock reads (0.7 us each on the Vita) + 3 mutex locks + a hash-map insert, and every XGKICK/VIF1 section did 2 more clock reads + a mutex.
+- Lock-free VU profile (always on, output identical): parts and per-entry counters are atomic arrays, no mutex/map in the hot path (system.cpp `vu_charge`, `vu_note_program`); the program's own time now reuses the VuDoing clock reads (2 reads per call instead of 4).
+- `PS2_VU_TIMING_EVERY=N` (default 1; all_on: 4): only every Nth call is timed and charged; calls are all counted; times scaled by N. Diagnostic only.
+- `PS2_VU_CHECK_THROTTLE=1` (default on): after 4096 clean checks the every-64th-call check of the hand-written programs (two program runs + three 16 KB copies) runs 16x less often.
+- `PS2_VU_DEBUG=1`: `[vu-debug]` lines per change every 30 s (registry `vu::register_debug`, other workers can add theirs).
+- Not done (blind): skipping/merging repeated 27A8 chunks (40% of chunks had inputs seen before) needs a replay cache of kicks + live-out registers; not safe to write without a run. 10A8 vs translated speed is checked by the PC harness bench (see below if recorded).

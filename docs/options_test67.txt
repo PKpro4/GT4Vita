@@ -1,0 +1,14 @@
+# test 67: safest set expected to be stripe-free. Removed vs test 66: CLUT_CACHE, CLUT_SAME (palette caches, prime stripe suspects),
+# PS2_RENDERER=native and NATIVE_BATCH (0 batches in test 66: no effect), STATIC_MODELS (counter only). GS_DEBUG says which cache lies if stripes remain.
+PS2_GS=hw
+PS2_MOVIE_SKIP_B=1
+PS2_VU_NATIVE=1
+PS2_FAST_GIF=1
+PS2_FAST_UNPACK=1
+PS2_FAST_IMAGE=1
+PS2_TRACKA_COUNTERS=1
+PS2_STATE_CACHE=1
+PS2_GL_CACHE=1
+PS2_TIMER_EVERY=8
+PS2_ADAPTIVE_VSYNC=1
+PS2_GS_DEBUG=1

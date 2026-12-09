@@ -36,3 +36,11 @@ PS2_SPEED_DEBUG=1
 PS2_DISC_CACHE=1
 # ring waits spin ~10-30 us before sleeping 100 us (0 = off)
 PS2_RING_SPIN=400
+# Worker S: per-cache-switch counters and sampled self-checks every 30 s ([gsdbg] lines)
+PS2_GS_DEBUG=1
+# Worker V (VU thread cost): PS2_VU_DEBUG logs a [vu-debug] line every 30 s per change (tried / taken / fell back / bit-exact mismatches)
+PS2_VU_DEBUG=1
+# program timing read on every 4th call only (diagnostic output only; the [vu] programs line is scaled back); 1 = every call as before
+PS2_VU_TIMING_EVERY=4
+# after 4096 clean bit-exact checks the 1-in-64 check runs 16x less often (0 = keep checking as often as before)
+PS2_VU_CHECK_THROTTLE=1
