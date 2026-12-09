@@ -631,7 +631,14 @@ std::uint64_t rs_key(const Target &t) { return t.bp | static_cast<std::uint64_t>
 int scale_for(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t w, std::uint32_t ah) {
     render_scale_read();
     if (g_rs.k >= 8 || psm != PSMCT32 || bw != 10 || w != 640) return 8;
-    if (std::find(g_rs.bps.begin(), g_rs.bps.end(), bp) == g_rs.bps.end()) return 8;
+    if (std::find(g_rs.bps.begin(), g_rs.bps.end(), bp) == g_rs.bps.end()) {
+        static std::vector<std::uint32_t> said;  // why "targets made 0": which 640-wide PSMCT32 bases were looked at and passed over
+        if (said.size() < 12 && std::find(said.begin(), said.end(), bp) == said.end()) {
+            said.push_back(bp);
+            std::fprintf(stderr, "[hw] render scale: target bp %u bw %u h %u is 640 wide PSMCT32 but its base is not in PS2_RENDER_SCALE_BP: stays 1.0\n", bp, bw, ah);
+        }
+        return 8;
+    }
     if (std::find(g_rs.refused.begin(), g_rs.refused.end(), bp | static_cast<std::uint64_t>(bw) << 16 | static_cast<std::uint64_t>(psm) << 24) != g_rs.refused.end()) {
         ++g_rs_stats.refused_made;
         return 8;
