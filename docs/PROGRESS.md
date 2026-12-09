@@ -56,3 +56,12 @@ No game was run for this. "Waiting loop" = time spent waiting, nothing to speed 
 Reading: after removing waiting loops (1,2,4,8,9) the real work is spread flat: no function above ~6%, so Track B
 alone gives single-digit percent per function. Best order: 0x34E9A0 (433 B), 0x395760, 0x49A080, 0x491FC0, then
 the no-source ones (checkHit, getSymbolName) via Ghidra.
+
+### Track B step 2 (compile check only, nothing run)
+- 0x491FC0 converted with `native/tools/biasptr.py` and compiled for ARM: OK (only shim warnings). But it is a thin
+  wrapper (font-manager state, 3 calls, a few float ops), so even the whole 5.6% hot sample is mostly the sampler
+  landing on its entry; native gain expected ~0. Hook stays OFF, not added to natives.txt.
+- 0x34E9A0 is a 3-call wrapper too: no own work.
+- Honest result: the hot list has no cheap big native win. Waiting loops (libstream 0x563xxx, ~25% of samples in
+  some windows) are the largest block and cannot be made faster natively; the render-thread wait (63-68% of the emu
+  thread in test50) is Track A's job. Candidates and next picks: `native/arm-compile/hot/natives_candidates.txt`.

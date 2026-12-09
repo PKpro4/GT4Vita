@@ -1,0 +1,9 @@
+# Track B candidate list (NOT the engine natives.txt: adding here triggers no retranslation).
+# addr    status
+00491FC0 converted by biasptr.py, compiles (arm-vita-eabi-g++ -O2); thin wrapper (3 calls + float math), low gain; hook OFF
+0034E9A0 not converted; 3-call wrapper, no own work, no gain unless callees (343490, 359568, 350868) are native
+00395760 next to convert (race, 746 B src)
+0049A080 next to convert (444 B src)
+004ABA50 next to convert (1037 B src)
+003E5FD8 checkHit: no decomp source, needs Ghidra/MIPS reading first
+00455708 ModelSet2::_render: no source, VU0 macro code
