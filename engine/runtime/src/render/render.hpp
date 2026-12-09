@@ -41,12 +41,13 @@ void report();
 // Pure helpers, exposed so native/tools/render_check can test them on the PC without any game:
 struct BatchHeader {
     std::uint32_t nloop, type;  // vertices, GS primitive type (3 triangles, 4 strip)
+    std::uint32_t xyzf, pad;    // 1: the chunk kicks XYZF2 (REGS 0x412, the real GT4 shape), 0: XYZ2 (0x512)
     std::uint64_t prim;         // the PRIM register value of the tag
 };
 // A canonical GIF packet (1 + 3 * nloop qwords) rebuilt from a batch's vertices: what the old path would walk.
 // `out` needs 16 * (1 + 3 * nloop) bytes.
 struct VertexView {
-    std::uint32_t x, y, z;
+    std::uint32_t x, y, z, f;  // z is the 24 bit depth for XYZF2 batches, f the fog byte
     std::uint32_t rgba[4];
     float s, t, q;
 };

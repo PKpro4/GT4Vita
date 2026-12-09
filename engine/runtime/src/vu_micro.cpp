@@ -12,6 +12,7 @@
 
 #include "ps2/state.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -483,6 +484,9 @@ void note_entry_call(std::uint32_t pc) {
     if (tracka_counters()) g_entry_count[g_cur_entry].calls.fetch_add(1, std::memory_order_relaxed);
 }
 
+// PS2_VU_MEMO recording: the buffers a program kicks (VU1 thread only)
+std::vector<std::vector<std::uint8_t>> *g_kick_record = nullptr;
+
 void xgkick(Unit &u, std::uint32_t address) {
     if (g_reference_dry) return;
     std::uint8_t buffer[16 * 1024 + 16];
@@ -511,6 +515,7 @@ void xgkick(Unit &u, std::uint32_t address) {
         e.tags.fetch_add(ntags, std::memory_order_relaxed);
         e.qwords.fetch_add(count, std::memory_order_relaxed);
     }
+    if (g_kick_record) g_kick_record->emplace_back(buffer, buffer + static_cast<std::size_t>(count) * 16);
     const VuDoing doing("XGKICK packets (VU1 to GS)");
     gif::transfer(1, buffer, count);
 }
@@ -862,6 +867,34 @@ void print_native_stats() {
         std::fprintf(stderr, "[vu] hand-written %s: %s\n", s.name, line.c_str());
     }
 }
+// PS2_VU_DEBUG=1: every 30 s one [vu-debug] line per change: what it tried, took, fell back on (with reasons) and how many
+// bit-exact checks differed. Counters are registered by the code that owns the change.
+void (*debug_refresh)() = nullptr;
+bool debug_on() {
+    static const bool on = [] {
+        const char *v = std::getenv("PS2_VU_DEBUG");
+        return v && v[0] && v[0] != '0';
+    }();
+    return on;
+}
+std::vector<NativeStats> &debug_stats() {
+    static std::vector<NativeStats> v;
+    return v;
+}
+void register_debug(const char *name, const char *const *labels, const std::uint64_t *values, int count) { debug_stats().push_back({name, labels, values, count}); }
+void print_debug() {
+    if (!debug_on()) return;
+    if (debug_refresh) debug_refresh();
+    for (const NativeStats &s : debug_stats()) {
+        std::string line;
+        char part[96];
+        for (int i = 0; i < s.count; ++i) {
+            std::snprintf(part, sizeof part, "%s%s %llu", i ? ", " : "", s.labels[i], static_cast<unsigned long long>(s.values[i]));
+            line += part;
+        }
+        std::fprintf(stderr, "[vu-debug] %s: %s\n", s.name, line.c_str());
+    }
+}
 void print_entry_counters() {
     if (!tracka_counters()) return;
     static std::uint64_t last[2048][4] = {};
@@ -880,7 +913,33 @@ void print_entry_counters() {
     std::fprintf(stderr, "[tracka] per MSCAL entry since last: %s\n", line.empty() ? "nothing" : line.c_str());
 }
 bool g_kick_dry = false;  // a checked run: kicks are logged, not sent
+// Per-call overhead switches (VU1 thread only):
+//  PS2_VU_TIMING_EVERY=N (default 1 = every call timed as before): only every Nth program call reads the clock and charges the
+//    profile; the other calls are only counted, and the timed ones are scaled by N. Diagnostic output only; the game is unaffected.
+//  PS2_VU_CHECK_THROTTLE=0/1 (default 1): after 4096 bit-exact checks with 0 differences the every-64th-call check of the hand-written
+//    programs runs 16 times less often (a check runs the hand-written and the translated program and copies VU1 memory three times).
+//  PS2_VU_NATIVE_CHECK=N keeps its meaning (0 = never check).
 std::atomic<std::uint64_t> g_native_calls{0}, g_native_checks{0}, g_native_mismatches{0};
+std::uint64_t g_timing_every = 1, g_timing_n = 0;
+bool g_check_throttle = true;
+std::uint64_t g_dbg_calls = 0, g_dbg_timed = 0, g_dbg_checks_run = 0, g_dbg_checks_skipped = 0, g_dbg_check_mismatch = 0;
+bool g_knobs_read = false;
+void read_knobs() {
+    g_knobs_read = true;
+    if (const char *v = std::getenv("PS2_VU_TIMING_EVERY")) g_timing_every = std::max<std::uint64_t>(1, std::strtoull(v, nullptr, 10));
+    if (const char *v = std::getenv("PS2_VU_CHECK_THROTTLE")) g_check_throttle = v[0] != '0';
+    static const char *const timing_labels[] = {"program calls", "timed calls", "sampling every"};
+    static std::uint64_t timing_values[3];
+    static const char *const check_labels[] = {"checks run", "checks skipped by throttle", "mismatches"};
+    static std::uint64_t check_values[3];
+    // The registry keeps pointers: refresh these arrays from the live counters just before each print (see print_debug_refresh).
+    register_debug("PS2_VU_TIMING_EVERY (sampled program timing)", timing_labels, timing_values, 3);
+    register_debug("PS2_VU_CHECK_THROTTLE (fewer bit-exact checks)", check_labels, check_values, 3);
+    debug_refresh = [] {
+        timing_values[0] = g_dbg_calls, timing_values[1] = g_dbg_timed, timing_values[2] = g_timing_every;
+        check_values[0] = g_dbg_checks_run, check_values[1] = g_dbg_checks_skipped, check_values[2] = g_native_mismatches.load();
+    };
+}
 
 void kick(int unit, std::uint32_t address) {
     if (g_kick_log && unit == 1) g_kick_log->push_back(address);
@@ -958,6 +1017,10 @@ void check_native(ProgramFn reference, ProgramFn native) {
     if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
 }
 
+namespace {
+void memo_report_impl();
+}
+void memo_report() { memo_report_impl(); }
 std::uint64_t native_calls() { return g_native_calls.load(std::memory_order_relaxed); }
 std::uint64_t native_checks() { return g_native_checks.load(std::memory_order_relaxed); }
 std::uint64_t native_mismatches() { return g_native_mismatches.load(std::memory_order_relaxed); }
@@ -1073,6 +1136,175 @@ void interpret(int unit, std::uint32_t pc) {
     g_chaining = false;
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// PS2_VU_MEMO (default off, risky: renderer rewrite "skip VU1 work for cached chunks"). A compiled VU1 program is a pure function
+// of (VU1 registers, VU1 data memory, TOP/ITOP, program entry): its outputs are the registers and memory it leaves, the buffers it
+// kicks to the GS and an optional chained entry. The first call with a given input is run for real and recorded (inputs hashed with
+// two independent 64 bit hashes); a later call with the same input applies the recorded outputs and replays the kicks in order
+// instead of running the program. Every 32nd hit is run for real anyway and compared (registers, memory, kick bytes, chained
+// entry); a difference is counted, the entry dropped, and after 3 differences the whole cache switches itself off.
+struct MemoEntry {
+    std::uint64_t h2 = 0;
+    std::uint32_t pc = 0;
+    Vu0Regs after{};
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> mem;  // changed ranges of the data memory
+    std::vector<std::vector<std::uint8_t>> kicks;
+    std::int64_t chained = -1;
+    std::uint32_t us = 0;  // what running the program cost when it was recorded
+    std::size_t bytes = 0;
+};
+struct MemoStats {
+    std::uint64_t calls = 0, hits = 0, records = 0, checks = 0, mismatches = 0, skipped_big = 0, flushes = 0, saved_us = 0, hash_us = 0, replay_us = 0;
+};
+std::unordered_map<std::uint64_t, MemoEntry> g_memo;
+std::size_t g_memo_bytes = 0;
+MemoStats g_memo_stats;
+bool g_memo_dead = false;
+
+bool memo_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_VU_MEMO");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[vu] PS2_VU_MEMO %s (programs with an input seen before are replayed from a recording instead of run)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on && !g_memo_dead;
+}
+
+void memo_hash(std::uint32_t pc, std::uint64_t &h1, std::uint64_t &h2) {
+    std::uint64_t a = 0x9E3779B97F4A7C15ull ^ pc, b = 0xC2B2AE3D27D4EB4Full + (static_cast<std::uint64_t>(g_generation[1]) << 20) + g_top[1] * 977u + g_itop[1];
+    auto mix = [&](const std::uint8_t *p, std::size_t n) {
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            std::uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            a = (a ^ w) * 0x100000001B3ull;
+            a ^= a >> 29;
+            b = (b + w) * 0xFF51AFD7ED558CCDull;
+            b ^= b >> 32;
+        }
+        for (; i < n; ++i) a = (a ^ p[i]) * 0x100000001B3ull, b = (b + p[i]) * 0xFF51AFD7ED558CCDull;
+    };
+    mix(reinterpret_cast<const std::uint8_t *>(&g_vu1), sizeof g_vu1);
+    mix(g_vu1_mem, sizeof g_vu1_mem);
+    h1 = a;
+    h2 = b;
+}
+
+// Runs the program for real while recording what it does; fills `e`.
+void memo_run_recorded(ProgramFn fn, std::uint32_t pc, MemoEntry &e, std::uint8_t *before_mem) {
+    std::memcpy(before_mem, g_vu1_mem, sizeof g_vu1_mem);
+    std::vector<std::vector<std::uint8_t>> kicks;
+    g_kick_record = &kicks;
+    g_chained = -1;
+    const std::uint64_t t0 = platform::clock_us();
+    fn(g_vu1, g_vu1_mem);
+    e.us = static_cast<std::uint32_t>(platform::clock_us() - t0);
+    g_kick_record = nullptr;
+    e.pc = pc;
+    e.after = g_vu1;
+    e.kicks = std::move(kicks);
+    e.chained = g_chained;
+    e.mem.clear();
+    e.bytes = sizeof e.after;
+    std::size_t i = 0;
+    while (i < sizeof g_vu1_mem) {
+        if (before_mem[i] == g_vu1_mem[i]) { ++i; continue; }
+        std::size_t j = i, last = i;
+        while (j < sizeof g_vu1_mem && j - last < 16) {
+            if (before_mem[j] != g_vu1_mem[j]) last = j;
+            ++j;
+        }
+        e.mem.emplace_back(static_cast<std::uint32_t>(i), std::vector<std::uint8_t>(g_vu1_mem + i, g_vu1_mem + last + 1));
+        e.bytes += last + 1 - i + 24;
+        i = last + 1;
+    }
+    for (const auto &k : e.kicks) e.bytes += k.size() + 24;
+}
+
+bool memo_same(const MemoEntry &a, const MemoEntry &b) {
+    return std::memcmp(&a.after, &b.after, sizeof a.after) == 0 && a.chained == b.chained && a.kicks == b.kicks && a.mem == b.mem;
+}
+
+void memo_apply(const MemoEntry &e) {
+    g_vu1 = e.after;
+    for (const auto &r : e.mem) std::memcpy(g_vu1_mem + r.first, r.second.data(), r.second.size());
+    g_chained = e.chained;
+    for (const auto &k : e.kicks) {
+        const std::uint32_t qwc = static_cast<std::uint32_t>(k.size() / 16);
+        const VuDoing doing("XGKICK packets (VU1 to GS)");
+        gif::transfer(1, k.data(), qwc);
+    }
+}
+
+// True when the program was handled (run or replayed); false: the caller runs it as before (cache off).
+bool memo_call(ProgramFn fn, std::uint32_t pc) {
+    if (!memo_on()) return false;
+    static std::uint8_t before_mem[16384];
+    MemoStats &st = g_memo_stats;
+    ++st.calls;
+    const std::uint64_t th = platform::clock_us();
+    std::uint64_t h1, h2;
+    memo_hash(pc, h1, h2);
+    st.hash_us += platform::clock_us() - th;
+    const auto it = g_memo.find(h1);
+    if (it != g_memo.end() && it->second.h2 == h2 && it->second.pc == pc) {
+        ++st.hits;
+        if (st.hits % 32 == 0) {  // check: run it for real and compare with the recording
+            ++st.checks;
+            MemoEntry fresh;
+            memo_run_recorded(fn, pc, fresh, before_mem);
+            if (!memo_same(fresh, it->second)) {
+                ++st.mismatches;
+                if (st.mismatches <= 10)
+                    std::fprintf(stderr, "[vu-memo] MISMATCH at entry %04X: recording differs from a real run (regs %d, chained %d, kicks %d, mem %d)\n", pc & 16383u,
+                                 std::memcmp(&fresh.after, &it->second.after, sizeof fresh.after) != 0, fresh.chained != it->second.chained, fresh.kicks != it->second.kicks, fresh.mem != it->second.mem);
+                g_memo_bytes -= it->second.bytes;
+                g_memo.erase(it);
+                if (st.mismatches >= 3) {
+                    g_memo_dead = true;
+                    std::fprintf(stderr, "[vu-memo] 3 mismatches: PS2_VU_MEMO switched itself off\n");
+                }
+            }
+            return true;  // the real run (with its kicks) already happened
+        }
+        const std::uint64_t tr = platform::clock_us();
+        memo_apply(it->second);
+        st.replay_us += platform::clock_us() - tr;
+        st.saved_us += it->second.us;
+        return true;
+    }
+    // miss: run for real and record
+    MemoEntry e;
+    e.h2 = h2;
+    memo_run_recorded(fn, pc, e, before_mem);
+    if (e.chained >= 0 || e.bytes > 96 * 1024) {  // chained entries are not recorded (the chain loop decides), neither are huge ones
+        ++st.skipped_big;
+        return true;
+    }
+    if (g_memo_bytes + e.bytes > 12u * 1024 * 1024 || g_memo.size() > 4096) {
+        g_memo.clear();
+        g_memo_bytes = 0;
+        ++st.flushes;
+    }
+    g_memo_bytes += e.bytes;
+    g_memo[h1] = std::move(e);
+    ++st.records;
+    return true;
+}
+
+void memo_report_impl() {
+    const MemoStats &st = g_memo_stats;
+    if (!st.calls) return;
+    std::fprintf(stderr,
+                 "[vu-memo] calls %llu, hits %llu (%.1f%%), recorded %llu, not recorded (chained/huge) %llu, checks %llu, MISMATCHES %llu, cache flushes %llu, cache %.1f MB / %zu entries; "
+                 "hashing cost %.0f ms, replay cost %.0f ms, program time saved %.0f ms%s\n",
+                 static_cast<unsigned long long>(st.calls), static_cast<unsigned long long>(st.hits), 100.0 * static_cast<double>(st.hits) / static_cast<double>(st.calls),
+                 static_cast<unsigned long long>(st.records), static_cast<unsigned long long>(st.skipped_big), static_cast<unsigned long long>(st.checks),
+                 static_cast<unsigned long long>(st.mismatches), static_cast<unsigned long long>(st.flushes), static_cast<double>(g_memo_bytes) / 1048576.0, g_memo.size(),
+                 static_cast<double>(st.hash_us) / 1e3, static_cast<double>(st.replay_us) / 1e3, static_cast<double>(st.saved_us) / 1e3, g_memo_dead ? " (SWITCHED OFF)" : "");
+}
+
 void run_entry(int unit, std::uint32_t pc) {
     // Compiled programs are the default; retain an interpreter override for
     // differential checks and diagnosing newly recorded programs.
@@ -1137,20 +1369,45 @@ void run_entry(int unit, std::uint32_t pc) {
                 return;
             }
             note_entry_call(pc);
-            const std::uint64_t t0 = platform::clock_us(), w0 = vu_waited_us();
+            if (!g_knobs_read) read_knobs();
             const ProgramFn reference = g_entries[(pc & 16383u) >> 3].reference;
-            {
-                const VuDoing doing(reference ? "VU1 microcode, hand-written" : "VU1 microcode");
-                static const std::uint64_t check_every = [] {
-                    const char *v = std::getenv("PS2_VU_NATIVE_CHECK");
-                    return v ? std::strtoull(v, nullptr, 10) : 64ull;
-                }();
+            static const std::uint64_t check_every = [] {
+                const char *v = std::getenv("PS2_VU_NATIVE_CHECK");
+                return v ? std::strtoull(v, nullptr, 10) : 64ull;
+            }();
+            const auto body = [&] {
                 if (reference) g_native_calls.fetch_add(1, std::memory_order_relaxed);
-                if (reference && check_every && g_native_calls.load(std::memory_order_relaxed) % check_every == 0) check_native(reference, fn);
+                bool check = false;
+                if (reference && check_every) {
+                    const std::uint64_t every = g_check_throttle && g_native_checks.load(std::memory_order_relaxed) > 4096 && !g_native_mismatches.load(std::memory_order_relaxed) ? check_every * 16 : check_every;
+                    check = g_native_calls.load(std::memory_order_relaxed) % every == 0;
+                    if (!check && g_native_calls.load(std::memory_order_relaxed) % check_every == 0) ++g_dbg_checks_skipped;
+                }
+                if (check) ++g_dbg_checks_run, check_native(reference, fn);
                 else if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
+                else if (memo_call(fn, pc)) {
+                }
                 else fn(g_vu1, g_vu1_mem);
+            };
+            const char *const doing_name = reference ? "VU1 microcode, hand-written" : "VU1 microcode";
+            ++g_dbg_calls;
+            if (g_timing_every == 1 || ++g_timing_n % g_timing_every == 0) {
+                ++g_dbg_timed;
+                const std::uint64_t w0 = vu_waited_us();
+                std::uint64_t t0;
+                {
+                    const VuDoing doing(doing_name);
+                    t0 = vu_last_us();
+                    body();
+                }
+                vu_note_program(pc, false, (vu_last_us() - t0 - (vu_waited_us() - w0)) * g_timing_every);
+            } else {
+                const char *const was = g_vu_doing.load(std::memory_order_relaxed);
+                g_vu_doing.store(doing_name, std::memory_order_relaxed);
+                body();
+                g_vu_doing.store(was, std::memory_order_relaxed);
+                vu_note_program(pc, false, 0);
             }
-            vu_note_program(pc, false, platform::clock_us() - t0 - (vu_waited_us() - w0));
             return;
         }
     }
@@ -1173,12 +1430,14 @@ void run_entry(int unit, std::uint32_t pc) {
     }
     if (unit == 1) {
         note_entry_call(pc);
-        const std::uint64_t t0 = platform::clock_us(), w0 = vu_waited_us();
+        const std::uint64_t w0 = vu_waited_us();
+        std::uint64_t t0;
         {
             const VuDoing doing("VU1 microcode, interpreted");
+            t0 = vu_last_us();
             run_fast(unit, pc);
         }
-        vu_note_program(pc, true, platform::clock_us() - t0 - (vu_waited_us() - w0));
+        vu_note_program(pc, true, vu_last_us() - t0 - (vu_waited_us() - w0));
         return;
     }
     run_fast(unit, pc);

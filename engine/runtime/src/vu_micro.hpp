@@ -31,10 +31,15 @@ void register_native_program(std::uint64_t key, void (*fn)(Vu0Regs &, std::uint8
 // Per-program counters (chunks, vertices, clip-path hits ...), printed in the "[vu] hand-written" line.
 void register_native_stats(const char *name, const char *const *labels, const std::uint64_t *values, int count);
 void print_native_stats();
+// PS2_VU_DEBUG=1: a [vu-debug] line per change every 30 s (tried / taken / fell back by reason / bit-exact mismatches).
+void register_debug(const char *name, const char *const *labels, const std::uint64_t *values, int count);
+void print_debug();
+bool debug_on();
 // PS2_TRACKA_COUNTERS=1: per MSCAL entry calls / XGKICKs / GIF tags / qwords since the last line.
 void print_entry_counters();
 // Defined by the game (games/<game>/vu1_natives.cpp, linked into the executable); the runtime has an empty weak one.
 void register_native_programs();
+void memo_report();  // PS2_VU_MEMO: one [vu-memo] line
 std::uint64_t native_calls();
 std::uint64_t native_checks();
 std::uint64_t native_mismatches();

@@ -47,6 +47,7 @@ extern State g_state;
 extern std::uint32_t g_setup_generation;
 // Bumped before every change of g_state.clut by the CPU path (load_clut, state restore, hw materialize).
 extern std::uint32_t g_clut_stamp;
+extern std::uint64_t g_clut_same_loads, g_clut_same_same;
 std::uint8_t *memory();
 
 void init();
@@ -60,7 +61,8 @@ bool native_strips(const Vertex *v, const int *lens, int n);
 bool native_packet(const std::uint8_t *data, std::uint32_t qwc);
 // PS2_RENDERER=native, render thread: the vertices of one VU1 chunk packet (PRE tag, prim = its PRIM bits, f/u/v still 0)
 // are drawn as strips. False: nothing drawn, the caller walks the same packet down the GIF path.
-bool native_vertices(Vertex *verts, std::uint32_t nloop, std::uint64_t prim);
+extern int native_why;  // see native_strips
+bool native_vertices(Vertex *verts, std::uint32_t nloop, std::uint64_t prim, bool xyzf = false);
 void signal(std::uint32_t reg, std::uint64_t value);
 void note_transfer(std::uint32_t reg, std::uint64_t value);
 void write_packed(std::uint32_t reg, const Reg128 &q);

@@ -44,3 +44,8 @@ PS2_VU_DEBUG=1
 PS2_VU_TIMING_EVERY=4
 # after 4096 clean bit-exact checks the 1-in-64 check runs 16x less often (0 = keep checking as often as before)
 PS2_VU_CHECK_THROTTLE=1
+# Worker R: debug lines every 30 s ([render-debug] reasons + oracle compare, [vu-memo] hits/mismatches)
+PS2_RENDER_DEBUG=1
+# the native batch paths now accept the REAL chunk shape (ST/RGBAQ/XYZF2, REGS 0x412); before this, nothing matched (0x512 was assumed)
+# risky: VU1 programs with an input seen before are replayed from a recording (every 32nd hit re-run and compared; self-disables after 3 mismatches)
+PS2_VU_MEMO=1

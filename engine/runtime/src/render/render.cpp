@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace ps2::render {
 
@@ -30,6 +31,18 @@ struct Counters {
     std::atomic<std::uint64_t> prim_tme{0}, prim_fge{0}, prim_abe{0}, prim_aa1{0}, prim_fst{0}, prim_ctxt{0}, prim_tris{0}, prim_strips{0};
 };
 Counters g_c;
+
+// PS2_RENDER_DEBUG=1: why the native path was not taken, and a sampled compare against the oracle shape
+enum Why { kWhyPath, kWhyShort, kWhyRegs, kWhyNoPre, kWhyNloop, kWhyType, kWhyAdc, kWhyBatchOff, kWhyBusy, kWhyCpuDraw, kWhyDrawRefused, kWhyBadSize, kWhyCount };
+const char *const kWhyName[kWhyCount] = {"not path 1", "packet too short", "register list is not ST/RGBAQ/XYZ(F)2", "no PRE in tag", "NLOOP out of range", "primitive is not triangles/strip",
+                                       "ADC vertex", "batch switch off", "half-built primitive in the GS queue", "draw goes to the CPU rasteriser", "hw::draw_strips refused", "bad batch size"};
+std::atomic<std::uint64_t> g_why[kWhyCount];
+std::atomic<std::uint64_t> g_cmp_done{0}, g_cmp_bad{0}, g_cmp_qwords_bad{0}, g_tried{0}, g_ok{0};
+bool debug() {
+    static const bool on = [] { const char *e = std::getenv("PS2_RENDER_DEBUG"); return e && *e && *e != '0'; }();
+    return on;
+}
+void why(Why w) { if (debug()) g_why[w].fetch_add(1, std::memory_order_relaxed); }
 
 // ---- the state shadow (VU thread only): the last value of each A+D register the render thread has been given
 struct Shadow {
@@ -156,12 +169,13 @@ bool state_packet(const std::uint8_t *data, std::uint64_t d0) {
 }
 
 // ---- geometry packets: one tag, PACKED, PRE, ST/RGBAQ/XYZ2 (0x512), triangles or one strip, no ADC
-bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t d0) {
+bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t d0, bool xyzf) {
     const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu);
     const std::uint64_t prim = (d0 >> 47) & 0x7FFu;
     const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
-    if (!((d0 >> 46) & 1u) || nloop < 3 || nloop > kMaxVertices || qwc != 1u + 3u * nloop) return false;
-    if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
+    if (!((d0 >> 46) & 1u)) { why(kWhyNoPre); return false; }
+    if (nloop < 3 || nloop > kMaxVertices || qwc != 1u + 3u * nloop) { why(kWhyNloop); return false; }
+    if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) { why(kWhyType); return false; }
     static std::uint8_t buf[sizeof(BatchHeader) + kMaxVertices * sizeof(gs::Vertex)];
     const std::uint8_t *at = data + 16;
     for (std::uint32_t i = 0; i < nloop; ++i, at += 48) {
@@ -169,11 +183,12 @@ bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t 
         std::memcpy(st, at, 16);
         std::memcpy(c, at + 16, 16);
         std::memcpy(xyz, at + 32, 16);
-        if ((xyz[3] >> 15) & 1u) return false;  // ADC: a strip restart or a skipped kick: the GIF path decides
+        if ((xyz[3] >> 15) & 1u) { why(kWhyAdc); return false; }  // ADC: a strip restart or a skipped kick: the GIF path decides
         gs::Vertex v{};
         v.x = xyz[0] & 0xFFFFu;
         v.y = xyz[1] & 0xFFFFu;
-        v.z = xyz[2];
+        v.z = xyzf ? (xyz[2] >> 4) & 0xFFFFFFu : xyz[2];
+        v.f = xyzf ? static_cast<std::uint8_t>((xyz[3] >> 4) & 0xFFu) : 0;  // XYZ2 batches: patched from the GS fog register
         v.r = static_cast<std::uint8_t>(c[0]);
         v.g = static_cast<std::uint8_t>(c[1]);
         v.b = static_cast<std::uint8_t>(c[2]);
@@ -183,8 +198,24 @@ bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t 
         std::memcpy(&v.q, &st[2], 4);
         std::memcpy(buf + sizeof(BatchHeader) + static_cast<std::size_t>(i) * sizeof(gs::Vertex), &v, sizeof v);
     }
-    const BatchHeader h{nloop, type, prim};
+    const BatchHeader h{nloop, type, xyzf ? 1u : 0u, 0, prim};
     std::memcpy(buf, &h, sizeof h);
+    if (debug() && g_c.batches.load(std::memory_order_relaxed) % 16 == 0) {  // oracle compare: the batch rebuilt as a GIF packet must equal the packet it came from
+        static VertexView view[kMaxVertices];
+        static std::uint8_t packet[16 * (1 + 3 * kMaxVertices)];
+        for (std::uint32_t i = 0; i < nloop; ++i) {
+            gs::Vertex sv;
+            std::memcpy(&sv, buf + sizeof(BatchHeader) + static_cast<std::size_t>(i) * sizeof(gs::Vertex), sizeof sv);
+            view[i] = VertexView{sv.x, sv.y, sv.z, sv.f, {sv.r, sv.g, sv.b, sv.a}, sv.s, sv.t, sv.q};
+        }
+        rebuild_packet(h, view, packet);
+        std::uint64_t bad = 0;
+        for (std::uint32_t q = 1; q < qwc; ++q)
+            if (std::memcmp(packet + 16 * q, data + 16 * q, 16) != 0) ++bad;
+        // the tag differs in bits the batch does not keep (EOP is always set, FLG/NREG fixed): only the vertices are compared
+        g_cmp_done.fetch_add(1, std::memory_order_relaxed);
+        if (bad) { g_cmp_bad.fetch_add(1, std::memory_order_relaxed); g_cmp_qwords_bad.fetch_add(bad, std::memory_order_relaxed); }
+    }
     count_prim(prim);
     g_c.batches.fetch_add(1, std::memory_order_relaxed);
     g_c.batch_vertices.fetch_add(nloop, std::memory_order_relaxed);
@@ -208,6 +239,7 @@ bool native() {
 bool vu_packet(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (!native() || gs::queue::role() != gs::queue::Role::Vu) return false;
     if (path != 1 || qwc < 2) {
+        why(path != 1 ? kWhyPath : kWhyShort);
         g_c.other_packets.fetch_add(1, std::memory_order_relaxed);
         invalidate();
         return false;
@@ -219,11 +251,12 @@ bool vu_packet(int path, const std::uint8_t *data, std::uint32_t qwc) {
     const bool eop = (d0 >> 15) & 1u;
     if (flg == 0 && eop && nreg == 1 && (d1 & 0xFu) == 0xEu && nloop >= 1 && nloop <= kMaxStateWrites && qwc == 1u + nloop && !((d0 >> 46) & 1u))
         return state_packet(data, d0);
-    if (flg == 0 && eop && nreg == 3 && d1 == 0x512ull) {
-        if (geometry_packet(data, qwc, d0)) return true;
+    if (flg == 0 && eop && nreg == 3 && (d1 == 0x512ull || d1 == 0x412ull)) {
+        if (geometry_packet(data, qwc, d0, d1 == 0x412ull)) return true;
         g_c.geom_forwarded.fetch_add(1, std::memory_order_relaxed);
         return false;  // only ST/RGBAQ/XYZ2 writes: no context register changes, the shadow stays valid
     }
+    why(kWhyRegs);
     g_c.other_packets.fetch_add(1, std::memory_order_relaxed);
     invalidate();
     return false;
@@ -239,12 +272,12 @@ void note_other(std::uint32_t type) {
 }
 
 void rebuild_packet(const BatchHeader &h, const VertexView *v, std::uint8_t *out) {
-    const std::uint64_t d0 = (h.nloop & 0x7FFFull) | (1ull << 15) | (1ull << 46) | ((h.prim & 0x7FFull) << 47) | (3ull << 60), d1 = 0x512;
+    const std::uint64_t d0 = (h.nloop & 0x7FFFull) | (1ull << 15) | (1ull << 46) | ((h.prim & 0x7FFull) << 47) | (3ull << 60), d1 = h.xyzf ? 0x412 : 0x512;
     std::memcpy(out, &d0, 8);
     std::memcpy(out + 8, &d1, 8);
     std::uint8_t *at = out + 16;
     for (std::uint32_t i = 0; i < h.nloop; ++i, at += 48) {
-        std::uint32_t st[4] = {0, 0, 0, 0}, xyz[4] = {v[i].x, v[i].y, v[i].z, 0};
+        std::uint32_t st[4] = {0, 0, 0, 0}, xyz[4] = {v[i].x, v[i].y, h.xyzf ? v[i].z << 4 : v[i].z, h.xyzf ? (v[i].f & 0xFFu) << 4 : 0};
         std::memcpy(&st[0], &v[i].s, 4);
         std::memcpy(&st[1], &v[i].t, 4);
         std::memcpy(&st[2], &v[i].q, 4);
@@ -258,10 +291,18 @@ void apply_batch(const std::uint8_t *payload, std::uint32_t bytes) {
     BatchHeader h;
     if (bytes < sizeof h) return;
     std::memcpy(&h, payload, sizeof h);
-    if (h.nloop < 3 || h.nloop > kMaxVertices || bytes != sizeof h + static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex)) return;
+    if (h.nloop < 3 || h.nloop > kMaxVertices || bytes != sizeof h + static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex)) { why(kWhyBadSize); return; }
     static gs::Vertex verts[kMaxVertices];
     std::memcpy(verts, payload + sizeof h, static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex));
-    if (gs::native_vertices(verts, h.nloop, h.prim)) return;
+    if (debug()) g_tried.fetch_add(1, std::memory_order_relaxed);
+    if (gs::native_vertices(verts, h.nloop, h.prim, h.xyzf != 0)) {
+        if (debug()) g_ok.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (debug()) {
+        const int w = gs::native_why;
+        why(w == 1 ? kWhyBatchOff : w == 2 ? kWhyBusy : w == 3 ? kWhyCpuDraw : w == 4 ? kWhyDrawRefused : kWhyType);
+    }
     // Not drawable natively (CPU raster draw, vertex outside the GS range, a half-built primitive): the packet the
     // old path would have walked, rebuilt from the same vertices.
     g_c.batch_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -269,7 +310,7 @@ void apply_batch(const std::uint8_t *payload, std::uint32_t bytes) {
     static std::uint8_t packet[16 * (1 + 3 * kMaxVertices)];
     for (std::uint32_t i = 0; i < h.nloop; ++i) {
         const gs::Vertex &s = verts[i];
-        view[i] = VertexView{s.x, s.y, s.z, {s.r, s.g, s.b, s.a}, s.s, s.t, s.q};
+        view[i] = VertexView{s.x, s.y, s.z, s.f, {s.r, s.g, s.b, s.a}, s.s, s.t, s.q};
     }
     rebuild_packet(h, view, packet);
     gif::render(1, packet, 1 + 3 * h.nloop);
@@ -277,6 +318,15 @@ void apply_batch(const std::uint8_t *payload, std::uint32_t bytes) {
 
 void report() {
     if (!native()) return;
+    if (debug()) {
+        auto t = [](std::atomic<std::uint64_t> &c) { return static_cast<unsigned long long>(c.exchange(0, std::memory_order_relaxed)); };
+        std::string line;
+        char part[120];
+        for (int i = 0; i < kWhyCount; ++i)
+            if (const unsigned long long n = t(g_why[i])) { std::snprintf(part, sizeof part, "%s%s %llu", line.empty() ? "" : "; ", kWhyName[i], n); line += part; }
+        std::fprintf(stderr, "[render-debug] native draw: tried %llu, succeeded %llu; oracle compare (batch rebuilt vs original packet): %llu sampled, %llu differ (%llu qwords); fell back / not converted because: %s\n",
+                     t(g_tried), t(g_ok), t(g_cmp_done), t(g_cmp_bad), t(g_cmp_qwords_bad), line.empty() ? "nothing" : line.c_str());
+    }
     auto take = [](std::atomic<std::uint64_t> &c) { return static_cast<unsigned long long>(c.exchange(0, std::memory_order_relaxed)); };
     const unsigned long long batches = take(g_c.batches), verts = take(g_c.batch_vertices), fb = take(g_c.batch_fallbacks), fwd = take(g_c.geom_forwarded);
     const unsigned long long sp = take(g_c.state_packets), sw = take(g_c.state_writes), sd = take(g_c.state_dropped), whole = take(g_c.state_whole), empty = take(g_c.state_empty);

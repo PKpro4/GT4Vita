@@ -667,17 +667,27 @@ struct VuPart {
     bool wait;
     std::uint64_t us;
 };
-std::mutex g_vu_time_mutex;
-std::vector<VuPart> g_vu_parts;
+// Single writer (the VU1 thread), the 30 s report thread only drains with exchange(0): no mutex, no map in the per-program path.
+struct PartSlot {
+    std::atomic<const char *> what{nullptr};
+    std::atomic<std::uint8_t> wait{0};
+    std::atomic<std::uint64_t> us{0};
+};
+constexpr int kPartSlots = 64;
+PartSlot g_part_slots[kPartSlots];
+std::atomic<int> g_part_count{0};
+struct VuProgramSlot {
+    std::atomic<std::uint64_t> calls{0}, us{0};
+};
+VuProgramSlot g_vu_prog_slots[2][2048];
 struct VuProgram {
     std::uint64_t calls, us;
 };
-std::unordered_map<std::uint32_t, VuProgram> g_vu_programs;  // entry | 0x80000000 when interpreted
 std::uint64_t g_vu_time_last = 0, g_vu_time_since = 0;
 std::atomic<std::uint64_t> g_vu_wait_us{0};
 }  // namespace
 
-void vu_charge() {
+std::uint64_t vu_charge() {
     const std::uint64_t now = platform::clock_us();
     const char *waiting = gs::queue::waiting_on(gs::queue::Role::Vu);
     const char *doing = g_vu_doing.load(std::memory_order_relaxed);
@@ -685,31 +695,46 @@ void vu_charge() {
         const std::uint64_t us = now - g_vu_time_last;
         if (waiting) g_vu_wait_us.fetch_add(us, std::memory_order_relaxed);
         const char *what = waiting ? waiting : doing ? doing : "between jobs";
-        std::lock_guard<std::mutex> lock(g_vu_time_mutex);
-        auto it = std::find_if(g_vu_parts.begin(), g_vu_parts.end(), [&](const VuPart &p) { return p.what == what && p.wait == (waiting != nullptr); });
-        if (it == g_vu_parts.end()) g_vu_parts.push_back({what, waiting != nullptr, us});
-        else it->us += us;
+        const std::uint8_t wait = waiting != nullptr;
+        const int n = g_part_count.load(std::memory_order_relaxed);
+        int i = 0;
+        while (i < n && !(g_part_slots[i].what.load(std::memory_order_relaxed) == what && g_part_slots[i].wait.load(std::memory_order_relaxed) == wait)) ++i;
+        if (i == n && n < kPartSlots) {
+            g_part_slots[n].what.store(what, std::memory_order_relaxed);
+            g_part_slots[n].wait.store(wait, std::memory_order_relaxed);
+            g_part_count.store(n + 1, std::memory_order_release);
+        }
+        if (i < kPartSlots) g_part_slots[i].us.fetch_add(us, std::memory_order_relaxed);
     }
     g_vu_time_last = now;
+    return now;
 }
+
+std::uint64_t vu_last_us() { return g_vu_time_last; }
 
 std::uint64_t vu_waited_us() { return g_vu_wait_us.load(std::memory_order_relaxed); }
 
 void vu_note_program(std::uint32_t pc, bool interpreted, std::uint64_t us) {
-    std::lock_guard<std::mutex> lock(g_vu_time_mutex);
-    VuProgram &p = g_vu_programs[(pc & 0x3FFFu) | (interpreted ? 0x80000000u : 0u)];
-    ++p.calls;
-    p.us += us;
+    VuProgramSlot &p = g_vu_prog_slots[interpreted ? 1 : 0][(pc & 0x3FFFu) >> 3];
+    p.calls.fetch_add(1, std::memory_order_relaxed);
+    p.us.fetch_add(us, std::memory_order_relaxed);
 }
 
 void report_vu_time() {
     std::vector<VuPart> parts;
     std::vector<std::pair<std::uint32_t, VuProgram>> programs;
     {
-        std::lock_guard<std::mutex> lock(g_vu_time_mutex);
-        parts.swap(g_vu_parts);
-        programs.assign(g_vu_programs.begin(), g_vu_programs.end());
-        g_vu_programs.clear();
+        const int n = g_part_count.load(std::memory_order_acquire);
+        for (int i = 0; i < n; ++i) {
+            const std::uint64_t us = g_part_slots[i].us.exchange(0, std::memory_order_relaxed);
+            if (us) parts.push_back({g_part_slots[i].what.load(std::memory_order_relaxed), g_part_slots[i].wait.load(std::memory_order_relaxed) != 0, us});
+        }
+        for (int k = 0; k < 2; ++k)
+            for (int i = 0; i < 2048; ++i) {
+                const std::uint64_t calls = g_vu_prog_slots[k][i].calls.exchange(0, std::memory_order_relaxed);
+                if (!calls) continue;
+                programs.push_back({static_cast<std::uint32_t>(i << 3) | (k ? 0x80000000u : 0u), VuProgram{calls, g_vu_prog_slots[k][i].us.exchange(0, std::memory_order_relaxed)}});
+            }
     }
     const std::uint64_t now = platform::clock_us();
     const double span = g_vu_time_since ? static_cast<double>(now - g_vu_time_since) / 1e3 : 0.0;
@@ -738,10 +763,12 @@ void report_vu_time() {
                      static_cast<unsigned long long>(vu::native_calls()), static_cast<unsigned long long>(vu::native_checks()),
                      static_cast<unsigned long long>(vu::native_mismatches()), vu::native_mismatches() ? " (see [vu-native] lines)" : "");
     vu::print_native_stats();
+    vu::print_debug();
     vu::print_entry_counters();
     vif::unpack_report();
     disc::report();
     gs::queue::spin_report();
+    vu::memo_report();
     render::report();
     if (!programs.empty())
         std::fprintf(stderr, "[vu] VU1 programs since last (own time, waits taken out): %.0f ms in %llu calls; slowest: %s\n", static_cast<double>(total) / 1e3,

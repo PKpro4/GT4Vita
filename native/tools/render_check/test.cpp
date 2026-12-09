@@ -14,7 +14,11 @@ using namespace ps2;
 struct Posted { std::uint32_t type, arg0, arg1; std::vector<std::uint8_t> data; };
 static std::vector<Posted> g_posts;
 static gs::queue::Role g_role = gs::queue::Role::Vu;
+int ps2_dummy_why = 0;
+namespace ps2::gs { int native_why = 0; }
 static bool g_native_ok = true;
+static std::vector<gs::Vertex> g_seen;
+static bool g_seen_xyzf = false;
 static std::vector<std::uint8_t> g_walked;
 
 namespace ps2::gs::queue {
@@ -23,7 +27,7 @@ void post(Type type, std::uint32_t a0, std::uint32_t a1, const void *data, std::
     g_posts.push_back({type, a0, a1, std::vector<std::uint8_t>(static_cast<const std::uint8_t *>(data), static_cast<const std::uint8_t *>(data) + bytes)});
 }
 }
-namespace ps2::gs { bool native_vertices(Vertex *, std::uint32_t, std::uint64_t) { return g_native_ok; } }
+namespace ps2::gs { bool native_vertices(Vertex *v, std::uint32_t n, std::uint64_t, bool xyzf) { g_seen.assign(v, v + n); g_seen_xyzf = xyzf; return g_native_ok; } }
 namespace ps2::gif { void render(int, const std::uint8_t *d, std::uint32_t q) { g_walked.assign(d, d + q * 16); } }
 
 static int fails = 0;
@@ -41,12 +45,14 @@ static std::vector<std::uint8_t> state_packet(const std::vector<std::pair<std::u
     return p;
 }
 
-static std::vector<std::uint8_t> geometry(std::uint32_t n, std::uint64_t prim, bool adc, unsigned seed) {
+static std::vector<std::uint8_t> geometry(std::uint32_t n, std::uint64_t prim, bool adc, unsigned seed, bool xyzf = false) {
     std::srand(seed);
-    render::BatchHeader h{n, static_cast<std::uint32_t>(prim & 7), prim};
+    render::BatchHeader h{n, static_cast<std::uint32_t>(prim & 7), xyzf ? 1u : 0u, 0, prim};
     std::vector<render::VertexView> v(n);
     for (auto &x : v) {
         x.x = std::rand() & 0xFFFF; x.y = std::rand() & 0xFFFF; x.z = static_cast<std::uint32_t>(std::rand()) * 2654435761u;
+        if (xyzf) x.z &= 0xFFFFFF;
+        x.f = std::rand() & 0xFF;
         for (auto &c : x.rgba) c = std::rand() & 0xFF;
         x.s = std::rand() / 1000.0f; x.t = std::rand() / 777.0f; x.q = 1.0f + std::rand() / 99999.0f;
     }
@@ -106,6 +112,27 @@ int main() {
             CHECK(g_walked.empty());
         }
     }
+    // the real GT4 shape: ST, RGBAQ, XYZF2 (REGS 0x412): z is 24 bit, fog per vertex, rebuilt packet equal to the original
+    for (unsigned seed = 1; seed <= 200; ++seed) {
+        const bool strip = seed & 1;
+        const std::uint32_t n = strip ? 3 + seed % 40 : 3 * (1 + seed % 30);
+        const std::uint64_t prim = (strip ? 4 : 3) | (1u << 4) | (1u << 5) | ((seed & 3) << 8);
+        auto p = geometry(n, prim, false, seed, true);
+        CHECK(p[8] == 0x12 && p[9] == 0x04);  // REGS = 0x412
+        g_posts.clear();
+        CHECK(render::vu_packet(1, p.data(), 1 + 3 * n) && g_posts.size() == 1 && g_posts[0].type == gs::queue::kNativeBatch);
+        if (g_posts.size() != 1) continue;
+        g_native_ok = (seed % 5) != 0;
+        g_walked.clear();
+        render::apply_batch(g_posts[0].data.data(), static_cast<std::uint32_t>(g_posts[0].data.size()));
+        CHECK(g_seen_xyzf && g_seen.size() == n);
+        for (std::uint32_t i = 0; i < n && i < g_seen.size(); ++i) {
+            std::uint32_t w2, w3; std::memcpy(&w2, p.data() + 16 + 48 * i + 32 + 8, 4); std::memcpy(&w3, p.data() + 16 + 48 * i + 32 + 12, 4);
+            CHECK(g_seen[i].z == ((w2 >> 4) & 0xFFFFFF) && g_seen[i].f == ((w3 >> 4) & 0xFF));
+        }
+        if (!g_native_ok) CHECK(g_walked == p); else CHECK(g_walked.empty());
+    }
+    g_native_ok = true;
     // not converted: ADC vertex, no PRE, wrong register list, wrong path: all stay GIF packets
     g_native_ok = true;
     { auto p = geometry(6, 4 | 0x10, true, 9); g_posts.clear(); CHECK(!render::vu_packet(1, p.data(), 19) && g_posts.empty()); }

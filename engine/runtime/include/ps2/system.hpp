@@ -148,7 +148,8 @@ extern std::atomic<const char *> g_vu_doing, g_ipu_doing;
 extern std::atomic<std::uint64_t> g_race_seen_us;
 // VU1 thread timed profile (not sampled): each change of what the thread does or waits on
 // charges the time since the previous change to the innermost part (report_vu_time).
-void vu_charge();
+std::uint64_t vu_charge();  // returns the clock reading it took
+std::uint64_t vu_last_us();  // clock reading of the last vu_charge (VU1 thread only)
 std::uint64_t vu_waited_us();  // the VU1 thread's waits so far (to take them out of a program's time)
 void vu_note_program(std::uint32_t pc, bool interpreted, std::uint64_t us);
 void report_vu_time();

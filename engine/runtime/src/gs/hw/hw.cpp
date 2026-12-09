@@ -49,6 +49,27 @@ namespace ps2::gs { extern int g_fast_gif; }  // gs.cpp: PS2_FAST_GIF, 1 once re
 // on: the picture cannot change when only repeated values are skipped). Groups: binds/program/texture
 // parameters, and the draw state (enable bits, masks, depth, blend), which is forgotten whenever the
 // framebuffer changes, in case the driver resets some of it there.
+namespace gsdbg {
+// PS2_GS_DEBUG=1: every 30 s one log line per cache switch (hits / misses / forced invalidations / self-check mismatches), so a log pinpoints which one
+// causes a wrong picture. The checks are sampled (rare), and only run with the switch on.
+inline bool on() {
+    static const bool v = [] {
+        const char *e = std::getenv("PS2_GS_DEBUG");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[gsdbg] PS2_GS_DEBUG %s (per-cache-switch counters and sampled self-checks every 30 s)\n", b ? "on" : "off");
+        return b;
+    }();
+    return v;
+}
+struct Cnt {
+    std::uint64_t gl_forced = 0, gl_checks = 0, gl_bad = 0;      // GL_CACHE: shadow forgotten, sampled compares with the real GL state, differences
+    std::uint64_t cc_declined = 0, cc_snap_flushes = 0, cc_checks = 0, cc_bad = 0;  // CLUT_CACHE
+    std::uint64_t sc_hits = 0, sc_misses = 0, sc_bad = 0;        // STATE_CACHE (CLUT hash memo)
+    std::uint64_t su_hits = 0, su_misses = 0, su_bad = 0;        // STATE_CACHE (Setup per register combination)
+    std::uint64_t tx_checks = 0, tx_bad = 0;                     // texture "unchanged" verdicts re-decoded and compared
+} c;
+}  // namespace gsdbg
+
 namespace glcache {
 bool on() {
     static const bool v = [] {
@@ -71,7 +92,7 @@ struct Shadow {
     GLenum depth_func = 0, eq = 0, src = 0, dst = 0;
     std::uint64_t skipped = 0, passed = 0;
 } g;
-inline void forget_draw_state() { g.scissor = g.depth_test = g.blend = g.depth_mask = g.mask = -1, g.depth_func = g.eq = g.src = g.dst = 0; }
+inline void forget_draw_state() { ++gsdbg::c.gl_forced; g.scissor = g.depth_test = g.blend = g.depth_mask = g.mask = -1, g.depth_func = g.eq = g.src = g.dst = 0; }
 inline void report() {
     static std::uint64_t n = 0;
     if (++n % 4096 == 0)
@@ -90,12 +111,25 @@ inline void active_texture(GLenum u) {
 inline void bind_texture(GLenum target, GLuint t) {
     const GLuint idx = g.unit == 0xFFFFFFFFu ? 0u : g.unit - GL_TEXTURE0;
     if (on() && target == GL_TEXTURE_2D && idx < 8) {
-        if (skip(g.tex[idx] == t && g.unit != 0xFFFFFFFFu)) return;
+        if (skip(g.tex[idx] == t && g.unit != 0xFFFFFFFFu)) {
+            static std::uint64_t n = 0;
+            if (gsdbg::on() && ++n % 512 == 0) {  // sampled: does GL really hold what the shadow says?
+                GLint real = 0;
+                glGetIntegerv(GL_TEXTURE_BINDING_2D, &real);
+                ++gsdbg::c.gl_checks;
+                if (static_cast<GLuint>(real) != t) {
+                    ++gsdbg::c.gl_bad;
+                    g.tex[idx] = static_cast<GLuint>(real);
+                }
+            }
+            return;
+        }
         g.tex[idx] = t;
     }
     glBindTexture(target, t);
 }
 inline void delete_textures(GLsizei n, const GLuint *ids) {
+    gsdbg::c.gl_forced += static_cast<std::uint64_t>(n);
     for (GLsizei i = 0; i < n; ++i) {
         for (GLuint &b : g.tex)
             if (b == ids[i]) b = ~0u;
@@ -105,11 +139,24 @@ inline void delete_textures(GLsizei n, const GLuint *ids) {
 }
 inline void forget_texture_params() {
     // glTexImage2D may rebuild the texture object: forget what was set on the bound texture.
+    ++gsdbg::c.gl_forced;
     const GLuint idx = g.unit == 0xFFFFFFFFu ? 0u : g.unit - GL_TEXTURE0;
     if (idx < 8 && g.tex[idx] != ~0u && g.tex[idx] < g.tp.size()) g.tp[g.tex[idx]] = 0;
 }
 inline void use_program(GLuint p) {
-    if (on() && skip(g.prog == p)) return;
+    if (on() && skip(g.prog == p)) {
+        static std::uint64_t n = 0;
+        if (gsdbg::on() && ++n % 512 == 0) {
+            GLint real = 0;
+            glGetIntegerv(GL_CURRENT_PROGRAM, &real);
+            ++gsdbg::c.gl_checks;
+            if (static_cast<GLuint>(real) != p) {
+                ++gsdbg::c.gl_bad;
+                g.prog = static_cast<GLuint>(real);
+            }
+        }
+        return;
+    }
     g.prog = p;
     glUseProgram(p);
 }
@@ -122,7 +169,18 @@ inline void bind_framebuffer(GLenum target, GLuint f) {
 inline void enable_cap(GLenum cap, bool en) {
     int *slot = cap == GL_SCISSOR_TEST ? &g.scissor : cap == GL_DEPTH_TEST ? &g.depth_test : cap == GL_BLEND ? &g.blend : nullptr;
     if (on() && slot) {
-        if (skip(*slot == (en ? 1 : 0))) return;
+        if (skip(*slot == (en ? 1 : 0))) {
+            static std::uint64_t n = 0;
+            if (gsdbg::on() && ++n % 512 == 0) {
+                const bool real = glIsEnabled(cap) == GL_TRUE;
+                ++gsdbg::c.gl_checks;
+                if (real != en) {
+                    ++gsdbg::c.gl_bad;
+                    *slot = real ? 1 : 0;
+                }
+            }
+            return;
+        }
         *slot = en ? 1 : 0;
     }
     if (en) glEnable(cap);
@@ -907,6 +965,7 @@ struct Texture {
     std::uint32_t stamp = 0, texels = 0;
     bool fingerprinted = false;
     std::uint64_t fingerprint = 0;  // of the span's bytes when decoded
+    std::uint64_t dbg_hash = 0;     // PS2_GS_DEBUG: hash of the pixels uploaded
     std::uint64_t used = 0;
 };
 std::unordered_map<TexKey, Texture, TexHash> g_textures;
@@ -1199,10 +1258,12 @@ std::uint32_t clut_hash(std::uint32_t psm, std::uint32_t csa) {
     Memo &m = memo[eight ? 1 : 0][eight ? 0 : (csa & 15u)];
     if (m.stamp == g_clut_stamp) {
         ++hits;
+        ++gsdbg::c.sc_hits;
         if (hits % 256 == 0) {
             const std::uint32_t h = clut_hash_compute(psm, csa);
             if (h != m.hash) {
                 ++bad;
+                ++gsdbg::c.sc_bad;
                 std::fprintf(stderr, "[hw] PS2_STATE_CACHE MISMATCH stamp %u psm %02X csa %u (%llu so far)\n", g_clut_stamp, psm, csa, static_cast<unsigned long long>(bad));
                 m.hash = h;
             }
@@ -1214,6 +1275,7 @@ std::uint32_t clut_hash(std::uint32_t psm, std::uint32_t csa) {
         return m.hash;
     }
     ++misses;
+    ++gsdbg::c.sc_misses;
     m.hash = clut_hash_compute(psm, csa);
     m.stamp = g_clut_stamp;
     return m.hash;
@@ -2875,7 +2937,10 @@ bool g_clut_in_flush = false;   // a batch with a copy is being drawn: read the 
 std::uint64_t g_clut_cache_spared = 0, g_clut_cache_spared_shown = 0;  // flushes not made
 inline const std::uint32_t *clut_now() { return g_clut_in_flush ? g_clut_snap : g_state.clut; }
 struct ClutSnapScope {  // in flush(): the batch being drawn reads its copy; afterwards the copy is gone
-    ClutSnapScope() { g_clut_in_flush = g_clut_snap_live; }
+    ClutSnapScope() {
+        g_clut_in_flush = g_clut_snap_live;
+        if (g_clut_snap_live) ++gsdbg::c.cc_snap_flushes;
+    }
     ~ClutSnapScope() { g_clut_in_flush = g_clut_snap_live = false; }
 };
 
@@ -3396,6 +3461,29 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         if (e.tex && cheap && e.fingerprinted && print == e.fingerprint) {
             e.stamp = g_clock;
             ++g_count.decode_same;
+            static std::uint64_t same_n = 0;
+            if (gsdbg::on() && e.dbg_hash && ++same_n % 64 == 0) {  // PS2_GS_DEBUG: the fingerprint said unchanged: decode again and compare with what was uploaded
+                std::vector<std::uint32_t> fresh(static_cast<std::size_t>(kw) * kh);
+                std::uint32_t *fp = fresh.data();
+                for (std::uint32_t y = y0; y < y1; ++y, fp += kw) {
+                    read_row(s.tpsm, s.tbp, s.tbw, x0, y, kw, fp);
+                    if (!palette) {
+                        texels(s, fp, kw);
+                    } else {
+                        const std::uint32_t mask = s.tpsm == PSMT8 || s.tpsm == PSMT8H ? 255u : 15u;
+                        for (std::uint32_t i = 0; i < kw; ++i) fp[i] &= mask;
+                    }
+                }
+                std::uint64_t h = 1469598103934665603ull;
+                for (const std::uint32_t v : fresh) h = (h ^ v) * 1099511628211ull;
+                ++gsdbg::c.tx_checks;
+                if (h != e.dbg_hash) {
+                    ++gsdbg::c.tx_bad;
+                    if (gsdbg::c.tx_bad <= 20)
+                        std::fprintf(stderr, "[gsdbg] STALE TEXTURE: tbp %u psm %02X %ux%u said unchanged by its fingerprint but decodes differently now\n", s.tbp, s.tpsm, kw, kh);
+                    e.fingerprinted = false;  // decode it properly next time
+                }
+            }
         } else {
             const std::uint64_t decode_start = platform::clock_us();
             const std::uint64_t decode_key = static_cast<std::uint64_t>(s.tbp) | static_cast<std::uint64_t>(s.tpsm) << 14 | static_cast<std::uint64_t>(kw) << 20 |
@@ -3413,6 +3501,11 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
                     const std::uint32_t mask = s.tpsm == PSMT8 || s.tpsm == PSMT8H ? 255u : 15u;
                     for (std::uint32_t i = 0; i < kw; ++i) px[i] &= mask;
                 }
+            }
+            if (gsdbg::on()) {
+                std::uint64_t h = 1469598103934665603ull;
+                for (const std::uint32_t v : g_pixels) h = (h ^ v) * 1099511628211ull;
+                e.dbg_hash = h;
             }
             if (!e.tex) {
                 glGenTextures(1, &e.tex);
@@ -4179,9 +4272,10 @@ bool batch_spares(std::uint32_t first, std::uint32_t end) {
 // bytes [first, end) may stay open over the CLUT load about to change g_state.clut: its palette is copied first (once).
 bool clut_cache_spares(std::uint32_t first, std::uint32_t end) {
     const Batch &b = g_batch;
-    if (!clut_cache_on() || !b.open || b.s.gpu_clut || b.s.lut || !indexed(b.s.tpsm)) return false;
+    if (!clut_cache_on()) return false;
+    if (!b.open || b.s.gpu_clut || b.s.lut || !indexed(b.s.tpsm)) return ++gsdbg::c.cc_declined, false;
     if (span_of(b.s.fbp, b.s.fbw, b.s.fpsm, 0, 0, std::max<std::uint32_t>(b.s.fbw, 1) * 64, static_cast<std::uint32_t>(std::max(0.0f, std::ceil(b.maxy))) + 1).hits(first, end))
-        return false;
+        return ++gsdbg::c.cc_declined, false;
     if (!g_clut_snap_live) {
         std::memcpy(g_clut_snap, g_state.clut, sizeof g_clut_snap);
         g_clut_snap_live = true;
@@ -4275,6 +4369,15 @@ bool into_page(Batch &b) {
 void flush() {
     if (!g_batch.open) return;
     const ClutSnapScope clut_snap_scope;  // PS2_CLUT_CACHE: read the batch's palette copy, then drop it
+    if (g_clut_snap_live && gsdbg::on() && !g_batch.s.gpu_clut && !g_batch.s.lut && indexed(g_batch.s.tpsm) && !g_batch.v.empty()) {
+        // PS2_GS_DEBUG: the copy must hold the colours the batch's Setup hashed when its draws were made.
+        const bool eight = g_batch.s.tpsm == PSMT8 || g_batch.s.tpsm == PSMT8H;
+        const std::uint32_t first = eight ? 0u : (g_batch.s.csa & 15u) * 16u, count = eight ? 256u : 16u;
+        std::uint32_t h = 2166136261u;
+        for (std::uint32_t i = 0; i < count; ++i) h = (h ^ g_clut_snap[(first + i) & 511u]) * 16777619u;
+        ++gsdbg::c.cc_checks;
+        if (h != g_batch.s.clut) ++gsdbg::c.cc_bad;
+    }
     g_batch.open = false;
     if (g_batch.v.empty()) return;
     apply_written();
@@ -4368,10 +4471,12 @@ Setup make_setup_cached(const State &st) {
     Entry &e = table[(h ^ (h >> 29)) & 255u];
     if (e.used && std::memcmp(&e.key, &k, sizeof k) == 0) {
         ++hits;
+        ++gsdbg::c.su_hits;
         if (hits % 64 == 0) {
             const Setup fresh = make_setup(st);
             if (std::memcmp(&fresh, &e.setup, sizeof fresh) != 0) {
                 ++bad;
+                ++gsdbg::c.su_bad;
                 std::fprintf(stderr, "[hw] PS2_STATE_CACHE MISMATCH in a Setup (%llu so far); the fresh one is used\n", static_cast<unsigned long long>(bad));
                 e.used = false;
                 return fresh;
@@ -4390,6 +4495,7 @@ Setup make_setup_cached(const State &st) {
         return e.setup;
     }
     ++misses;
+    ++gsdbg::c.su_misses;
     const Setup made = make_setup(st);
     if (g_valid && !g_gpu_clut.on && !made.gpu_clut) {
         e.used = true;
@@ -5269,6 +5375,22 @@ void stats() {
         lost_shown = g_count.gpu_clut_lost;
         std::copy(std::begin(g_clut_ram), std::end(g_clut_ram), g_clut_ram_shown);
         std::copy(std::begin(g_clut_refused), std::end(g_clut_refused), g_clut_refused_shown);
+    }
+    if (gsdbg::on()) {
+        static gsdbg::Cnt shown{};
+        const gsdbg::Cnt &n = gsdbg::c;
+        const auto d = [](std::uint64_t a, std::uint64_t b) { return static_cast<unsigned long long>(a - b); };
+        std::fprintf(stderr, "[gsdbg] GL_CACHE: %llu skipped, %llu passed to GL (totals), %llu forced forgets, %llu sampled compares with the real GL state, %llu DIFFERED\n",
+                     static_cast<unsigned long long>(glcache::g.skipped), static_cast<unsigned long long>(glcache::g.passed), d(n.gl_forced, shown.gl_forced), d(n.gl_checks, shown.gl_checks),
+                     d(n.gl_bad, shown.gl_bad));
+        std::fprintf(stderr, "[gsdbg] CLUT_CACHE: %llu loads spared (batch kept open, totals), %llu declined (flushed as before), %llu batches drawn from a palette copy, %llu copies checked against the batch's hash, %llu DIFFERED\n",
+                     static_cast<unsigned long long>(g_clut_cache_spared), d(n.cc_declined, shown.cc_declined), d(n.cc_snap_flushes, shown.cc_snap_flushes), d(n.cc_checks, shown.cc_checks), d(n.cc_bad, shown.cc_bad));
+        std::fprintf(stderr, "[gsdbg] STATE_CACHE CLUT hash memo: %llu hits, %llu misses, %llu DIFFERED; Setup cache: %llu hits, %llu misses, %llu DIFFERED\n", d(n.sc_hits, shown.sc_hits),
+                     d(n.sc_misses, shown.sc_misses), d(n.sc_bad, shown.sc_bad), d(n.su_hits, shown.su_hits), d(n.su_misses, shown.su_misses), d(n.su_bad, shown.su_bad));
+        std::fprintf(stderr, "[gsdbg] CLUT_SAME: %llu CPU CLUT loads so far, %llu with unchanged colours (stamp kept), CLUT stamp now %u\n", static_cast<unsigned long long>(g_clut_same_loads),
+                     static_cast<unsigned long long>(g_clut_same_same), g_clut_stamp);
+        std::fprintf(stderr, "[gsdbg] texture 'unchanged' verdicts re-decoded: %llu checked, %llu STALE\n", d(n.tx_checks, shown.tx_checks), d(n.tx_bad, shown.tx_bad));
+        shown = n;
     }
     if (clut_cache_on()) {
         std::fprintf(stderr, "[hw] PS2_CLUT_CACHE since last: %llu CLUT loads left the open batch open (palette copied), instead of a flush each\n",

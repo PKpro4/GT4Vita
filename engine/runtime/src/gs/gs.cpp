@@ -35,6 +35,7 @@ namespace ps2::gs {
 State g_state;
 std::uint32_t g_setup_generation = 0;
 std::uint32_t g_clut_stamp = 1;
+std::uint64_t g_clut_same_loads = 0, g_clut_same_same = 0;  // PS2_CLUT_SAME counters (PS2_GS_DEBUG line)
 
 void serve_state(const void *payload);
 
@@ -638,7 +639,7 @@ void load_clut(std::uint64_t tex0) {
             return b;
         }();
         if (same_on) {
-            static std::uint64_t loads = 0, same = 0;
+            std::uint64_t &loads = g_clut_same_loads, &same = g_clut_same_same;
             std::uint32_t fresh[256];
             for (std::uint32_t i = 0; i < 256; ++i) fresh[i] = get<std::uint32_t>(base + kAt[i]) & mask;
             ++loads;
@@ -1371,8 +1372,11 @@ bool native_batch_on() {
     return on;
 }
 
+int native_why = 0;  // render thread: why the last native draw was refused (1 off, 2 busy, 3 CPU draw, 4 draw_strips) for PS2_RENDER_DEBUG
+
 bool native_strips(const Vertex *v, const int *lens, int n) {
-    if (!native_batch_on() || !hw::on() || g_state.count != 0) return false;  // a half-built primitive in the queue: GIF path
+    if (!native_batch_on() || !hw::on()) return native_why = 1, false;
+    if (g_state.count != 0) return native_why = 2, false;  // a half-built primitive in the queue: GIF path
     State &s = g_state;
     if (frameskip()) {
         const std::uint64_t p = (s.prmodecont & 1u) ? s.prim : ((s.prim & 7u) | (s.prmode & ~7ull));
@@ -1380,23 +1384,26 @@ bool native_strips(const Vertex *v, const int *lens, int n) {
     }
     if (!draws() || g_skip_frame) return true;  // the GIF path would draw nothing either
     const Vertex first[3] = {v[0], v[1], v[2]};
-    if (hw::draw_on_cpu(s, first, 3)) return false;
+    if (hw::draw_on_cpu(s, first, 3)) return native_why = 3, false;
     const RenderDoing doing("native strips (hw::draw_strips)");
-    if (!hw::draw_strips(s, v, lens, n)) return false;
+    if (!hw::draw_strips(s, v, lens, n)) return native_why = 4, false;
     for (int k = 0; k < n; ++k) g_primitives += static_cast<std::uint64_t>(lens[k] - 2);
     return true;
 }
 
 // The part of native_packet that comes after the decode, shared with render::apply_batch (PS2_RENDERER=native, where the
 // decode happened on the VU thread, so f/u/v are patched here from the GS registers: `patch`).
-bool native_draw(Vertex *verts, std::uint32_t nloop, std::uint64_t prim, bool pre, bool patch) {
+bool native_draw(Vertex *verts, std::uint32_t nloop, std::uint64_t prim, bool pre, bool patch, bool keep_fog) {
     State &s = g_state;
     const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
     static int lens[234];
     if (patch) {
         const std::uint8_t fog = static_cast<std::uint8_t>(s.fog >> 56);
         const std::uint32_t u = static_cast<std::uint32_t>(s.uv) & 0x3FFFu, w = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
-        for (std::uint32_t i = 0; i < nloop; ++i) verts[i].f = fog, verts[i].u = u, verts[i].v = w;
+        for (std::uint32_t i = 0; i < nloop; ++i) {
+            if (!keep_fog) verts[i].f = fog;  // XYZF2 chunks carry their own fog value
+            verts[i].u = u, verts[i].v = w;
+        }
     }
     int n = 1;
     lens[0] = static_cast<int>(nloop);
@@ -1434,11 +1441,11 @@ bool native_draw(Vertex *verts, std::uint32_t nloop, std::uint64_t prim, bool pr
     return ok;
 }
 
-bool native_vertices(Vertex *verts, std::uint32_t nloop, std::uint64_t prim) {
+bool native_vertices(Vertex *verts, std::uint32_t nloop, std::uint64_t prim, bool xyzf) {
     if (!native_batch_on() || nloop < 3 || nloop > 700) return false;
     const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
     if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
-    return native_draw(verts, nloop, prim, true, true);
+    return native_draw(verts, nloop, prim, true, true, xyzf);
 }
 
 // PS2_NATIVE_BATCH, the caller: a whole VU1 chunk packet (one tag, PACKED, 3 registers ST/RGBAQ/XYZ2, triangles or one strip,
@@ -1451,12 +1458,13 @@ bool native_packet(const std::uint8_t *data, std::uint32_t qwc) {
     std::memcpy(&d0, data, 8);
     std::memcpy(&d1, data + 8, 8);
     const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu);
-    if (((d0 >> 58) & 3u) != 0 || ((d0 >> 60) & 0xFu) != 3 || d1 != 0x512ull || qwc != 1u + 3u * nloop || nloop < 3) return false;
+    if (((d0 >> 58) & 3u) != 0 || ((d0 >> 60) & 0xFu) != 3 || (d1 != 0x512ull && d1 != 0x412ull) || qwc != 1u + 3u * nloop || nloop < 3) return false;
     State &s = g_state;
     const bool pre = (d0 >> 46) & 1u;
     const std::uint64_t prim = pre ? ((d0 >> 47) & 0x7FFu) : s.prim;
     const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
     if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
+    const bool xyzf = d1 == 0x412ull;  // ST, RGBAQ, XYZF2: what the GT4 VU1 programs really kick (NATIVE_RENDERER_DESIGN.md 0xF1)
     static Vertex verts[700];
     const std::uint32_t fog = static_cast<std::uint32_t>(s.fog >> 56);
     std::uint32_t uvw[2];
@@ -1471,8 +1479,8 @@ bool native_packet(const std::uint8_t *data, std::uint32_t qwc) {
         Vertex &v = verts[i];
         v.x = xyz[0] & 0xFFFFu;
         v.y = xyz[1] & 0xFFFFu;
-        v.z = xyz[2];
-        v.f = static_cast<std::uint8_t>(fog);
+        v.z = xyzf ? (xyz[2] >> 4) & 0xFFFFFFu : xyz[2];
+        v.f = xyzf ? static_cast<std::uint8_t>((xyz[3] >> 4) & 0xFFu) : static_cast<std::uint8_t>(fog);
         v.r = static_cast<std::uint8_t>(c[0]);
         v.g = static_cast<std::uint8_t>(c[1]);
         v.b = static_cast<std::uint8_t>(c[2]);
@@ -1483,7 +1491,7 @@ bool native_packet(const std::uint8_t *data, std::uint32_t qwc) {
         v.u = uvw[0] & 0x3FFFu;
         v.v = (uvw[0] >> 16) & 0x3FFFu;
     }
-    return native_draw(verts, nloop, prim, pre, false);
+    return native_draw(verts, nloop, prim, pre, false, xyzf);
 }
 
 void write(std::uint32_t reg, std::uint64_t value) {
