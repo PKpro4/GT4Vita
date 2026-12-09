@@ -6,5 +6,6 @@
 0049A080 NOT viable: converter output does not compile (spr_base() returns host void*, needs GP wrapper in shim); 3-call wrapper, no own work
 004ABA50 NOT viable: writes PS2 DMA channel registers (D_00629DC8) + sync, hardware access; no native speed-up
 003E5FD8 checkHit: REWRITTEN in hot/checkHit_3E5FD8.cpp (hot_checkHit_3E5FD8), compiles for ARM, synthetic hit test ok (x86 -m32); hook OFF. Needs shadow check vs recompiled fn with 1-2 ulp tolerance (PS2 rounds toward zero). Callees outerProduct 3E5F40 / dot 3E5FA8 inlined. NOTE decomp attempt had Hit.type/flags as int; original stores floats; start constant 0x7FFFFFFF is NaN on host -> FLT_MAX
-00455708 ModelSet2::_render: no source, VU0 macro code
 00492748 NOT viable: per-glyph text draw through a guest function pointer (needs dispatcher), cheap body
+00455708 ModelSet2::_render: analysed only (hot/ModelSet2_render_455708.md): bytecode interpreter + VU0 frustum cull, ~1-2% of EE samples, gain is in the callees; not rewritten
+00327178 MSymbolMap::getSymbolName: REWRITTEN in hot/getSymbolName_327178.cpp (hot_getSymbolName_327178), ARM compile ok; linear RB-tree walk, ~2% of race EE samples (0x327198); needs shadow check: same returned string address + same side effects on 20 map ids incl. missing id; hook OFF

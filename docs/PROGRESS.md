@@ -85,3 +85,21 @@ have no decomp source and need Ghidra/MIPS reading (T7). That is the next real s
   checked it against the Ghidra reading of the real code and fixed 2 differences (type/flags are floats,
   start constant 0x7FFFFFFF is a NaN on ARM). Rewrite: native/arm-compile/hot/checkHit_3E5FD8.cpp, ARM
   compile ok, synthetic triangle test ok. Hook OFF; needs shadow check (tolerance 1-2 ulp).
+
+## Track A (written 2026-12-09, NOT run or measured: owner said no testing; all switches default OFF)
+Compile-checked only (Linux i386-gt4 runtime library; Vita runtime library, see commit message).
+| switch (options.txt) | what | log line | status |
+|---|---|---|---|
+| `PS2_TRACKA_COUNTERS=1` | step 1: per MSCAL entry calls / XGKICKs / GIF tags / qwords per 30 s (`vu_micro.cpp` note_entry_call, xgkick; printed by `vu::print_entry_counters` after the `[vu] hand-written` lines) | `[tracka] per MSCAL entry since last: ...` | off, unmeasured |
+| `PS2_NATIVE_BATCH=1` | step 2: `gs::native_strips()` / `hw::draw_strips()`: native code hands strips of finished vertices to the renderer without GIF decode; clip pre-pass (vertex x/y outside 16 bit -> returns false, caller uses the translated path). **No caller yet**: the 27A8 native lives in the ignored `games/gt4/vu1_natives.cpp` (Track B area); it has to build `gs::Vertex[]` (12.4 fixed xy, z, rgba, s,t,q) and call `gs::native_strips` after the first GIF writes set the state, falling back when it returns false | `[gs] PS2_NATIVE_BATCH on/off` | off, no caller |
+| `PS2_STATE_CACHE=1` | step 3 (first part): the CLUT hash that every new GS Setup computes (16 or 256 entries) is remembered per palette until `g_state.clut` changes (`g_clut_stamp`, bumped in load_clut, state restore, hw materialize). Every 256th hit is recomputed and compared | `[hw] PS2_STATE_CACHE ... hits/misses/mismatches` | off, unmeasured |
+
+Not done: a full Setup cache per (TEX0, CLUT, ALPHA, TEST) key (make_setup has side effects on the GPU-kept CLUT, so it needs
+the oracle run first), static model buffers, CLUT/texture cache keyed on contents (steps 4-6).
+Continue: with a way to run (disc image on the PC or the Vita), turn each switch on separately and read its line against the
+baseline; for step 2 write the 27A8 caller.
+- MSymbolMap::getSymbolName 0x327178: hand-written on the red-black-tree node layout (not the STL
+  templates), native/arm-compile/hot/getSymbolName_327178.cpp, ARM compile ok, hook OFF. Keeps the
+  original quirk (missing id: dump called, then end() node's key read).
+- ModelSet2::_render 0x455708: bytecode interpreter + VU0 frustum cull; analysed, NOT rewritten (low share,
+  cost is in callees): native/arm-compile/hot/ModelSet2_render_455708.md.
