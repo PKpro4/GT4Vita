@@ -3,6 +3,7 @@
 Work in progress: Gran Turismo 4 (PS2, NTSC-U SCUS-97328) as native PS Vita homebrew.
 The game boots and is playable on a real Vita, but slowly (see Status). Details, measurements and
 decisions are in [docs/PORT_NOTES.md](docs/PORT_NOTES.md).
+Lessons from the author's PaRappa the Rapper 2 Vita port, which runs at ~60 fps: [docs/PARAPPA2_LESSONS.md](docs/PARAPPA2_LESSONS.md).
 
 ## Status (2026-12)
 

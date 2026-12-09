@@ -63,3 +63,7 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 ---
 
 **These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+
+## Project notes
+
+Before working on speed or the renderer, read `docs/PARAPPA2_LESSONS.md` (what made the author's PaRappa 2 Vita port fast), then `docs/PORT_NOTES.md` and `docs/NATIVE_RENDERER_DESIGN.md`.
