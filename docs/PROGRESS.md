@@ -65,3 +65,17 @@ the no-source ones (checkHit, getSymbolName) via Ghidra.
 - Honest result: the hot list has no cheap big native win. Waiting loops (libstream 0x563xxx, ~25% of samples in
   some windows) are the largest block and cannot be made faster natively; the render-thread wait (63-68% of the emu
   thread in test50) is Track A's job. Candidates and next picks: `native/arm-compile/hot/natives_candidates.txt`.
+
+## Track B2 (worker, 2026-12-09): next candidates, compile check only
+Nothing was run. Converter: `native/tools/biasptr.py`, compiler arm-vita-eabi-g++ -std=gnu++11 -O2.
+| Function | Result |
+|---|---|
+| 0x395760 (race) | converted, compiles: `native/arm-compile/hot/func_00395760.cpp`. It only copies a float triple and calls RunwayData::search + func_003956F8; the time is in the callees, so no gain unless those are native. Hook OFF. |
+| 0x49A080 | not viable: 3-call wrapper; converter output fails to compile (`spr_base()` returns a host pointer, shim lacks a GP constructor for it). |
+| 0x4ABA50 | not viable: writes PS2 DMA channel registers and `sync` (hardware); nothing a native version can speed up. |
+| 0x492748 | not viable: per-glyph text draw calling a guest function pointer (needs the dispatcher); cheap body. |
+| 0x5F1CA0, 0x449440, libstream 0x576640 etc. | already converted and proven equal earlier (BIASED_POINTERS.md); not re-done. |
+No shadow harness was built for 0x395760: its input (RunwayData::search result) comes from guest callees, so a
+standalone PC comparison would only test float copies. Honest result: the decomp-backed hot functions are wrappers
+or hardware/waiting code; the real Track B wins (checkHit 0x3E5FD8, ModelSet2::_render 0x455708, getSymbolName 0x327178)
+have no decomp source and need Ghidra/MIPS reading (T7). That is the next real step.

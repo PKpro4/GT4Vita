@@ -2,8 +2,9 @@
 # addr    status
 00491FC0 converted by biasptr.py, compiles (arm-vita-eabi-g++ -O2); thin wrapper (3 calls + float math), low gain; hook OFF
 0034E9A0 not converted; 3-call wrapper, no own work, no gain unless callees (343490, 359568, 350868) are native
-00395760 next to convert (race, 746 B src)
-0049A080 next to convert (444 B src)
-004ABA50 next to convert (1037 B src)
+00395760 converted by biasptr.py, compiles (arm-vita-eabi-g++ -O2 -std=gnu++11); wrapper: float copy + 2 calls (RunwayData::search, func_003956F8), cost is in callees; hook OFF, no gain expected
+0049A080 NOT viable: converter output does not compile (spr_base() returns host void*, needs GP wrapper in shim); 3-call wrapper, no own work
+004ABA50 NOT viable: writes PS2 DMA channel registers (D_00629DC8) + sync, hardware access; no native speed-up
 003E5FD8 checkHit: no decomp source, needs Ghidra/MIPS reading first
 00455708 ModelSet2::_render: no source, VU0 macro code
+00492748 NOT viable: per-glyph text draw through a guest function pointer (needs dispatcher), cheap body
