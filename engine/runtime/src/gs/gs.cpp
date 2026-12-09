@@ -33,6 +33,7 @@ namespace ps2::gs {
 
 State g_state;
 std::uint32_t g_setup_generation = 0;
+std::uint32_t g_clut_stamp = 1;
 
 void serve_state(const void *payload);
 
@@ -613,6 +614,7 @@ void load_clut(std::uint64_t tex0) {
         g_clut_us[0] += platform::clock_us() - t_before;
         ++g_clut_n[2];
     }
+    ++g_clut_stamp;  // g_state.clut changes below (Track A step 3: hw clut_hash memo)
     if (eight && !csm && (cpsm == PSMCT32 || cpsm == PSMCT24)) {
         // The common case (most of a race's CLUT loads): 256 32-bit entries in CSM1 order, at
         // fixed byte offsets from cbp (addresses add up: page_address is bp * 256 + ...).
@@ -1328,6 +1330,34 @@ void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, b
     v.u = static_cast<std::uint32_t>(s.uv) & 0x3FFFu;
     v.v = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
     kick(draw);
+}
+
+// Track A step 2: native code (the hand-written VU1 programs) hands over strips it built itself. Off unless
+// PS2_NATIVE_BATCH=1 (default off: unproven); returns false when the caller must send the chunk down the GIF path.
+bool native_batch_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_NATIVE_BATCH");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[gs] PS2_NATIVE_BATCH %s (VU1 chunks as triangle strips without GIF decode; needs PS2_GS=hw)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
+}
+
+bool native_strips(const Vertex *v, const int *lens, int n) {
+    if (!native_batch_on() || !hw::on() || g_state.count != 0) return false;  // a half-built primitive in the queue: GIF path
+    State &s = g_state;
+    if (frameskip()) {
+        const std::uint64_t p = (s.prmodecont & 1u) ? s.prim : ((s.prim & 7u) | (s.prmode & ~7ull));
+        g_fb_stale[s.ctx[(p >> 9) & 1u].frame & 0x1FFu] = g_skip_frame;
+    }
+    if (!draws() || g_skip_frame) return true;  // the GIF path would draw nothing either
+    const Vertex first[3] = {v[0], v[1], v[2]};
+    if (hw::draw_on_cpu(s, first, 3)) return false;
+    const RenderDoing doing("native strips (hw::draw_strips)");
+    if (!hw::draw_strips(s, v, lens, n)) return false;
+    for (int k = 0; k < n; ++k) g_primitives += static_cast<std::uint64_t>(lens[k] - 2);
+    return true;
 }
 
 void write(std::uint32_t reg, std::uint64_t value) {
@@ -2214,6 +2244,7 @@ void serve_state(const void *payload) {
 }
 
 void state(ps2::state::Stream &s) {
+    ++g_clut_stamp;  // a restored state replaces g_state.clut
     s.tag("gs");
     if (!queue::active()) {
         render_state(s);

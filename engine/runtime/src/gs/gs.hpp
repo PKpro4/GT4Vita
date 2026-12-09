@@ -45,12 +45,17 @@ struct State {
 
 extern State g_state;
 extern std::uint32_t g_setup_generation;
+// Bumped before every change of g_state.clut by the CPU path (load_clut, state restore, hw materialize).
+extern std::uint32_t g_clut_stamp;
 std::uint8_t *memory();
 
 void init();
 void state(ps2::state::Stream &s);
 void reset();
 void write(std::uint32_t reg, std::uint64_t value);
+// Track A step 2 (PS2_NATIVE_BATCH=1, default off): native code hands over `n` triangle strips (lens[k] vertices each,
+// state as set by the last GIF writes). False: nothing was drawn, send the chunk down the GIF path.
+bool native_strips(const Vertex *v, const int *lens, int n);
 void signal(std::uint32_t reg, std::uint64_t value);
 void note_transfer(std::uint32_t reg, std::uint64_t value);
 void write_packed(std::uint32_t reg, const Reg128 &q);

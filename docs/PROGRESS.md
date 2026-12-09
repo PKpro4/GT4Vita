@@ -86,6 +86,12 @@ have no decomp source and need Ghidra/MIPS reading (T7). That is the next real s
   start constant 0x7FFFFFFF is a NaN on ARM). Rewrite: native/arm-compile/hot/checkHit_3E5FD8.cpp, ARM
   compile ok, synthetic triangle test ok. Hook OFF; needs shadow check (tolerance 1-2 ulp).
 
+- MSymbolMap::getSymbolName 0x327178: hand-written on the red-black-tree node layout (not the STL
+  templates), native/arm-compile/hot/getSymbolName_327178.cpp, ARM compile ok, hook OFF. Keeps the
+  original quirk (missing id: dump called, then end() node's key read).
+- ModelSet2::_render 0x455708: bytecode interpreter + VU0 frustum cull; analysed, NOT rewritten (low share,
+  cost is in callees): native/arm-compile/hot/ModelSet2_render_455708.md.
+
 ## Track A (written 2026-12-09, NOT run or measured: owner said no testing; all switches default OFF)
 Compile-checked only (Linux i386-gt4 runtime library; Vita runtime library, see commit message).
 | switch (options.txt) | what | log line | status |
@@ -98,8 +104,21 @@ Not done: a full Setup cache per (TEX0, CLUT, ALPHA, TEST) key (make_setup has s
 the oracle run first), static model buffers, CLUT/texture cache keyed on contents (steps 4-6).
 Continue: with a way to run (disc image on the PC or the Vita), turn each switch on separately and read its line against the
 baseline; for step 2 write the 27A8 caller.
-- MSymbolMap::getSymbolName 0x327178: hand-written on the red-black-tree node layout (not the STL
-  templates), native/arm-compile/hot/getSymbolName_327178.cpp, ARM compile ok, hook OFF. Keeps the
-  original quirk (missing id: dump called, then end() node's key read).
-- ModelSet2::_render 0x455708: bytecode interpreter + VU0 frustum cull; analysed, NOT rewritten (low share,
-  cost is in callees): native/arm-compile/hot/ModelSet2_render_455708.md.
+
+## Track C (CLUT cache, VU1 natives 2300 / 10A8) - code only, nothing run
+
+### PS2_CLUT_CACHE (default OFF; in engine/runtime/src/gs/hw/hw.cpp, commit 665a945 carried the code)
+Why the earlier PS2_CLUT_NOFLUSH broke colours: a batch resolves its palette (palette_row, texel/texels) when it is
+FLUSHED, from the live g_state.clut. Leaving a batch open across a CLUT load made it read the NEW palette.
+Fix (instead of skipping the flush blindly): before g_state.clut changes, the open batch's palette is copied to
+`g_clut_snap`; the batch's flush reads the copy (`clut_now()`), then drops it (`ClutSnapScope` in flush()).
+- Used only when the open batch reads a CPU palette (indexed texture, no kept-GPU CLUT, no colour filter) and draws
+  nowhere in the CLUT's bytes (same span test as batch_spares), at the two places that used to flush for a CLUT:
+  `clut_on_gpu` and `before_read(kWhyClut)`. Every other read/write still flushes as before.
+- A draw with different CLUT colours has a different Setup (CLUT content hash) so it cannot join the batch: it ends it,
+  and that flush uses the copy. Equal colours join; the copy holds equal data.
+- Log: `[hw] PS2_CLUT_CACHE on/off` at start, and `... since last: N CLUT loads left the open batch open` per report.
+- Compile-checked only (`clang -fsyntax-only` for the Linux runtime, no warnings from the new code). NOT measured, NOT
+  compared to the oracle path. To try: `PS2_CLUT_CACHE=1` in options.txt; if colours look wrong, remove it.
+- Known limit: the copy is 2 KB per CLUT load that needs it (cheap vs a GL submit); the 32-bit FNV hash collision risk
+  of the Setup compare already existed.

@@ -19,6 +19,11 @@ bool on();
 void init();
 
 void draw(const State &s, const Vertex *v, int count);
+// Track A step 2 (PS2_NATIVE_BATCH): `n` triangle strips of vertices already built by native code (no GIF
+// packet decode), strip k has lens[k] vertices (>= 3). Same pictures as the GIF path would give: each
+// triangle goes through draw() with st's attributes. Clip pre-pass: false and nothing drawn when any vertex
+// is outside the GS's 12.4 fixed point range (the caller then sends the chunk through the translated path).
+bool draw_strips(const State &st, const Vertex *v, const int *lens, int n);
 // True when this primitive is for the CPU rasterizer (small draws into pages whose CLUTs
 // the game loads right after drawing them); RAM is made ready for it.
 bool draw_on_cpu(const State &s, const Vertex *v, int count);
@@ -61,6 +66,7 @@ void stats();
 inline bool on() { return false; }
 inline void init() {}
 inline void draw(const State &, const Vertex *, int) {}
+inline bool draw_strips(const State &, const Vertex *, const int *, int) { return false; }
 inline bool draw_on_cpu(const State &, const Vertex *, int) { return false; }
 enum ReadWhy { kReadTransfer, kReadClut, kReadDisplay, kReadAll };
 inline void before_read(std::uint32_t, std::uint32_t, int = kReadAll) {}

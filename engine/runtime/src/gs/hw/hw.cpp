@@ -971,6 +971,7 @@ Setup g_setup{};
 // PS2_FAST_GIF (gs.cpp): g_setup_serial counts the values g_setup took (update_setup); a batch opened
 // by draw() remembers the one it copied (0: unknown), so draw() can tell "same Setup" without memcmp.
 std::uint32_t g_setup_serial = 1, g_batch_serial = 0;
+std::uint64_t g_native_strips_calls = 0;  // draw_strips calls that drew (Track A step 2)
 float g_ofx = 0, g_ofy = 0;
 bool g_iip = true, g_valid = false;
 double g_zscale = 1.0;
@@ -984,12 +985,52 @@ std::uint32_t z_max(std::uint32_t zpsm) {
     }
 }
 
-std::uint32_t clut_hash(std::uint32_t psm, std::uint32_t csa) {
+std::uint32_t clut_hash_compute(std::uint32_t psm, std::uint32_t csa) {
     const bool eight = psm == PSMT8 || psm == PSMT8H;
     const std::uint32_t first = eight ? 0u : (csa & 15u) * 16u, count = eight ? 256u : 16u;
     std::uint32_t h = 2166136261u;
     for (std::uint32_t i = 0; i < count; ++i) h = (h ^ g_state.clut[(first + i) & 511u]) * 16777619u;
     return h;
+}
+
+// Track A step 3 (PS2_STATE_CACHE=1, default off): the hash of the CLUT a Setup reads, remembered per
+// (8-bit or 4-bit, csa) until g_state.clut changes (g_clut_stamp), so a new Setup for the same palette does not
+// rescan 16 or 256 entries. Every 256th hit is recomputed and compared; a difference is logged and counted.
+std::uint32_t clut_hash(std::uint32_t psm, std::uint32_t csa) {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_STATE_CACHE");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_STATE_CACHE %s (CLUT hash memo per stamp)\n", b ? "on" : "off");
+        return b;
+    }();
+    if (!on) return clut_hash_compute(psm, csa);
+    struct Memo {
+        std::uint32_t stamp = 0, hash = 0;
+    };
+    static Memo memo[2][16];
+    static std::uint64_t hits = 0, misses = 0, bad = 0;
+    const bool eight = psm == PSMT8 || psm == PSMT8H;
+    Memo &m = memo[eight ? 1 : 0][eight ? 0 : (csa & 15u)];
+    if (m.stamp == g_clut_stamp) {
+        ++hits;
+        if (hits % 256 == 0) {
+            const std::uint32_t h = clut_hash_compute(psm, csa);
+            if (h != m.hash) {
+                ++bad;
+                std::fprintf(stderr, "[hw] PS2_STATE_CACHE MISMATCH stamp %u psm %02X csa %u (%llu so far)\n", g_clut_stamp, psm, csa, static_cast<unsigned long long>(bad));
+                m.hash = h;
+            }
+            if (hits % (256 * 400) == 0)
+                std::fprintf(stderr, "[hw] PS2_STATE_CACHE %llu hits, %llu misses, %llu mismatches\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(misses),
+                             static_cast<unsigned long long>(bad));
+            return h;
+        }
+        return m.hash;
+    }
+    ++misses;
+    m.hash = clut_hash_compute(psm, csa);
+    m.stamp = g_clut_stamp;
+    return m.hash;
 }
 
 Setup make_setup(const State &st) {
@@ -2633,17 +2674,41 @@ struct Bound {
     float pc[4] = {};       // u_pc
 };
 
+// ---- Track C: PS2_CLUT_CACHE (default OFF). A batch resolves its palette (palette_row, texel) when it is flushed, from
+// g_state.clut, so every CLUT load had to flush the open batch first (test 62: 6-19 s of 30 s). With the cache on, a CLUT
+// load that does not touch the open batch's destination copies g_state.clut to g_clut_snap just before it changes, leaves
+// the batch open, and the batch's flush reads the copy (clut_now). The batch's Setup holds the CLUT's content hash, so a
+// draw with other colours cannot join it: it ends the batch first, whose flush clears the copy.
+bool clut_cache_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_CLUT_CACHE");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_CLUT_CACHE %s (open batches stay open over CLUT loads, palette copied)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
+}
+std::uint32_t g_clut_snap[512];
+bool g_clut_snap_live = false;  // g_clut_snap holds the CLUT the open batch's draws saw
+bool g_clut_in_flush = false;   // a batch with a copy is being drawn: read the copy
+std::uint64_t g_clut_cache_spared = 0, g_clut_cache_spared_shown = 0;  // flushes not made
+inline const std::uint32_t *clut_now() { return g_clut_in_flush ? g_clut_snap : g_state.clut; }
+struct ClutSnapScope {  // in flush(): the batch being drawn reads its copy; afterwards the copy is gone
+    ClutSnapScope() { g_clut_in_flush = g_clut_snap_live; }
+    ~ClutSnapScope() { g_clut_in_flush = g_clut_snap_live = false; }
+};
+
 std::uint32_t texel(const Setup &s, std::uint32_t raw) {
     switch (s.tpsm) {
     case PSMCT32: case PSMZ32: return raw;
     case PSMCT24: case PSMZ24: return (raw & 0xFFFFFFu) | (((s.aem && !(raw & 0xFFFFFFu)) ? 0u : s.ta0) << 24);
     case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: return expand16(raw, s.ta0, s.ta1, s.aem);
     case PSMT8: case PSMT8H: {
-        const std::uint32_t e = g_state.clut[raw & 255u];
+        const std::uint32_t e = clut_now()[raw & 255u];
         return s.cpsm == PSMCT32 || s.cpsm == PSMCT24 ? e : expand16(e, s.ta0, s.ta1, s.aem);
     }
     case PSMT4: case PSMT4HL: case PSMT4HH: {
-        const std::uint32_t e = g_state.clut[((s.csa & 15u) * 16u + (raw & 15u)) & 511u];
+        const std::uint32_t e = clut_now()[((s.csa & 15u) * 16u + (raw & 15u)) & 511u];
         return s.cpsm == PSMCT32 || s.cpsm == PSMCT24 ? e : expand16(e, s.ta0, s.ta1, s.aem);
     }
     default: return raw;
@@ -2656,13 +2721,13 @@ void texels(const Setup &s, std::uint32_t *px, std::uint32_t n) {
     case PSMCT32: case PSMZ32: return;
     case PSMT8: case PSMT8H:
         if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24)
-            for (std::uint32_t i = 0; i < n; ++i) px[i] = g_state.clut[px[i] & 255u];
+            for (std::uint32_t i = 0; i < n; ++i) px[i] = clut_now()[px[i] & 255u];
         else
             for (std::uint32_t i = 0; i < n; ++i) px[i] = texel(s, px[i]);
         return;
     case PSMT4: case PSMT4HL: case PSMT4HH:
         if (s.cpsm == PSMCT32 || s.cpsm == PSMCT24) {
-            const std::uint32_t *clut = g_state.clut + (s.csa & 15u) * 16u;
+            const std::uint32_t *clut = clut_now() + (s.csa & 15u) * 16u;
             for (std::uint32_t i = 0; i < n; ++i) px[i] = clut[px[i] & 15u];
         } else {
             for (std::uint32_t i = 0; i < n; ++i) px[i] = texel(s, px[i]);
@@ -2789,7 +2854,7 @@ float palette_row(const Setup &s) {
     const bool four = s.tpsm == PSMT4 || s.tpsm == PSMT4HL || s.tpsm == PSMT4HH;
     const bool wide = s.cpsm == PSMCT32 || s.cpsm == PSMCT24;
     for (std::uint32_t i = 0; i < (four ? 16u : 256u); ++i) {
-        const std::uint32_t e = four ? g_state.clut[((s.csa & 15u) * 16u + i) & 511u] : g_state.clut[i];
+        const std::uint32_t e = four ? clut_now()[((s.csa & 15u) * 16u + i) & 511u] : clut_now()[i];
         row[i] = wide ? e : expand16(e, s.ta0, s.ta1, s.aem);
     }
     return palette_row(row);
@@ -2850,6 +2915,7 @@ void materialize_clut(int why) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c.t->tex, 0);
     glReadPixels(static_cast<GLint>(c.ox), static_cast<GLint>(c.oy), 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px);
 #endif
+    ++g_clut_stamp;
     for (std::uint32_t i = 0; i < 256; ++i) g_state.clut[i] = px[(i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1)];
 }
 
@@ -3928,6 +3994,21 @@ bool batch_spares(std::uint32_t first, std::uint32_t end) {
                 .hits(first, end);
 }
 
+// PS2_CLUT_CACHE: an open batch that reads a CPU palette (not kept-on-GPU CLUT, not the colour filter) and draws nowhere in
+// bytes [first, end) may stay open over the CLUT load about to change g_state.clut: its palette is copied first (once).
+bool clut_cache_spares(std::uint32_t first, std::uint32_t end) {
+    const Batch &b = g_batch;
+    if (!clut_cache_on() || !b.open || b.s.gpu_clut || b.s.lut || !indexed(b.s.tpsm)) return false;
+    if (span_of(b.s.fbp, b.s.fbw, b.s.fpsm, 0, 0, std::max<std::uint32_t>(b.s.fbw, 1) * 64, static_cast<std::uint32_t>(std::max(0.0f, std::ceil(b.maxy))) + 1).hits(first, end))
+        return false;
+    if (!g_clut_snap_live) {
+        std::memcpy(g_clut_snap, g_state.clut, sizeof g_clut_snap);
+        g_clut_snap_live = true;
+    }
+    ++g_clut_cache_spared;
+    return true;
+}
+
 }  // namespace
 
 bool on() { return g_wanted && !g_broken; }
@@ -4012,6 +4093,7 @@ bool into_page(Batch &b) {
 
 void flush() {
     if (!g_batch.open) return;
+    const ClutSnapScope clut_snap_scope;  // PS2_CLUT_CACHE: read the batch's palette copy, then drop it
     g_batch.open = false;
     if (g_batch.v.empty()) return;
     apply_written();
@@ -4185,11 +4267,33 @@ void draw(const State &st, const Vertex *v, int count) {
     }
 }
 
+bool draw_strips(const State &st, const Vertex *v, const int *lens, int n) {
+    if (!g_ready && !ensure()) return false;
+    int total = 0;
+    for (int k = 0; k < n; ++k) {
+        if (lens[k] < 3) return false;
+        total += lens[k];
+    }
+    for (int i = 0; i < total; ++i)
+        if (v[i].x > 0xFFFFu || v[i].y > 0xFFFFu) return false;  // clip pre-pass: the guard band is 12.4 fixed point in 16 bits
+    State s = st;
+    s.prim = (s.prim & ~7ull) | 3ull;  // triangles: the provoking vertex (last) is the same as in a strip
+    const Vertex *p = v;
+    for (int k = 0; k < n; ++k, p += lens[k - 1])
+        for (int i = 2; i < lens[k]; ++i) {
+            // strip winding alternates; the GS does not cull, so only the vertex order for flat colour matters
+            const Vertex tri[3] = {p[i - 2], p[i - 1], p[i]};
+            draw(s, tri, 3);
+        }
+    ++g_native_strips_calls;
+    return true;
+}
+
 void before_read(std::uint32_t first, std::uint32_t end, int why) {
     if (!g_ready) return;
     if (why != kWhyWrite && end - first < kMemorySize) trace("CPU reads bytes %X-%X (%s)", first, end, kWhyName[why]);
     if (end - first < kMemorySize) check_depth({first, end}, "the CPU reads or writes a Z buffer (depth is kept on the GPU only)");
-    if (!((g_batch.s.lut || (why == kWhyClut && clut_noflush())) && batch_spares(first, end))) flush();  // a filter batch stays open over the CLUT loads between its blocks
+    if (!((g_batch.s.lut || (why == kWhyClut && clut_noflush())) && batch_spares(first, end)) && !(why == kWhyClut && clut_cache_spares(first, end))) flush();  // a filter batch stays open over the CLUT loads between its blocks
     apply_written();
     for (auto &t : g_targets)
         if (t->dirty && t->span.hits(first, end)) {
@@ -4349,7 +4453,7 @@ bool clut_on_gpu(std::uint32_t cbp) {
     // Draws so far must be in GL before its pixels are looked for. A batch of strips reading
     // kept CLUTs (or of filter blocks) stays open (the next one joins it) unless it draws where
     // this CLUT lies: what GT4 drew into the CLUT's target went out when that batch began.
-    if (!batch_spares(first, end)) flush();
+    if (!batch_spares(first, end) && !clut_cache_spares(first, end)) flush();
     apply_written();
     Target *found = nullptr;
     for (auto &tp : g_targets) {
@@ -4643,6 +4747,7 @@ void frame_shown() {
 
 void reset() {
     g_gpu_clut.on = false;  // GS memory was cleared or replaced (a save state loads g_state.clut itself)
+    g_clut_snap_live = false;
     g_batch.open = false;
     g_batch.v.clear();
     g_written.clear();
@@ -4897,6 +5002,11 @@ void stats() {
         lost_shown = g_count.gpu_clut_lost;
         std::copy(std::begin(g_clut_ram), std::end(g_clut_ram), g_clut_ram_shown);
         std::copy(std::begin(g_clut_refused), std::end(g_clut_refused), g_clut_refused_shown);
+    }
+    if (clut_cache_on()) {
+        std::fprintf(stderr, "[hw] PS2_CLUT_CACHE since last: %llu CLUT loads left the open batch open (palette copied), instead of a flush each\n",
+                     static_cast<unsigned long long>(g_clut_cache_spared - g_clut_cache_spared_shown));
+        g_clut_cache_spared_shown = g_clut_cache_spared;
     }
     {
         static Counters shown{};
