@@ -41,3 +41,8 @@ Start the native renderer now, in small steps that can each be checked on the Vi
 ## First message to send me when you start
 State which of 1-6 you are doing, the exact files you will touch, how you will measure it, and the switch name.
 Then do step 1 only.
+
+## Keep docs/PROGRESS.md up to date
+After every step write (or update) `docs/PROGRESS.md`: what is done, the measured numbers (before/after), the
+switch names, what the next step is, and what you are waiting for from the owner (e.g. a Vita log). A startup hook
+shows this file at the start of every session, including `claude --resume`, so it must always say where to continue.

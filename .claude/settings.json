@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && echo '== GT4Vita: current assignment (docs/NEXT_TASK.md) ==' && cat docs/NEXT_TASK.md && if [ -f docs/PROGRESS.md ]; then echo; echo '== Progress so far (docs/PROGRESS.md): continue from here ==' && cat docs/PROGRESS.md; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
