@@ -22,6 +22,7 @@ void vu1_EA8D51D75C3E157A(ps2::Vu0Regs &r, std::uint8_t *mem);
 void vu1_7C1969F9A38C9E08(ps2::Vu0Regs &r, std::uint8_t *mem);
 void vu1_8173AC7BCA9D4BE3(ps2::Vu0Regs &r, std::uint8_t *mem);
 void vu1_89B84D28372F6172(ps2::Vu0Regs &r, std::uint8_t *mem);
+void vu1_6CD954479A2A5D0E(ps2::Vu0Regs &r, std::uint8_t *mem);
 }
 
 using namespace ps2;
@@ -193,13 +194,25 @@ static const Ent kEnts[] = {
     {"2058", 0x2058, gen::vu1_7C1969F9A38C9E08, gt4native::vu1_2058},
     {"1B88", 0x1B88, gen::vu1_8173AC7BCA9D4BE3, gt4native::vu1_1B88},
     {"1508", 0x1508, gen::vu1_89B84D28372F6172, gt4native::vu1_1508},
+    {"10A8", 0x10A8, gen::vu1_6CD954479A2A5D0E, gt4native::vu1_10A8},
 };
-static const int kNE = 10;
+static const int kNE = 11;
 static int ent_of(std::uint32_t pc) { for (int i = 0; i < kNE; ++i) if (kEnts[i].pc == pc) return i; return -1; }
 
 // make the registers the host leaves for stub `e` (27A8 state is what make() builds)
 static void prep_stub(Chunk &c, int e) {
     if (e == 0 || e == 7) return;
+    if (e == 10) {  // 10A8 lighting loop: floats around vi2, a small loop count at 192(vi2), a random JR target
+        const std::uint32_t i2 = rnd() % 1024;
+        c.r.vi[2] = static_cast<std::uint16_t>(i2);
+        for (std::uint32_t k = 0; k < 210; ++k) {
+            const bool ext = rnd() % 10 == 0;
+            put(c.mem, i2 + k, fb(ext ? extreme() : frnd(-2, 2)), fb(ext ? extreme() : frnd(-2, 2)), fb(ext ? extreme() : frnd(-2, 2)), fb(ext ? extreme() : frnd(0, 2)));
+        }
+        { std::uint32_t v = (rnd() & 0xFFFF0000u) | (1 + rnd() % 6); std::memcpy(c.mem + ((i2 + 192u) & 1023u) * 16u, &v, 4); }
+        c.r.vi[15] = (rnd() % 3) ? 0x387 : static_cast<std::uint16_t>(rnd());
+        return;
+    }
     if (e == 9) { c.r.vi[2] = static_cast<std::uint16_t>(g_top); c.r.vi[15] = static_cast<std::uint16_t>(rnd()); if (rnd() % 3) c.r.vi[15] = 0x387; return; }
     for (auto &w : c.r.vf[2].w) w = rnd();  // loaded by the stub
     c.r.vi[2] = (e == 2) ? static_cast<std::uint16_t>(g_top) : static_cast<std::uint16_t>(rnd());
@@ -257,6 +270,7 @@ int main(int argc, char **argv) {
         int e = (rnd() % 3 == 0) ? 0 : static_cast<int>(rnd() % 5);
         if (getenv("PLAIN")) e = (rnd() & 1) ? 7 : 8;
         if (getenv("STAGE")) e = 9;
+        if (getenv("LIGHT")) e = 10;
         prep_stub(base, e);
         ++per_mode[mode];
         const std::uint32_t top = g_top;
@@ -284,7 +298,7 @@ int main(int argc, char **argv) {
                 break;
             }
             (void)pc0; (void)top; (void)expect_out; (void)extent_bad; (void)extent_n;
-            if (et < 0 || getenv("STAGE")) break;
+            if (et < 0 || getenv("STAGE") || getenv("LIGHT")) break;
             e = ent_of(static_cast<std::uint32_t>(et));
         }
     }
@@ -292,7 +306,7 @@ int main(int argc, char **argv) {
     for (int m = 0; m < kModes; ++m) std::printf("  mode %d: %ld chunks\n", m, per_mode[m]);
     const char *cn[] = {"calls", "native", "vertices", "strips", "culled", "trivial", "clipper fb", "shape fb", "strips#", "table", "overlap", "state", "guard pass"};
     for (int k = 0; k < kNE; ++k) {
-        const int idx = k == 0 ? gt4native::kE27A8 : k == 1 ? gt4native::kE1C78 : k == 2 ? gt4native::kE1C58 : k == 3 ? gt4native::kE1C50 : k == 4 ? gt4native::kE1C48 : k == 5 ? gt4native::kE2978 : k == 6 ? gt4native::kE2908 : k == 7 ? gt4native::kE2058 : k == 8 ? gt4native::kE1B88 : gt4native::kE1508;
+        const int idx = k == 0 ? gt4native::kE27A8 : k == 1 ? gt4native::kE1C78 : k == 2 ? gt4native::kE1C58 : k == 3 ? gt4native::kE1C50 : k == 4 ? gt4native::kE1C48 : k == 5 ? gt4native::kE2978 : k == 6 ? gt4native::kE2908 : k == 7 ? gt4native::kE2058 : k == 8 ? gt4native::kE1B88 : k == 9 ? gt4native::kE1508 : gt4native::kE10A8;
         std::printf("%s: compared %ld:", kEnts[k].name, cmp[k]);
         for (int i = 0; i < gt4native::kCounters; ++i) std::printf(" %s %llu", cn[i], (unsigned long long)gt4native::g_counters[idx][i]);
         std::printf("\n");

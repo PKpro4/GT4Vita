@@ -122,3 +122,16 @@ Fix (instead of skipping the flush blindly): before g_state.clut changes, the op
   compared to the oracle path. To try: `PS2_CLUT_CACHE=1` in options.txt; if colours look wrong, remove it.
 - Known limit: the copy is 2 KB per CLUT load that needs it (cheap vs a GL submit); the 32-bit FNV hash collision risk
   of the Setup compare already existed.
+
+### Track C: VU1 native for entry 10A8 (done) and 2300 (not done)
+- 10A8 (key 6CD954479A2A5D0E, stage B environment/specular lighting loop): hand-written in the gitignored
+  engine/games/gt4/vu1_natives.cpp (`entry_10A8`, registered as "entry 10A8", on with PS2_VU_NATIVE=1 like the others, limit
+  with PS2_VU_NATIVE_ONLY). Made by mechanical conversion of the translated function (same operations/order, registers as locals,
+  no flag pipe: the program reads no MAC/STATUS/CLIP). ERLENG's P uses the translated one's host-float formula; RSQRT's Q is
+  visible at 1218 as in the translated one. Synthetic harness only (no game, no device): `LIGHT=1 bash native/tools/vu1native/build.sh
+  200000 7` -> 200000 chunks, 0 mismatches (all vf, acc, vi, q/p/i, memory, escape pc; STATUS excluded as for the others).
+  Harness change committed (native/tools/vu1native/harness.cpp: entry 10A8, LIGHT mode). Vita compile of the natives object: ok.
+  Speed not measured. Not on the device yet: first Vita run should keep PS2_VU_NATIVE_CHECK=1 for a while.
+- 2300 (clip draw loop, no cull): NOT written. Unlike 10A8 it reads CLIP flags (FCGET/FCAND history), has a Q pipeline (DIV, latency 7),
+  stalls and a clipper escape (L2FE0), so it needs the analytic latency model that 27A8 got from long testing, not a mechanical
+  conversion; expected gain is small (VU1 is not the race limit). Do it after the render thread is fixed.
