@@ -42,9 +42,27 @@ Use three levels, cheapest first. Record the results of each in PROGRESS.md.
    and for *relative* comparison (build A vs build B, same machine, same scenario), never quote its fps as the
    Vita's. It may also crash for emulator reasons unrelated to the port (PaRappa 2 hit that: a Vita3K start crash
    after "GS created"); if so, say so in PROGRESS.md and rely on level 1.
-3. **Real Vita**: only the owner can do this. Do it only after levels 1 and 2 pass, and only for the numbers
-   nothing else can give (true fps, GXM behaviour, memory). When you need it, tell the owner exactly which build and
-   which switches to test and which log lines to send back. Keep working on other steps while you wait.
+3. **Real Vita, connected to this PC (the owner plugs it in; the game is installed on it, title id GT4V00001).**
+   The owner has authorised you to use the connected Vita yourself for GT4Vita testing, without asking each time.
+   Find out which connection exists and use the best one, in this order:
+   - **vitacompanion** (if installed on the Vita; FTP on port 1337, command port 1338; commands like launching and
+     closing an app by title id): fully automatic: push the new VPK/eboot and options.txt, launch GT4V00001, wait,
+     pull `log.txt`, screenshots and any `*.psp2dmp`, close the app.
+   - **VitaShell FTP over Wi-Fi** (VitaShell, press SELECT for the FTP address) or **VitaShell USB mode** (the Vita's
+     `ux0:` shows up as a drive on Linux): copy files (`ux0:data/gt4vita/`: options.txt, patches, logs) automatically,
+     but installing a new VPK and starting the game then needs the owner to press buttons on the Vita. Reduce that to
+     the minimum: build so that the new eboot replaces the installed one by file copy into the app folder
+     (`ux0:app/GT4V00001/eboot.bin`) when possible, and only a manual launch is left; or batch many switch-gated
+     changes into one build so the owner has to do it as rarely as possible.
+   - **No connection found** (check `lsusb`, `ip neigh`, ask nothing else): say so in PROGRESS.md and continue at
+     levels 1-2.
+   Per Vita run: record fps (the heartbeat/stage-sampler lines), the per-stage timings, crash dumps, and one
+   screenshot if possible. Use real Vita numbers as the truth; use levels 1-2 to decide what to test next.
+   Limits on the Vita (hard): only touch `ux0:app/GT4V00001`, `ux0:data/gt4vita`, `ux0:data/shader_cache/GT4V00001`
+   and the ISO/logs there. Never touch other apps or their save data, never format, reboot or change firmware,
+   plugins or settings (`ur0:`, `tai`), never delete files you did not create. If a copy would overwrite something
+   outside these paths, stop and tell the owner. Keep a copy of the previous working eboot (`eboot.bin.prev`) before
+   every replacement, so a broken build can be undone.
 
 Every change is reported in PROGRESS.md as: switch name, what was measured at levels 1/2/3 before and after,
 picture identical yes/no, status (on by default / off / reverted).
@@ -90,4 +108,4 @@ Expect wins from a handful of hot functions, not from converting the whole game.
 
 ## Start
 First message: list the three test levels you can actually run on this Linux machine (PC build? Vita3K? ) and what is
-missing for each, then do Track A step 1 and Track B step 1 in parallel, and run them through levels 1 and 2.
+missing for each, also say which Vita connection (vitacompanion / FTP / USB) you can see, then do Track A step 1 and Track B step 1 in parallel, and run them through levels 1 and 2.
