@@ -12,6 +12,7 @@
 #endif
 #ifdef __vita__
 #include <psp2/kernel/cpu.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <pthread.h>
 #endif
@@ -85,6 +86,25 @@ std::uint64_t g_last = 0;
 std::vector<std::uint32_t> g_pixels;
 bool g_gpu_present = false;
 bool g_vitagl = false;
+
+#if defined(__vita__) && defined(PS2_HW)
+// PS2_ADAPTIVE_VSYNC (default on, 0 = always wait for the vertical blank as before): a frame that took longer than one
+// 60 Hz refresh is shown at once instead of waiting for the next blank, so a 40 ms frame is not stretched to 50 ms
+// (PaRappa 2 lessons, section 6: its "27 fps scenes" were vsync quantisation). Frames on time still wait.
+void swap_adaptive() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_ADAPTIVE_VSYNC");
+        const bool b = !e || std::strcmp(e, "0") != 0;
+        std::fprintf(stderr, "[window] PS2_ADAPTIVE_VSYNC %s (late frames are shown without waiting for the blank)\n", b ? "on" : "off");
+        return b;
+    }();
+    static std::uint64_t last = 0;
+    const std::uint64_t now = sceKernelGetProcessTimeWide();
+    if (on) vglWaitVblankStart(last && now - last > 16800u ? GL_FALSE : GL_TRUE);
+    vglSwapBuffers(GL_FALSE);
+    last = sceKernelGetProcessTimeWide();
+}
+#endif
 
 #if defined(__vita__) && defined(PS2_HW)
 // PS2_GS=hw on the Vita: vitaGL draws the frames, so no SDL renderer (it would claim GXM).
@@ -313,7 +333,7 @@ void present() {
     if (g_gpu_present) {
         ps2::present_frame();
 #if defined(__vita__) && defined(PS2_HW)
-        if (g_vitagl) vglSwapBuffers(GL_FALSE);
+        if (g_vitagl) swap_adaptive();
 #endif
         return;
     }
@@ -906,7 +926,7 @@ int run_window(const std::function<int()> &emulate) {
         poll();
         const ps2::Rendered rendered = ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0);
 #if defined(__vita__) && defined(PS2_HW)
-        if (rendered == ps2::Rendered::presented && g_vitagl) vglSwapBuffers(GL_FALSE);
+        if (rendered == ps2::Rendered::presented && g_vitagl) swap_adaptive();
 #endif
         if (rendered == ps2::Rendered::idle) ps2::wait_render_work(4);
     }
