@@ -79,3 +79,9 @@ No shadow harness was built for 0x395760: its input (RunwayData::search result) 
 standalone PC comparison would only test float copies. Honest result: the decomp-backed hot functions are wrappers
 or hardware/waiting code; the real Track B wins (checkHit 0x3E5FD8, ModelSet2::_render 0x455708, getSymbolName 0x327178)
 have no decomp source and need Ghidra/MIPS reading (T7). That is the next real step.
+## Track B3 (Ghidra reading of the source-less hot functions; nothing was run)
+- Scratch Ghidra project copy lives outside the repo; only own rewritten C++ is committed.
+- RunwayData::checkHit 0x3E5FD8: the gt4-decomp tree DOES have an (unmatched) functional attempt;
+  checked it against the Ghidra reading of the real code and fixed 2 differences (type/flags are floats,
+  start constant 0x7FFFFFFF is a NaN on ARM). Rewrite: native/arm-compile/hot/checkHit_3E5FD8.cpp, ARM
+  compile ok, synthetic triangle test ok. Hook OFF; needs shadow check (tolerance 1-2 ulp).
