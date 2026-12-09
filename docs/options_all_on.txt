@@ -2,6 +2,14 @@
 # Copy to ux0:data/gt4vita/options.txt. Nothing here has been run or measured. If the picture breaks,
 # delete lines (the log says which switch each [gs]/[hw]/[vu] line belongs to). Known-bad ones are NOT listed:
 # PS2_CLUT_NOFLUSH (broke colours), PS2_AUDIO_RT (slow-motion audio), PS2_GPU_FRESH_MERGE (default off).
+# STABILITY (host/stability.cpp, Vita): a crash writes crash.txt (pc/lr/fault address/guest PC) in data/gt4vita; the log is flushed every
+# second and synced to the card every PS2_LOG_SYNC=15 s (0 = no sync); [watchdog] lines appear when nothing changes for 5 s;
+# [stability] unknown option lines name typos in this file. SAFE MODE: add the single line PS2_SAFE=1 below and every experimental
+# switch (RENDERER, NATIVE_BATCH, STATE_CACHE, CLUT_CACHE, CLUT_SAME, STATIC_MODELS, VU_MEMO, ...) is ignored and the default-on
+# speedups (GL_CACHE, ADAPTIVE_VSYNC, DISC_CACHE, RING_SPIN) are turned off; proven switches (GS, FAST_*, VU_NATIVE) stay.
+# PS2_SAFE=1
+PS2_LOG_SYNC=15
+# Proven / baseline (kept from earlier tests)
 PS2_GS=hw
 PS2_MOVIE_SKIP_B=1
 PS2_VU_NATIVE=1

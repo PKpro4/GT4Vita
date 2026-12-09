@@ -189,7 +189,7 @@ if(PS2_GENERATED)
     if(VITA)
         # The Vita app: the SDL2 frontend plus host/vita.cpp (log, options file, paths under
         # ux0:data/gt4vita), packed as a VPK. ATTRIBUTE2=12 asks for the extended memory budget.
-        target_sources(ps2run PRIVATE host/vita.cpp)
+        target_sources(ps2run PRIVATE host/vita.cpp host/stability.cpp)
         target_compile_options(ps2run PRIVATE -fschedule-insns -fgcse)  # as ps2runtime
         # libgcc and libstdc++ reach pthread through weak references, which a static link leaves
         # at 0 unless something else pulls those functions in. They decide whether threads

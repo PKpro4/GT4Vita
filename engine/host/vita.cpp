@@ -9,6 +9,7 @@
 //   card.ps2     memory card
 
 #include "vita.hpp"
+#include "stability.hpp"
 
 #include "ps2/memory.hpp"
 #include "ps2/platform.hpp"
@@ -255,6 +256,8 @@ void vita_setup(int &argc, char **&argv) {
             setenv(line.substr(0, eq).c_str(), line.substr(eq + 1).c_str(), 1);
         }
     }
+    stability_options();  // PS2_SAFE=1, warnings for unknown PS2_ keys
+    stability_start(kDir.c_str());  // crash report, log flush timer, stall watchdog
     // Test 42 ran it, all ranges at once, on every start and the Vita crashed: on request only.
     if (const char *e = std::getenv("PS2_PROBE_ADDR"); e && *e == '1') probe_fixed_addresses();
     const char *iso = std::getenv("GT4_ISO");
