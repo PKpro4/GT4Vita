@@ -38,3 +38,25 @@ or the Vita.** The old hw renderer stays the oracle and the fallback; the switch
 4. If the picture differs: switch off. Suspect order: state dropping (a register with a hidden side effect), then batches.
 
 PC check: `bash native/tools/render_check/build.sh` (no game, no GL).
+
+
+## Status table (Worker R, after the test 66 log)
+
+Root cause of "0 batches" in test 66: both batch decoders (`gs::native_packet`, `render::geometry_packet`) only accepted GIF tags with
+REGS = ST/RGBAQ/XYZ2 (0x512). The real GT4 VU1 chunks are ST/RGBAQ/**XYZF2** (0x412, NATIVE_RENDERER_DESIGN.md row 0xF1: z is 24 bit
+in bits 4..27 of word 2, fog in bits 4..11 of word 3). Nothing ever matched, so state dropping ran alone. Both decoders now take 0x412
+(own fog per vertex, no patching from the GS fog register) and 0x512; PC check covers both shapes (200 + 200 packets, vertex-level compare).
+
+| Item | State | Switch |
+|---|---|---|
+| VU chunk -> vertex batch on the VU thread (XYZF2 + XYZ2) | done, fixed this round, PC-checked, never run on the game | PS2_RENDERER=native |
+| Lazy-leader GS state dropping | done (worked in test 66: about 18-40% of writes dropped) | PS2_RENDERER=native |
+| GS feature counters | done (test 66: only CT32 textures, modulate, DATE, alpha common) | always with native |
+| PS2_RENDER_DEBUG: per reason counts (why a chunk was not converted / why the draw was refused), sampled batch-vs-original compare, `[render-debug]` line every 30 s | done | PS2_RENDER_DEBUG=1 |
+| Skip VU1 work for repeated chunks: whole-state memo (regs + 16 KB memory + TOP/ITOP hashed, outputs and kicks replayed, every 32nd hit re-run and compared, self-off after 3 mismatches), `[vu-memo]` line | done, risky, never run | PS2_VU_MEMO=1 |
+| Cached per-model vertex buffers + GPU matrix transform + GPU clip/cull | **not built, and cannot be finished safely without a run.** It needs (1) the pre-transform model data of every 27A8 variant (6 draw variants, morph, lit kinds, strip table, clipper fan) re-expressed as a vertex shader that matches the VU1 program bit for bit in fixed point, (2) the VU1 program skipped with its live-out registers replayed, (3) a way to compare picture against the oracle. The memo line (hit rate on real races) and `[render-debug]` compare are what decide whether it is worth it: if repeated inputs are rare in races, a VBO cache gains nothing. | none yet |
+| NEON draw stage | not written (not useful while the render thread is the limit) | - |
+
+Honest completion: about 75% of the scope is written; the remaining 25% is exactly the part that needs a measured Vita log first.
+
+Next Vita test: `PS2_RENDERER=native PS2_RENDER_DEBUG=1 PS2_VU_MEMO=1`; read `[render-debug]` (tried / succeeded / reasons) and `[vu-memo]` (hit rate, MISMATCHES).

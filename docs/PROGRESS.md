@@ -235,3 +235,6 @@ Per program call the profile did 4 clock reads (0.7 us each on the Vita) + 3 mut
 - `PS2_VU_CHECK_THROTTLE=1` (default on): after 4096 clean checks the every-64th-call check of the hand-written programs (two program runs + three 16 KB copies) runs 16x less often.
 - `PS2_VU_DEBUG=1`: `[vu-debug]` lines per change every 30 s (registry `vu::register_debug`, other workers can add theirs).
 - Not done (blind): skipping/merging repeated 27A8 chunks (40% of chunks had inputs seen before) needs a replay cache of kicks + live-out registers; not safe to write without a run. 10A8 vs translated speed is checked by the PC harness bench (see below if recorded).
+
+## Worker R
+XYZF2 (0x412) decoders fixed (root cause of 0 batches), PS2_RENDER_DEBUG, PS2_VU_MEMO; GPU transform not built (see RENDERER_REWRITE.md status table). Commit 1eb16d6.
