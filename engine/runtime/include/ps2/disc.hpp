@@ -25,6 +25,7 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
 bool is_open();
 bool read(std::uint32_t sector, std::uint32_t count, void *out);
 bool ready(std::uint32_t sector, std::uint32_t count);
+void report();  // PS2_SPEED_DEBUG: disc read cache counters
 std::optional<Entry> find(const std::string &path);
 std::uint32_t layer1_start();
 std::uint64_t sector_count();

@@ -6,7 +6,10 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <map>
+#include <vector>
+#include <mutex>
 
 namespace ps2::disc {
 
@@ -17,6 +20,56 @@ Probe g_probe;
 std::uint64_t g_size = 0;
 std::uint32_t g_layer1 = 0;
 std::map<std::string, Entry> g_index;
+
+// PS2_DISC_CACHE (default on; 0 = off): the Vita reads the image with one sceIoPread per request, and the game's
+// streaming asks for small pieces. Requests of up to 256 KB are served from 256 KB aligned chunks (8 kept,
+// least recently used goes first); bigger ones read straight through. The bytes are the same.
+constexpr std::size_t kChunk = 256 * 1024, kChunks = 8;
+struct Chunk {
+    std::uint64_t at = ~0ull, used = 0;
+    std::size_t got = 0;
+    std::vector<std::uint8_t> data;
+};
+Chunk g_chunks[kChunks];
+std::mutex g_chunk_mutex;
+std::uint64_t g_chunk_clock = 0, g_chunk_hits = 0, g_chunk_loads = 0, g_chunk_direct = 0;
+bool cache_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_DISC_CACHE");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+std::size_t cached_read(std::uint64_t offset, void *out, std::size_t bytes) {
+    auto *dst = static_cast<std::uint8_t *>(out);
+    std::size_t done = 0;
+    std::lock_guard<std::mutex> lock(g_chunk_mutex);
+    while (done < bytes) {
+        const std::uint64_t pos = offset + done, base = pos / kChunk * kChunk;
+        Chunk *c = nullptr;
+        for (Chunk &k : g_chunks)
+            if (k.at == base) c = &k;
+        if (c) {
+            ++g_chunk_hits;
+        } else {
+            c = &g_chunks[0];
+            for (Chunk &k : g_chunks)
+                if (k.used < c->used) c = &k;
+            if (c->data.empty()) c->data.resize(kChunk);
+            c->got = g_reader(base, c->data.data(), kChunk);
+            c->at = base;
+            ++g_chunk_loads;
+        }
+        c->used = ++g_chunk_clock;
+        const std::size_t in = static_cast<std::size_t>(pos - base);
+        if (in >= c->got) break;
+        const std::size_t n = std::min(bytes - done, c->got - in);
+        std::memcpy(dst + done, c->data.data() + in, n);
+        done += n;
+        if (c->got < kChunk) break;
+    }
+    return done;
+}
 
 std::uint32_t u32(const std::uint8_t *p) {
     std::uint32_t v;
@@ -123,9 +176,23 @@ bool is_open() { return static_cast<bool>(g_reader); }
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
     if (!g_reader) return false;
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
-    const std::size_t got = g_reader(static_cast<std::uint64_t>(sector) * kSector, out, want);
+    const std::uint64_t offset = static_cast<std::uint64_t>(sector) * kSector;
+    const bool cached = !g_probe && want <= kChunk && cache_on();
+    if (!cached) {
+        std::lock_guard<std::mutex> lock(g_chunk_mutex);
+        ++g_chunk_direct;
+    }
+    const std::size_t got = cached ? cached_read(offset, out, want) : g_reader(offset, out, want);
     if (got < want) std::memset(static_cast<std::uint8_t *>(out) + got, 0, want - got);
     return got > 0 || !count;
+}
+
+void report() {
+    static const bool dbg = [] { const char *e = std::getenv("PS2_SPEED_DEBUG"); return e && *e && *e != '0'; }();
+    if (!dbg) return;
+    std::lock_guard<std::mutex> lock(g_chunk_mutex);
+    std::fprintf(stderr, "[speed2] disc cache (%s): %llu chunk hits, %llu chunk loads of %zu KB, %llu direct reads\n", cache_on() ? "on" : "off",
+                 static_cast<unsigned long long>(g_chunk_hits), static_cast<unsigned long long>(g_chunk_loads), kChunk / 1024, static_cast<unsigned long long>(g_chunk_direct));
 }
 
 bool ready(std::uint32_t sector, std::uint32_t count) {

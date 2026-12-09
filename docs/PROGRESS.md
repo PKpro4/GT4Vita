@@ -212,3 +212,10 @@ reads, -O3 on the hot files, shorter late frames); big wins still need the nativ
 - Checked: Linux + Vita runtime compile; PC check `native/tools/render_check/build.sh` passes (state drop/forward rules, batch -> rebuilt
   packet identical). Not run on the game/Vita.
 - Not built: model VBOs with GPU matrix transform (needs pre-VU1 chunk + shader variant + live-out emulation); see docs/RENDERER_REWRITE.md.
+
+## Speed agent 2 (2026-12-09, nothing run; Linux+Vita objects compile-checked)
+- `PS2_DISC_CACHE` (on): disc::read serves requests up to 256 KB from 8 cached 256 KB chunks (LRU) instead of one sceIoPread each. Same bytes.
+- `PS2_RING_SPIN=400` (on; 0 off): ring waits on the Vita (futex-less path) polled with a 100 us sleep; they now spin ~10-30 us first. Also steady_clock replaced by platform::clock_us in wait_for_work.
+- `PS2_SPEED_DEBUG=1`: `[speed2]` lines every 30 s (disc chunk hits/loads/direct reads; ring waits ended in spin vs slept).
+- Already present, no change: clocks 444/222/222/166, core affinity (render core 0, emu 1, VU 2), GL state cache, VBO-less client arrays (vitaGL copies either way).
+- Skipped (needs a run): thread priorities (Vita priority encoding uncertain), GPU waits before uploads (EPOCH_WAIT is Worker S's), uniform cache (about 0.3% by call count), NEON texture row decode (gather from swizzle table, no NEON gain).

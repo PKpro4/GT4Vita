@@ -740,6 +740,8 @@ void report_vu_time() {
     vu::print_native_stats();
     vu::print_entry_counters();
     vif::unpack_report();
+    disc::report();
+    gs::queue::spin_report();
     render::report();
     if (!programs.empty())
         std::fprintf(stderr, "[vu] VU1 programs since last (own time, waits taken out): %.0f ms in %llu calls; slowest: %s\n", static_cast<double>(total) / 1e3,

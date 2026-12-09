@@ -7,6 +7,7 @@ namespace ps2 { void vu_charge(); }
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef __EMSCRIPTEN__
@@ -61,6 +62,26 @@ struct WaitTimer {  // platform::clock_us: steady_clock is a slow system call on
 // variables lost wake-ups and their timed waits never timed out (test 7: the VU thread slept
 // on ring space the render thread had freed, and the render thread's 4 ms wait for work
 // lasted minutes). Polling cannot lose a wake-up, and 100 us is nothing next to a frame.
+// PS2_RING_SPIN (default 400; 0 = off): before sleeping 100 us (which on the Vita lasts longer, one scheduler
+// slice), poll the condition for about 10-30 us: a ring hand-off between two cores costs a few us, not a sleep.
+// Each thread has its own core, so the short spin takes nothing from the others.
+std::atomic<std::uint64_t> g_spin_ok{0}, g_spin_nap{0};
+template <typename F>
+bool spin_until(F done) {
+    static const int budget = [] {
+        const char *e = std::getenv("PS2_RING_SPIN");
+        return e ? std::atoi(e) : 400;
+    }();
+    for (int i = 0; i < budget; ++i) {
+        if (done()) return g_spin_ok.fetch_add(1, std::memory_order_relaxed), true;
+#if defined(__arm__) || defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    g_spin_nap.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
 void nap() {
 #ifdef __vita__
     sceKernelDelayThread(100);
@@ -97,7 +118,19 @@ void wait(std::atomic<std::uint32_t> &value, std::uint32_t seen, const char *wha
 #elif defined(__linux__)
     futex_wait(value, seen, -1);
 #else
-    while (value.load() == seen) nap();
+    while (value.load() == seen) {
+        if (spin_until([&] { return value.load() != seen; })) break;
+        nap();
+    }
+#endif
+}
+
+void spin_report() {
+#ifdef __vita__
+    static const bool dbg = [] { const char *e = std::getenv("PS2_SPEED_DEBUG"); return e && *e && *e != '0'; }();
+    if (dbg)
+        std::fprintf(stderr, "[speed2] ring waits: %llu ended within the spin (no sleep), %llu went on to sleep 100 us\n",
+                     static_cast<unsigned long long>(g_spin_ok.load()), static_cast<unsigned long long>(g_spin_nap.load()));
 #endif
 }
 
@@ -222,8 +255,11 @@ void Ring::wait_for_work(int timeout_ms) {
 #elif defined(__linux__)
     futex_wait(posted_, seen, timeout_ms);
 #else
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (posted_.load() == seen && head_.load() == tail_.load() && (timeout_ms < 0 || std::chrono::steady_clock::now() < until)) nap();
+    const std::uint64_t until = platform::clock_us() + static_cast<std::uint64_t>(timeout_ms < 0 ? 0 : timeout_ms) * 1000u;
+    while (posted_.load() == seen && head_.load() == tail_.load() && (timeout_ms < 0 || platform::clock_us() < until)) {
+        if (spin_until([&] { return posted_.load() != seen || head_.load() != tail_.load(); })) break;
+        nap();
+    }
     consumer_waiting_.store(0);
 #endif
 }

@@ -30,3 +30,9 @@ PS2_ADAPTIVE_VSYNC=1
 # Renderer rewrite (docs/RENDERER_REWRITE.md): VU1 chunks become batches built on the VU thread, identical GS state writes dropped.
 # Needs PS2_GS=hw and the threaded VU. Replaces PS2_NATIVE_BATCH's render-thread decode (that one stays as fallback).
 PS2_RENDERER=native
+# Speed agent 2 (both on by default in the code; 0 turns each off). PS2_SPEED_DEBUG=1 logs [speed2] lines every 30 s.
+PS2_SPEED_DEBUG=1
+# disc reads in 256 KB cached chunks (same bytes, fewer sceIoPread calls)
+PS2_DISC_CACHE=1
+# ring waits spin ~10-30 us before sleeping 100 us (0 = off)
+PS2_RING_SPIN=400
