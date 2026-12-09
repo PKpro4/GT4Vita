@@ -58,3 +58,5 @@ PS2_RENDER_DEBUG=1
 # risky: VU1 programs with an input seen before are replayed from a recording (every 32nd hit re-run and compared; self-disables after 3 mismatches)
 PS2_VU_MEMO=1
 # if the Vita log shows entry 10A8 slower than before (114 us each), turn the hand-written one off: PS2_VU_NATIVE_OFF=6CD954479A2A5D0E
+# Worker R: CPU model of the 27A8 draw stage compared with the real VU1 output (changes nothing; [render-shadow] line)
+PS2_RENDER_SHADOW=1

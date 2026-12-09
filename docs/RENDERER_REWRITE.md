@@ -60,3 +60,17 @@ in bits 4..27 of word 2, fog in bits 4..11 of word 3). Nothing ever matched, so 
 Honest completion: about 75% of the scope is written; the remaining 25% is exactly the part that needs a measured Vita log first.
 
 Next Vita test: `PS2_RENDERER=native PS2_RENDER_DEBUG=1 PS2_VU_MEMO=1`; read `[render-debug]` (tried / succeeded / reasons) and `[vu-memo]` (hit rate, MISMATCHES).
+
+### Update: shadow compare, and the precise blocker of the GPU transform
+
+* **PS2_RENDER_SHADOW=1** (`render/model.cpp`, hook `shadow_call` in vu_micro.cpp): every 16th 27A8 call is run with its input copied and its kicks recorded; a CPU model of the draw
+  stage (matrix, divide, clamp, viewport, FTOI4, strip ADC) is computed from the INPUT layout of NATIVE_RENDERER_DESIGN.md 1.4/1.5/2.3 and compared word by word with what the program kicked.
+  The `[render-shadow]` line says: chunks, layout wrong?, vertices compared, x/y/z/fog words exact / off by 1 / <16 / bigger (and the max), ST exact/close/bad, colour words differing, cull agreement
+  for both winding conventions. Read it first: it tells whether the input layout I assumed is right and how close a float model gets, which is exactly what a vertex shader has to reach.
+* **GPU transform + per-chunk VBO + GPU clip/cull: blocked, precisely.** The existing hw vertex shader (hw.cpp ~1411) takes screen-space `a_pos`; a model-space shader is a SECOND vertex shader,
+  and every fragment-program variant that hw.cpp links (per TFX/alpha/test/fog/wrap/palette key) would have to be linked a second time, plus uniforms for M0..M3/S/O/C, plus the speed agent's GL state
+  cache made aware of the new program. That is a rewrite of the program-variant plumbing in a 280 KB file and cannot be validated without drawing a frame. Order to do it: (1) read `[render-shadow]`
+  (layout and rounding must match), (2) read `[vu-memo]` hit rate (if repeated inputs are rare, a VBO cache gains nothing), (3) then add the second vertex shader behind its own switch.
+  Everything it needs on the CPU side (extraction, model math, compare) exists now in model.cpp.
+
+Honest completion: about 80%. The remaining item is blocked on the two log lines above, not on more code reading.

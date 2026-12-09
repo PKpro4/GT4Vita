@@ -19,6 +19,7 @@
 // packet it came from.
 
 #include <cstdint>
+#include <vector>
 
 namespace ps2::render {
 
@@ -34,6 +35,12 @@ void note_other(std::uint32_t queue_type);
 
 // Render thread: a queue::kNativeBatch message.
 void apply_batch(const std::uint8_t *payload, std::uint32_t bytes);
+
+// PS2_RENDER_SHADOW (model.cpp): CPU model of the 27A8 draw stage compared with the real output. `mem` = VU1 memory BEFORE the program ran,
+// `kicks` = the buffers it kicked. Called on the VU thread.
+bool shadow_on();
+void model_shadow(const std::uint8_t *mem, std::uint32_t top, const std::vector<std::vector<std::uint8_t>> &kicks);
+void model_report();
 
 // One `[render]` line with the counters since the last call (called from the 30 s VU report).
 void report();

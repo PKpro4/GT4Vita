@@ -317,6 +317,7 @@ void apply_batch(const std::uint8_t *payload, std::uint32_t bytes) {
 }
 
 void report() {
+    model_report();
     if (!native()) return;
     if (debug()) {
         auto t = [](std::atomic<std::uint64_t> &c) { return static_cast<unsigned long long>(c.exchange(0, std::memory_order_relaxed)); };

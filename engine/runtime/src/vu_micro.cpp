@@ -1,4 +1,5 @@
 #include "vu_micro.hpp"
+#include "render/render.hpp"
 
 #include "gs/gif.hpp"
 #include "gs/queue.hpp"
@@ -842,6 +843,12 @@ std::unordered_map<ProgramFn, NativeLiveOut> &native_live() {
     return m;
 }
 void register_native_program(std::uint64_t key, ProgramFn fn, const NativeLiveOut *live) {
+    // PS2_VU_NATIVE_OFF=<16-hex program key>[,key...]: leave these hand-written programs out (10A8 is 6CD954479A2A5D0E)
+    if (const char *off = std::getenv("PS2_VU_NATIVE_OFF")) {
+        char hex[20];
+        std::snprintf(hex, sizeof hex, "%016llX", static_cast<unsigned long long>(key));
+        if (std::strstr(off, hex)) return;
+    }
     native_programs()[key] = fn;
     if (live) native_live()[fn] = *live;
 }
@@ -1305,6 +1312,22 @@ void memo_report_impl() {
                  static_cast<double>(st.hash_us) / 1e3, static_cast<double>(st.replay_us) / 1e3, static_cast<double>(st.saved_us) / 1e3, g_memo_dead ? " (SWITCHED OFF)" : "");
 }
 
+// PS2_RENDER_SHADOW: every 16th call of the 27A8 draw stage is run with its input copied and its kicks recorded, then handed to
+// render::model_shadow (CPU model compared with the real output). The program itself runs unchanged.
+bool shadow_call(ProgramFn fn, std::uint32_t pc) {
+    if (!render::shadow_on() || g_entries[(pc & 16383u) >> 3].key != 0x936075FFBE07F724ull) return false;
+    static std::uint64_t n = 0;
+    if (++n % 16 != 0) return false;
+    static std::uint8_t snap[16384];
+    std::memcpy(snap, g_vu1_mem, sizeof snap);
+    std::vector<std::vector<std::uint8_t>> kicks;
+    g_kick_record = &kicks;
+    fn(g_vu1, g_vu1_mem);
+    g_kick_record = nullptr;
+    render::model_shadow(snap, g_top[1], kicks);
+    return true;
+}
+
 void run_entry(int unit, std::uint32_t pc) {
     // Compiled programs are the default; retain an interpreter override for
     // differential checks and diagnosing newly recorded programs.
@@ -1386,6 +1409,8 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (check) ++g_dbg_checks_run, check_native(reference, fn);
                 else if (jit && jit != fn && ++sampled % 32 == 0) check_jit(fn, jit);
                 else if (memo_call(fn, pc)) {
+                }
+                else if (shadow_call(fn, pc)) {
                 }
                 else fn(g_vu1, g_vu1_mem);
             };
