@@ -30,9 +30,11 @@ Use three levels, cheapest first. Record the results of each in PROGRESS.md.
    possible), compare screenshots/`capture::prim` draw logs old path vs new path, report pixel differences.
    Device-independent numbers to track here: draws per frame, GL calls per frame, primitives per frame,
    CLUT loads, flushes, GIF bytes, time per stage of the sampler. These predict Vita gains better than any fps.
-2. **Vita3K** (a Vita emulator; a copy is installed on the owner's Mac at
-   `~/ParappaTheRapper2DecompVita/tools/vita3k/Vita3K.app`; check `Vita3K --help` for command line install/run
-   flags; if you run on another machine, install it from https://github.com/Vita3K/Vita3K/releases).
+2. **Vita3K** (a Vita emulator). The owner works on **Linux** (triple boot with other systems): use the Linux
+   build of Vita3K from https://github.com/Vita3K/Vita3K/releases (AppImage or the Ubuntu zip), install it under
+   the owner's home (for example `~/tools/vita3k`; never system-wide, never with sudo), and check `--help` for the
+   command line install/run flags. It needs a working Vulkan driver (`vulkaninfo`); if there is none, say so in
+   PROGRESS.md and rely on level 1.
    Install the built VPK, put the game data where the VPK expects it, run a scripted race (pad script like the
    PaRappa 2 port) and read `log.txt` and the screenshots. Use it to find crashes, black/garbled pictures, wrong
    colours, hangs, missing functions and to get fps. **Honest limit:** Vita3K runs on the host CPU/GPU, so its fps is
@@ -87,5 +89,5 @@ in place of the recompiled function.
 Expect wins from a handful of hot functions, not from converting the whole game.
 
 ## Start
-First message: list the three test levels you can actually run on this machine (PC build? Vita3K? ) and what is
+First message: list the three test levels you can actually run on this Linux machine (PC build? Vita3K? ) and what is
 missing for each, then do Track A step 1 and Track B step 1 in parallel, and run them through levels 1 and 2.
