@@ -71,6 +71,13 @@ if(VITA)
     # tools/build.sh turns off instruction scheduling and GCSE for the generated units (half
     # of GCC's time there, D7); the runtime's own loops (IPU, GS renderer, VU) get them back.
     target_compile_options(ps2runtime PRIVATE -fschedule-insns -fgcse)
+    # The Vita release flags are -O2 (tools/build.sh, for the huge generated units). The hot runtime files
+    # (GS renderer, GIF/VIF/VU1, queues) get -O3: PaRappa 2 lessons, section 5. Not bit-exactness related.
+    option(PS2_RUNTIME_O3 "Compile the hot runtime files at -O3 on the Vita" ON)
+    if(PS2_RUNTIME_O3)
+        set_source_files_properties(runtime/src/gs/hw/hw.cpp runtime/src/gs/gs.cpp runtime/src/gs/gif.cpp runtime/src/gs/queue.cpp
+            runtime/src/vif.cpp runtime/src/vu_micro.cpp runtime/src/dmac.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+    endif()
 endif()
 
 # Hardware GS renderer (PS2_GS=hw, GT4Vita D8): GLES2 through Mesa EGL on Linux, vitaGL on
