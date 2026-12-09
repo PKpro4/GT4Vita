@@ -22,3 +22,8 @@ PS2_STATIC_MODELS=1
 PS2_CLUT_CACHE=1
 # Track B: no engine hook is wired yet (docs/PROGRESS.md, native/arm-compile/hot/natives_candidates.txt)
 # render scale and GPU_EPOCH_WAIT left out on purpose (render scale never engaged; epoch wait suspected of stripes)
+# Speed agent (all four are already ON by default in the code; listed so one line turns each off)
+# PS2_GL_CACHE=0 PS2_TIMER_EVERY=1 PS2_ADAPTIVE_VSYNC=0 turn them off; PS2_RUNTIME_O3 is a CMake option (-DPS2_RUNTIME_O3=OFF)
+PS2_GL_CACHE=1
+PS2_TIMER_EVERY=8
+PS2_ADAPTIVE_VSYNC=1

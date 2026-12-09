@@ -175,3 +175,32 @@ All switches default OFF, each logs one line at start. Full list for a test: doc
   from an earlier chunk. A static vertex buffer + matrix draw needs that number first (rule 1), and it needs the pre-transform input and the
   camera matrix at the VU1 boundary, which the translated packet no longer has.
 - Not written: GPU-side matrix transform of static buffers (step 4 proper) and the NEON draw stage (step 5; no fps change while the render thread limits).
+
+## Speed agent (2026-12-09)
+Nothing was run, measured or built into a VPK; every change compiles (Vita syntax check of hw.cpp and window.cpp, Linux
+32-bit syntax check of hw.cpp). All four code changes below are output-identical by design, so they are ON by default; a
+switch turns each off. Level 1/2/3 numbers: none yet (owner: no tests). Expected effect: small each (fewer GL calls, fewer clock
+reads, -O3 on the hot files, shorter late frames); big wins still need the native renderer (Track A) and hooks (Track B).
+
+| Change | Switch | Status |
+|---|---|---|
+| GL shadow-state cache: binds, program, colour/depth masks, depth func, blend, enable bits, texture sampler params per texture id skipped when the value is already held; draw state forgotten on framebuffer change, sampler params forgotten on glTexImage2D and glDeleteTextures. hw.cpp is the only file that calls GL, so the shadow cannot go stale. Log line `[hw] GL cache: N skipped, M passed` | PS2_GL_CACHE (default 1) | on |
+| Stats timers read the clock every 8th section (weighted x8); the rare slow ones (GPU wait, uploads, downloads) are always timed | PS2_TIMER_EVERY (default 8, 1 = as before) | on |
+| Adaptive vsync: a frame later than 16.8 ms is shown without waiting for the blank (vglWaitVblankStart(FALSE)); on-time frames still wait | PS2_ADAPTIVE_VSYNC (default 1) | on |
+| Hot runtime files (hw, gs, gif, queue, vif, vu_micro, dmac) at -O3 on the Vita (the release flags were -O2) | CMake PS2_RUNTIME_O3 (default ON) | on |
+| Render scale "targets made 0": no bug found in the code. The log that showed it was a menu session (frame targets at bp 0 and 4480, none at 6720, the only base the scale is allowed on). It now logs every 640-wide PSMCT32 base it passes over. To engage it in menus try PS2_RENDER_SCALE_BP="0 4480 6720" (untested, off) | log only | open |
+| PS2_GPU_EPOCH_WAIT stripes | - | left OFF (not in options_all_on.txt); remove `PS2_GPU_EPOCH_WAIT=1` from options_test65.txt |
+
+### PaRappa 2 checklist (docs/PARAPPA2_LESSONS.md sections 3-6)
+- Per-range state cache with lazy leaders: in progress by the Track A worker (PS2_STATE_CACHE, Setup cache); not duplicated here.
+- GL state cache and sampler parameter cache: done (above).
+- VBOs for static model nodes kept bound: skipped here (Track A step 4 only measures it: needs the pre-transform matrix at the VU1 boundary).
+- GL submission thread with a ring: already present (render thread with 4 MB rings, not 8: the Vita heap is 128 MB; EE core 1, VU1 core 2, GS/vitaGL main thread core 0). Audio core not changed.
+- Timers only every 8th frame: done (PS2_TIMER_EVERY, per section, not per frame).
+- Hot files at -O3: done (they were -O2 in the Vita build; no -O0 anywhere).
+- Texture cache with hash pre-filter and CLUT content stamps: already present (NEON fingerprint, g_clut_stamp, PS2_CLUT_SAME from Track A).
+- Row-run image uploads: already present (PS2_FAST_IMAGE write_row/write_band). Pages marked changed only when a pixel changes: decodes compare a fingerprint of the indices (the log's "changed indices"); not reworked.
+- glReadPixels only for rows drawn: already present (the Vita reads the texture memory of the drawn rows only).
+- Adaptive vsync: done (above).
+- 444 MHz clocks: already present (host/vita.cpp: ARM 444, bus 222, GPU 222, xbar 166).
+- Not done: merging draws of identical state (the Track A state cache owns it), the interpreted VU1 program (needs a log that names its entry), -ffast-math (not bit-exact).
