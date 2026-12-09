@@ -4287,13 +4287,99 @@ void flush() {
     g_batch.v.clear();
 }
 
+// ---- Track A step 3, complete (PS2_STATE_CACHE=1, default off): the Setup for one combination of GS registers
+// (PRIM attributes, both contexts' TEX0/TEX1/CLAMP/ALPHA/TEST/FRAME/ZBUF/..., TEXA, FOGCOL, COLCLAMP, PABE) and one CLUT stamp
+// is worked out once and remembered (direct-mapped, 256 entries). make_setup's other outputs (g_iip, g_ofx, g_ofy, g_zmax,
+// g_zscale, g_valid) are remembered with it. Never used while a kept CLUT is on the GPU (make_setup then materialises or
+// binds it, which has side effects) or for a Setup that is not valid (it warns). Every 64th hit is worked out again and
+// compared byte for byte; a difference is logged, counted and the fresh value used.
+bool state_cache_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_STATE_CACHE");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_STATE_CACHE %s (Setup per register combination, cached)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
+}
+
+Setup make_setup_cached(const State &st) {
+    if (!state_cache_on() || g_gpu_clut.on) return make_setup(st);
+    struct Key {
+        std::uint64_t w[9 + 26];
+        std::uint32_t stamp;
+        std::uint32_t pad;
+    };
+    struct Entry {
+        bool used = false;
+        Key key;
+        Setup setup;
+        bool iip;
+        float ofx, ofy;
+        std::uint32_t zmax;
+        double zscale;
+    };
+    static Entry table[256];
+    static std::uint64_t hits = 0, misses = 0, bad = 0;
+    Key k;
+    std::memset(&k, 0, sizeof k);
+    const std::uint64_t head[9] = {st.prim, st.prmode, st.prmodecont, st.texa, st.fogcol, st.dimx, st.dthe, st.colclamp, st.pabe};
+    std::memcpy(k.w, head, sizeof head);
+    for (int c = 0; c < 2; ++c) {
+        const Context &x = st.ctx[c];
+        const std::uint64_t cw[13] = {x.tex0, x.clamp, x.tex1, x.tex2, x.xyoffset, x.miptbp1, x.miptbp2, x.scissor, x.alpha, x.test, x.fba, x.frame, x.zbuf};
+        std::memcpy(k.w + 9 + c * 13, cw, sizeof cw);
+    }
+    k.stamp = g_clut_stamp;
+    std::uint64_t h = 1469598103934665603ull;
+    for (const std::uint64_t w : k.w) h = (h ^ w) * 1099511628211ull;
+    h = (h ^ k.stamp) * 1099511628211ull;
+    Entry &e = table[(h ^ (h >> 29)) & 255u];
+    if (e.used && std::memcmp(&e.key, &k, sizeof k) == 0) {
+        ++hits;
+        if (hits % 64 == 0) {
+            const Setup fresh = make_setup(st);
+            if (std::memcmp(&fresh, &e.setup, sizeof fresh) != 0) {
+                ++bad;
+                std::fprintf(stderr, "[hw] PS2_STATE_CACHE MISMATCH in a Setup (%llu so far); the fresh one is used\n", static_cast<unsigned long long>(bad));
+                e.used = false;
+                return fresh;
+            }
+            if (hits % (64 * 2000) == 0)
+                std::fprintf(stderr, "[hw] PS2_STATE_CACHE %llu hits, %llu misses, %llu mismatches\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(misses),
+                             static_cast<unsigned long long>(bad));
+            return fresh;
+        }
+        g_iip = e.iip;
+        g_ofx = e.ofx;
+        g_ofy = e.ofy;
+        g_zmax = e.zmax;
+        g_zscale = e.zscale;
+        g_valid = true;
+        return e.setup;
+    }
+    ++misses;
+    const Setup made = make_setup(st);
+    if (g_valid && !g_gpu_clut.on && !made.gpu_clut) {
+        e.used = true;
+        e.key = k;
+        e.setup = made;
+        e.iip = g_iip;
+        e.ofx = g_ofx;
+        e.ofy = g_ofy;
+        e.zmax = g_zmax;
+        e.zscale = g_zscale;
+    }
+    return made;
+}
+
 void update_setup(const State &st) {
     // A Setup reading kept CLUTs stays good only while one of its target is kept: after a CPU
     // load or materialize_clut, draws read g_state.clut again (a new Setup, a new batch).
     if (g_setup.gpu_clut && !(g_gpu_clut.on && g_gpu_clut.t->uid == g_setup.gpu_clut)) g_generation = g_setup_generation - 1;
     if (g_setup_generation == g_generation) return;
     g_generation = g_setup_generation;
-    const Setup s = make_setup(st);
+    const Setup s = make_setup_cached(st);
     // The race colour filter's draws do not end a batch (filter_draw takes them, or draw() ends it).
     if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0 && !filter_shaped(st, s)) flush();
     g_setup = s;

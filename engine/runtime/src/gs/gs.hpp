@@ -56,6 +56,8 @@ void write(std::uint32_t reg, std::uint64_t value);
 // Track A step 2 (PS2_NATIVE_BATCH=1, default off): native code hands over `n` triangle strips (lens[k] vertices each,
 // state as set by the last GIF writes). False: nothing was drawn, send the chunk down the GIF path.
 bool native_strips(const Vertex *v, const int *lens, int n);
+// The caller: a whole VU1 chunk packet (see gs.cpp). False: nothing drawn, walk it as a GIF packet.
+bool native_packet(const std::uint8_t *data, std::uint32_t qwc);
 void signal(std::uint32_t reg, std::uint64_t value);
 void note_transfer(std::uint32_t reg, std::uint64_t value);
 void write_packed(std::uint32_t reg, const Reg128 &q);

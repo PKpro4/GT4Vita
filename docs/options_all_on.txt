@@ -1,0 +1,24 @@
+# options_all_on.txt: every switch of Track A, B and C set to 1, for the owner's next Vita test.
+# Copy to ux0:data/gt4vita/options.txt. Nothing here has been run or measured. If the picture breaks,
+# delete lines (the log says which switch each [gs]/[hw]/[vu] line belongs to). Known-bad ones are NOT listed:
+# PS2_CLUT_NOFLUSH (broke colours), PS2_AUDIO_RT (slow-motion audio), PS2_GPU_FRESH_MERGE (default off).
+PS2_GS=hw
+PS2_MOVIE_SKIP_B=1
+PS2_VU_NATIVE=1
+PS2_FAST_GIF=1
+PS2_FAST_UNPACK=1
+PS2_FAST_IMAGE=1
+# Track A
+PS2_TRACKA_COUNTERS=1
+# VU1 chunk packets (27A8 and others of the same shape) drawn as strips, no per-qword GIF walk; falls back to the GIF path
+PS2_NATIVE_BATCH=1
+# Setup (GS register combination) cache, spot-checked every 64th hit, mismatches logged
+PS2_STATE_CACHE=1
+# a CLUT load with unchanged colours keeps the CLUT stamp
+PS2_CLUT_SAME=1
+# measures how many 27A8 chunks repeat their input (changes nothing)
+PS2_STATIC_MODELS=1
+# Track C: open batch stays open over CLUT loads that do not touch its draw area (palette copied)
+PS2_CLUT_CACHE=1
+# Track B: no engine hook is wired yet (docs/PROGRESS.md, native/arm-compile/hot/natives_candidates.txt)
+# render scale and GPU_EPOCH_WAIT left out on purpose (render scale never engaged; epoch wait suspected of stripes)

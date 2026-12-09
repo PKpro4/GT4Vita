@@ -299,6 +299,10 @@ void render_reset() {
 
 void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
     GsSink sink{path};
+    if (!g_paths[path].active && gs::native_packet(data, qwc)) {
+        ++g_tags[path][0];
+        return;
+    }
     if (gs::fast_gif()) walk_fast(g_paths[path], data, qwc, sink);
     else walk(g_paths[path], data, qwc, sink);
 }

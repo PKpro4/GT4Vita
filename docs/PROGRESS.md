@@ -155,3 +155,23 @@ Fix (instead of skipping the flush blindly): before g_state.clut changes, the op
 - **2300 VU1 native: NOT written.** The program is a 280-line software-pipelined clip loop with the CLIP flag pipeline in its address
   calculation; unlike 10A8 it reads CLIP/FCAND, so it cannot be derived by dropping the flag pipe, and 27A8's native (clip + cull A) differs by 419
   disassembly lines (cull part, strip tests). A faithful version needs the same latency analysis 27A8 got. Left as the first VU1 item after the native renderer decision.
+
+## Track A final (2026-12-09, written in one go, nothing run; Linux and Vita runtime libraries compile, no VPK handed out)
+All switches default OFF, each logs one line at start. Full list for a test: docs/options_all_on.txt.
+- `PS2_NATIVE_BATCH=1` (gs.cpp `native_packet`, hooked at the top of `gif::render`): a whole VU1 chunk packet (one tag, PACKED,
+  regs ST/RGBAQ/XYZ2 = 0x512, qwc = 1 + 3*NLOOP, triangles or one strip, no ADC vertex, nothing in a half-built primitive)
+  is turned into Vertex strips without the per-qword GIF walk and drawn via `native_strips` -> `hw::draw_strips` (guard-band
+  clip pre-pass, CPU-raster draws and anything else fall back to the GIF path). Output of the 27A8 native goes through the
+  XGKICK packet, so the 27A8 program and every other program kicking this shape are covered; no change in vu1_natives.cpp was
+  needed for it. Last vertex's colour/ST/Q and the strip queue are left in State as the GIF path leaves them. Log: `[gs] PS2_NATIVE_BATCH: n tried, n drawn natively`.
+  Unproven: pixel identity vs the GIF path (strip winding does not matter, GS has no culling; flat colour uses the last vertex).
+- `PS2_STATE_CACHE=1` (hw.cpp `make_setup_cached`): the full Setup cache, direct mapped 256 entries, key = PRIM attrs, TEXA, FOGCOL,
+  COLCLAMP, PABE, DIMX/DTHE and both contexts' TEX0/CLAMP/TEX1/TEX2/XYOFFSET/MIPTBP/SCISSOR/ALPHA/TEST/FBA/FRAME/ZBUF plus the CLUT stamp.
+  Not used while a CLUT is kept on the GPU, nor for invalid Setups. Every 64th hit recomputed and compared; mismatch logged and fresh value used.
+  The old CLUT-hash memo is still there (same switch).
+- `PS2_CLUT_SAME=1` (gs.cpp `load_clut`, CPU CSM1 8-bit case): a CLUT load that brings the same 256 colours leaves `g_clut_stamp`
+  alone, so the hash memo and the Setup cache stay valid. Logs the share of unchanged loads. (Step 6; the texture cache itself already keys on the CLUT hash.)
+- `PS2_STATIC_MODELS=1` (vu1_natives.cpp, gitignored): step 4 is only MEASURED, not built. It counts how many 27A8 chunks repeat their input
+  from an earlier chunk. A static vertex buffer + matrix draw needs that number first (rule 1), and it needs the pre-transform input and the
+  camera matrix at the VU1 boundary, which the translated packet no longer has.
+- Not written: GPU-side matrix transform of static buffers (step 4 proper) and the NEON draw stage (step 5; no fps change while the render thread limits).

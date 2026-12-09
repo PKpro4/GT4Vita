@@ -627,6 +627,32 @@ void load_clut(std::uint64_t tex0) {
             return at;
         }();
         const std::uint32_t base = cbp * 256u, mask = cpsm == PSMCT24 ? 0xFFFFFFu : ~0u;
+        // Track A step 6 (PS2_CLUT_SAME=1, default off): a load that brings the very same 256 colours the CLUT already holds leaves
+        // g_clut_stamp alone, so everything keyed on the stamp (the CLUT hash memo, the Setup cache) stays valid. The state after
+        // is identical either way; only the stamp differs.
+        static const bool same_on = [] {
+            const char *e = std::getenv("PS2_CLUT_SAME");
+            const bool b = e && *e && *e != '0';
+            std::fprintf(stderr, "[gs] PS2_CLUT_SAME %s (a CLUT load with unchanged colours keeps the CLUT stamp)\n", b ? "on" : "off");
+            return b;
+        }();
+        if (same_on) {
+            static std::uint64_t loads = 0, same = 0;
+            std::uint32_t fresh[256];
+            for (std::uint32_t i = 0; i < 256; ++i) fresh[i] = get<std::uint32_t>(base + kAt[i]) & mask;
+            ++loads;
+            if (std::memcmp(fresh, g_state.clut, sizeof fresh) == 0) {
+                --g_clut_stamp;  // undo the bump above: nothing read the stamp since
+                ++same;
+            } else {
+                std::memcpy(g_state.clut, fresh, sizeof fresh);
+            }
+            if (!(loads & 0x3FFFu))
+                std::fprintf(stderr, "[gs] PS2_CLUT_SAME: %llu CPU CLUT loads, %llu with unchanged colours (%.1f%%)\n", static_cast<unsigned long long>(loads), static_cast<unsigned long long>(same),
+                             100.0 * static_cast<double>(same) / static_cast<double>(loads));
+            capture::clut(tex0);
+            return;
+        }
         for (std::uint32_t i = 0; i < 256; ++i) g_state.clut[i] = get<std::uint32_t>(base + kAt[i]) & mask;
         capture::clut(tex0);
         return;
@@ -1358,6 +1384,85 @@ bool native_strips(const Vertex *v, const int *lens, int n) {
     if (!hw::draw_strips(s, v, lens, n)) return false;
     for (int k = 0; k < n; ++k) g_primitives += static_cast<std::uint64_t>(lens[k] - 2);
     return true;
+}
+
+// PS2_NATIVE_BATCH, the caller: a whole VU1 chunk packet (one tag, PACKED, 3 registers ST/RGBAQ/XYZ2, triangles or one strip,
+// no ADC vertex) is turned into Vertex strips here, without the per-qword GIF walk, and drawn through native_strips. The 27A8
+// hand-written program (and every other VU1 program that kicks this shape) takes this path unchanged. Anything else, or a vertex
+// outside the guard band, or a CPU-raster draw: false, and gif::render walks the packet as before.
+bool native_packet(const std::uint8_t *data, std::uint32_t qwc) {
+    if (!native_batch_on() || qwc < 10 || qwc > 1u + 3u * 700u) return false;
+    std::uint64_t d0, d1;
+    std::memcpy(&d0, data, 8);
+    std::memcpy(&d1, data + 8, 8);
+    const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu);
+    if (((d0 >> 58) & 3u) != 0 || ((d0 >> 60) & 0xFu) != 3 || d1 != 0x512ull || qwc != 1u + 3u * nloop || nloop < 3) return false;
+    State &s = g_state;
+    const bool pre = (d0 >> 46) & 1u;
+    const std::uint64_t prim = pre ? ((d0 >> 47) & 0x7FFu) : s.prim;
+    const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
+    if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
+    static Vertex verts[700];
+    static int lens[234];
+    const std::uint32_t fog = static_cast<std::uint32_t>(s.fog >> 56);
+    std::uint32_t uvw[2];
+    std::memcpy(uvw, &s.uv, 8);
+    const std::uint8_t *at = data + 16;
+    for (std::uint32_t i = 0; i < nloop; ++i, at += 48) {
+        std::uint32_t st[4], c[4], xyz[4];
+        std::memcpy(st, at, 16);
+        std::memcpy(c, at + 16, 16);
+        std::memcpy(xyz, at + 32, 16);
+        if ((xyz[3] >> 15) & 1u) return false;  // ADC: a strip restart or skipped kick
+        Vertex &v = verts[i];
+        v.x = xyz[0] & 0xFFFFu;
+        v.y = xyz[1] & 0xFFFFu;
+        v.z = xyz[2];
+        v.f = static_cast<std::uint8_t>(fog);
+        v.r = static_cast<std::uint8_t>(c[0]);
+        v.g = static_cast<std::uint8_t>(c[1]);
+        v.b = static_cast<std::uint8_t>(c[2]);
+        v.a = static_cast<std::uint8_t>(c[3]);
+        std::memcpy(&v.s, &st[0], 4);
+        std::memcpy(&v.t, &st[1], 4);
+        std::memcpy(&v.q, &st[2], 4);
+        v.u = uvw[0] & 0x3FFFu;
+        v.v = (uvw[0] >> 16) & 0x3FFFu;
+    }
+    int n = 1;
+    lens[0] = static_cast<int>(nloop);
+    if (type == 3) {
+        n = static_cast<int>(nloop / 3);
+        for (int k = 0; k < n; ++k) lens[k] = 3;
+    }
+    static std::uint64_t tried = 0, taken = 0;
+    if (pre) write(0x00, prim);  // idempotent: the GIF path would do the same on a fallback
+    ++tried;
+    const bool ok = native_strips(verts, lens, n);
+    if (ok) {
+        ++taken;
+        const Vertex &last = verts[nloop - 1];
+        const std::uint32_t pair[2] = {static_cast<std::uint32_t>(last.r) | (static_cast<std::uint32_t>(last.g) << 8) | (static_cast<std::uint32_t>(last.b) << 16) | (static_cast<std::uint32_t>(last.a) << 24), 0};
+        std::uint32_t qbits;
+        std::memcpy(&qbits, &last.q, 4);
+        const std::uint32_t both[2] = {pair[0], qbits};
+        std::memcpy(&s.rgbaq, both, 8);
+        std::uint32_t stp[2];
+        std::memcpy(&stp[0], &last.s, 4);
+        std::memcpy(&stp[1], &last.t, 4);
+        std::memcpy(&s.st, stp, 8);
+        s.q = last.q;
+        if (type == 4) {
+            s.queue[0] = verts[nloop - 2];
+            s.queue[1] = verts[nloop - 1];
+            s.count = 2;
+        } else {
+            s.count = 0;
+        }
+    }
+    if (!(tried & 0xFFFFu)) std::fprintf(stderr, "[gs] PS2_NATIVE_BATCH: %llu chunks tried, %llu drawn natively, %llu sent down the GIF path\n", static_cast<unsigned long long>(tried),
+                                         static_cast<unsigned long long>(taken), static_cast<unsigned long long>(tried - taken));
+    return ok;
 }
 
 void write(std::uint32_t reg, std::uint64_t value) {
