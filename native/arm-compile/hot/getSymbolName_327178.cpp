@@ -28,8 +28,7 @@ extern "C" void func_00327338(GP<Map>, GP<Out>);
 extern "C" void func_00326798(GP<void>, int size, int align, GP<const char>);
 extern "C" GP<HeapName> func_005C11A8();
 extern "C" void func_0030C2C8(GP<Out>) ;                 /* Out::Out() */
-extern "C" char D_0069E910[];                             /* "" (guest data), see biasptr.py D_ handling */
-#define EMPTY_STR GP<const char>::from(gt4_addr(D_0069E910).addr())
+#define EMPTY_STR GP<const char>::from(0x0069E910u)          /* guest data D_0069E910 = "" (its guest address) */
 
 /* in-order successor, exactly as in the STL _Rb_tree_increment */
 static inline GP<Node> next(GP<Node> x) {

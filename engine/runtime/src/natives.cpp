@@ -23,6 +23,9 @@
 
 namespace ps2 {
 
+// hot_natives.cpp (linked only into PS2_HOT_NATIVES builds); weak so that the runtime links without it
+bool hot_native_call(Cpu &c, std::uint32_t pc) __attribute__((weak));
+
 namespace {
 
 // Host bytes for guest [a, a + n) when all of it is in RAM or all in the scratchpad.
@@ -1390,7 +1393,7 @@ bool call_native(Cpu &c, std::uint32_t pc) {
         run(kSymbolWalk, g_rounds != 0);
         return done;
     }
-    default: return false;
+    default: return hot_native_call ? hot_native_call(c, pc) : false;
     }
 }
 

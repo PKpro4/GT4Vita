@@ -135,3 +135,23 @@ Fix (instead of skipping the flush blindly): before g_state.clut changes, the op
 - 2300 (clip draw loop, no cull): NOT written. Unlike 10A8 it reads CLIP flags (FCGET/FCAND history), has a Q pipeline (DIV, latency 7),
   stalls and a clipper escape (L2FE0), so it needs the analytic latency model that 27A8 got from long testing, not a mechanical
   conversion; expected gain is small (VU1 is not the race limit). Do it after the render thread is fixed.
+
+## Track B/C final (2026-12-09, written only, nothing run on the game)
+- **Hook for checkHit (0x3E5FD8) and getSymbolName (0x327178):** `engine/runtime/src/hot_natives.cpp` wraps the two rewritten
+  functions (`native/arm-compile/hot/`) with guest-register argument passing (5th argument of checkHit on the guest stack at sp+16),
+  callee thunks into the translated code (lock/unlock, dump, free, Out ctor, heap name) and a rough budget charge. `natives.cpp` reaches it
+  through a weak `hot_native_call` in its default branch, so builds without it are unchanged. Linked only with CMake `-DPS2_HOT_NATIVES=ON`
+  (32-bit: ARM or -m32), run-time switches `PS2_HOT_CHECKHIT=1` / `PS2_HOT_SYMNAME=1`, both default OFF. Syntax-checked with
+  `host-clang++ -m32`; the two sources still compile for ARM. Note: 0x3271D0 (loop head inside getSymbolName) is already a native;
+  with `PS2_HOT_SYMNAME=1` the function-entry hook takes over before the loop is reached.
+- **Retranslation prepared, not started:** `native/arm-compile/hot/natives_hot.txt` + `tools/retranslate_natives.sh`. Without `--go` it only
+  appends the two addresses to `natives.txt` (marked "hot natives") and prints the command; with `--go` it runs `tools/build.sh vita` with
+  `PS2_EXTRA_CMAKE=-DPS2_HOT_NATIVES=ON` (new pass-through in `tools/build.sh`). That translation takes hours. natives.txt is NOT changed in the repo yet.
+- **PC shadow harness with synthetic inputs:** `bash native/tools/hotshadow/build.sh [iterations] [seed]` (32-bit). checkHit is compared with a
+  double-precision one-sided Moller-Trumbore (facing learned from the hits, near-edge cases classified by the ray/edge functions);
+  getSymbolName on random binary-search-tree-shaped maps in synthetic guest RAM, including missing ids (dump called once, free once, lock/unlock balanced).
+  Seeds 1-4, 20,000 each: checkHit 0 wrong (35-47 near-edge cases skipped), getSymbolName 0 wrong. This proves the logic against a reference, not
+  equality with the recompiled original (that needs PS2_NATIVE_SHADOW on a real run, with a 1-2 ulp tolerance on checkHit).
+- **2300 VU1 native: NOT written.** The program is a 280-line software-pipelined clip loop with the CLIP flag pipeline in its address
+  calculation; unlike 10A8 it reads CLIP/FCAND, so it cannot be derived by dropping the flag pipe, and 27A8's native (clip + cull A) differs by 419
+  disassembly lines (cull part, strip tests). A faithful version needs the same latency analysis 27A8 got. Left as the first VU1 item after the native renderer decision.

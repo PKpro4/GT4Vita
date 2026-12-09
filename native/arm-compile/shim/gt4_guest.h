@@ -95,12 +95,14 @@ template <class T> inline GP<T> gt4_addr(T &r) { return GP<T>::from((gt4_u32)((c
 #define GT4_GDATA(T, addr) (*GP<T>::from(addr))
 
 /* libc on guest pointers (no un-biasing needed by the caller) */
+#ifndef GT4_HOSTED_LIBC   /* define when the file is compiled into a hosted program that already includes <string.h> */
 extern "C" void *memcpy(void *, const void *, unsigned long);
 extern "C" void *memmove(void *, const void *, unsigned long);
 extern "C" void *memset(void *, int, unsigned long);
 extern "C" unsigned long strlen(const char *);
 extern "C" int memcmp(const void *, const void *, unsigned long);
 extern "C" int strcmp(const char *, const char *);
+#endif
 inline GP<void> gt4_memcpy(GP<void> d, GP<const void> s, unsigned n) { memcpy(d.host(), s.host(), n); return d; }
 inline GP<void> gt4_memmove(GP<void> d, GP<const void> s, unsigned n) { memmove(d.host(), s.host(), n); return d; }
 inline GP<void> gt4_memset(GP<void> d, int c, unsigned n) { memset(d.host(), c, n); return d; }

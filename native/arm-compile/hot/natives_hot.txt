@@ -1,0 +1,5 @@
+# Addresses of the hot-function natives (engine/runtime/src/hot_natives.cpp). Merged into
+# engine/runtime/src/natives.txt by tools/retranslate_natives.sh; that makes eerecomp re-translate the
+# affected EE units (hours), so it is a separate, explicit step.
+3e5fd8  # GT4Course::RunwayData::checkHit (switch PS2_HOT_CHECKHIT=1)
+327178  # MSymbolMap::getSymbolName (switch PS2_HOT_SYMNAME=1)
