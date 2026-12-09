@@ -214,12 +214,36 @@ struct Times {
     std::uint64_t draw, decode, upload, download, wait, present, copy, gl, fbo, teximage;
 } g_us{}, g_us_shown{};
 
+// PS2_TIMER_EVERY (default 8; 1 = time every section, as before): the stats timers read the clock only on every
+// Nth section and count that section N times, so the totals stay estimates of the same thing for a fraction
+// of the clock reads (PaRappa 2: clock_gettime from per-draw timers was 36% of a host profile).
+inline unsigned timer_every() {
+    static const unsigned v = [] {
+        const char *e = std::getenv("PS2_TIMER_EVERY");
+        const long n = e ? std::strtol(e, nullptr, 10) : 8;
+        const unsigned u = n < 1 ? 1u : n > 64 ? 64u : static_cast<unsigned>(n);
+        std::fprintf(stderr, "[hw] PS2_TIMER_EVERY %u (stats timers sample every Nth section)\n", u);
+        return u;
+    }();
+    return v;
+}
 struct Timed {  // platform::clock_us: steady_clock is a slow system call on the Vita
     std::uint64_t &into;
-    std::uint64_t start = platform::clock_us();
+    unsigned weight;
+    std::uint64_t start;
     RenderDoing doing;  // for the sampler
-    Timed(std::uint64_t &counter, const char *what) : into(counter), doing(what) {}
-    ~Timed() { into += platform::clock_us() - start; }
+    Timed(std::uint64_t &counter, const char *what, bool always = false) : into(counter), weight(0), start(0), doing(what) {
+        static thread_local unsigned n = 0;
+        const unsigned every = timer_every();
+        if (always || every <= 1 || ++n >= every) {
+            n = 0;
+            weight = always ? 1 : every;
+            start = platform::clock_us();
+        }
+    }
+    ~Timed() {
+        if (weight) into += (platform::clock_us() - start) * weight;
+    }
 };
 
 void trace(const char *fmt, ...);
@@ -228,7 +252,7 @@ std::uint64_t g_gpu_epoch = 1;  // bumped by each real glFinish: GL work issued 
 void gpu_wait() {
     if (!g_gpu_busy) return;
     trace("  GPU wait");
-    const Timed timed(g_us.wait, "GPU wait");
+    const Timed timed(g_us.wait, "GPU wait", true);
     g_gpu_busy = false;
     ++g_gpu_epoch;
 #ifdef __vita__
@@ -1984,7 +2008,7 @@ const std::uint32_t *scaled_download(const Target &t, const std::uint32_t *tex_m
 
 // Sends GL the pixels x0..x1, y0..y1 (exclusive ends) of t from RAM.
 void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1, int why) {
-    const Timed timed(g_us.upload, "uploads to GL");
+    const Timed timed(g_us.upload, "uploads to GL", true);
     x1 = std::min(x1, t.w);
     y1 = std::min(y1, t.h);
     if (x0 >= x1 || y0 >= y1) return;
@@ -2288,7 +2312,7 @@ void download(Target &t, int why, Pages want = kAllPages) {
             }
         }
     } restore{t, kept};
-    const Timed timed(g_us.download, "downloads from GL");
+    const Timed timed(g_us.download, "downloads from GL", true);
     const Timed timed_why(g_why[why].us, "downloads from GL");
     gpu_wait_for(t, false, 1);
     std::uint32_t pw, ph;
@@ -3052,7 +3076,7 @@ void materialize_clut(int why) {
     g_gpu_clut.on = false;
     ++g_clut_ram[why];
     trace("  CLUT at %X to RAM: %s", c.cbp * 256u, kClutName[why]);
-    const Timed timed(g_us.download, "downloads from GL");
+    const Timed timed(g_us.download, "downloads from GL", true);
     gpu_wait();
     std::uint32_t px[256];
 #ifdef __vita__
