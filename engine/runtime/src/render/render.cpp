@@ -1,0 +1,298 @@
+#include "render.hpp"
+
+#include "../gs/gif.hpp"
+#include "../gs/gs.hpp"
+#include "../gs/queue.hpp"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace ps2::render {
+
+namespace {
+
+constexpr std::uint32_t kMaxVertices = 700;  // the same limit gs::native_packet always had
+constexpr std::uint32_t kMaxStateWrites = 64;
+
+struct Counters {
+    std::atomic<std::uint64_t> batches{0}, batch_vertices{0}, batch_fallbacks{0};   // geometry
+    std::atomic<std::uint64_t> geom_forwarded{0};                                  // geometry packets that stayed GIF packets
+    std::atomic<std::uint64_t> state_packets{0}, state_writes{0}, state_dropped{0};  // lazy leader
+    std::atomic<std::uint64_t> state_whole{0}, state_empty{0};                      // forwarded whole / dropped entirely
+    std::atomic<std::uint64_t> other_packets{0}, shadow_resets{0};
+    // GS features of the state writes that really changed (what a native renderer must implement)
+    std::atomic<std::uint64_t> tex_psm[6]{};  // CT32, CT24, CT16, T8, T4, other
+    std::atomic<std::uint64_t> tfx[4]{};
+    std::atomic<std::uint64_t> alpha_common{0}, alpha_other{0}, atest_on{0}, date_on{0}, ztest_off{0}, pabe_on{0}, fba_on{0};
+    std::atomic<std::uint64_t> colclamp_off{0}, dither_on{0}, fbmsk_set{0}, fogcol_set{0};
+    std::atomic<std::uint64_t> prim_tme{0}, prim_fge{0}, prim_abe{0}, prim_aa1{0}, prim_fst{0}, prim_ctxt{0}, prim_tris{0}, prim_strips{0};
+};
+Counters g_c;
+
+// ---- the state shadow (VU thread only): the last value of each A+D register the render thread has been given
+struct Shadow {
+    std::uint64_t value[128];
+    bool has[128];
+    void clear() { std::memset(has, 0, sizeof has); }
+} g_shadow;
+
+void invalidate() {
+    g_shadow.clear();
+    g_c.shadow_resets.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Registers whose A+D write is a plain store into g_state (see gs::write): dropping a write of the value they
+// already hold changes nothing but the bookkeeping counters. TEX0/TEX2 are not here: they start CLUT loads.
+bool plain_register(std::uint32_t reg) {
+    switch (reg) {
+    case 0x08: case 0x09:              // CLAMP
+    case 0x14: case 0x15:              // TEX1
+    case 0x18: case 0x19:              // XYOFFSET
+    case 0x1A:                         // PRMODECONT
+    case 0x1C:                         // TEXCLUT
+    case 0x22:                         // SCANMSK
+    case 0x34: case 0x35: case 0x36: case 0x37:  // MIPTBP
+    case 0x3B:                         // TEXA
+    case 0x3D:                         // FOGCOL
+    case 0x40: case 0x41:              // SCISSOR
+    case 0x42: case 0x43:              // ALPHA
+    case 0x44: case 0x45: case 0x46:   // DIMX, DTHE, COLCLAMP
+    case 0x47: case 0x48:              // TEST
+    case 0x49:                         // PABE
+    case 0x4A: case 0x4B:              // FBA
+    case 0x4C: case 0x4D:              // FRAME
+    case 0x4E: case 0x4F:              // ZBUF
+        return true;
+    default: return false;
+    }
+}
+
+bool tex0_without_clut_load(std::uint32_t reg, std::uint64_t value) { return (reg == 0x06 || reg == 0x07) && ((value >> 61) & 7u) == 0; }
+
+void count_feature(std::uint32_t reg, std::uint64_t v) {
+    auto bump = [](std::atomic<std::uint64_t> &c) { c.fetch_add(1, std::memory_order_relaxed); };
+    switch (reg) {
+    case 0x06: case 0x07: {
+        const std::uint32_t psm = static_cast<std::uint32_t>(v >> 20) & 0x3Fu;
+        const int k = psm == 0x00 ? 0 : psm == 0x01 ? 1 : psm == 0x02 || psm == 0x0A ? 2 : psm == 0x13 ? 3 : psm == 0x14 ? 4 : 5;
+        bump(g_c.tex_psm[k]);
+        bump(g_c.tfx[(v >> 35) & 3u]);
+        break;
+    }
+    case 0x42: case 0x43: {
+        const bool common = (v & 0xFFu) == 0x44u;  // A=Cs B=Cd C=As D=Cd: (Cs - Cd) * As + Cd
+        bump(common ? g_c.alpha_common : g_c.alpha_other);
+        break;
+    }
+    case 0x47: case 0x48:
+        if (v & 1u) bump(g_c.atest_on);
+        if ((v >> 14) & 1u) bump(g_c.date_on);
+        if (!((v >> 16) & 1u)) bump(g_c.ztest_off);
+        break;
+    case 0x49: if (v & 1u) bump(g_c.pabe_on); break;
+    case 0x4A: case 0x4B: if (v & 1u) bump(g_c.fba_on); break;
+    case 0x46: if (!(v & 1u)) bump(g_c.colclamp_off); break;
+    case 0x45: if (v & 1u) bump(g_c.dither_on); break;
+    case 0x4C: case 0x4D: if (v >> 32) bump(g_c.fbmsk_set); break;
+    case 0x3D: if (v) bump(g_c.fogcol_set); break;
+    default: break;
+    }
+}
+
+void count_prim(std::uint64_t prim) {
+    auto bump = [](std::atomic<std::uint64_t> &c) { c.fetch_add(1, std::memory_order_relaxed); };
+    if (prim & 0x10u) bump(g_c.prim_tme);
+    if (prim & 0x20u) bump(g_c.prim_fge);
+    if (prim & 0x40u) bump(g_c.prim_abe);
+    if (prim & 0x80u) bump(g_c.prim_aa1);
+    if (prim & 0x100u) bump(g_c.prim_fst);
+    if (prim & 0x200u) bump(g_c.prim_ctxt);
+    bump((prim & 7u) == 3 ? g_c.prim_tris : g_c.prim_strips);
+}
+
+// ---- state packets: one tag, PACKED, A+D, EOP, nothing else
+bool state_packet(const std::uint8_t *data, std::uint64_t d0) {
+    const std::uint32_t n = static_cast<std::uint32_t>(d0 & 0x7FFFu);
+    g_c.state_packets.fetch_add(1, std::memory_order_relaxed);
+    g_c.state_writes.fetch_add(n, std::memory_order_relaxed);
+    bool plain = true;
+    for (std::uint32_t i = 0; i < n && plain; ++i) {
+        std::uint64_t q[2];
+        std::memcpy(q, data + 16 + static_cast<std::size_t>(i) * 16, 16);
+        const std::uint32_t reg = static_cast<std::uint32_t>(q[1]) & 0xFFu;
+        plain = plain_register(reg) || tex0_without_clut_load(reg, q[0]);
+    }
+    if (!plain) {  // a side effect in there (CLUT load, TEXFLUSH, transfer set-up ...): all of it goes through
+        invalidate();
+        g_c.state_whole.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    static std::uint8_t buf[16 * (1 + kMaxStateWrites)];
+    std::uint32_t kept = 0;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        std::uint64_t q[2];
+        std::memcpy(q, data + 16 + static_cast<std::size_t>(i) * 16, 16);
+        const std::uint32_t reg = static_cast<std::uint32_t>(q[1]) & 0x7Fu;
+        if (g_shadow.has[reg] && g_shadow.value[reg] == q[0]) continue;
+        g_shadow.has[reg] = true;
+        g_shadow.value[reg] = q[0];
+        count_feature(reg, q[0]);
+        std::memcpy(buf + 16 + static_cast<std::size_t>(kept) * 16, q, 16);
+        ++kept;
+    }
+    g_c.state_dropped.fetch_add(n - kept, std::memory_order_relaxed);
+    if (!kept) {
+        g_c.state_empty.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (kept == n) return false;  // nothing to drop: the caller posts the original
+    const std::uint64_t d1 = [&] { std::uint64_t v; std::memcpy(&v, data + 8, 8); return v; }();
+    const std::uint64_t tag0 = (d0 & ~0x7FFFull) | kept, tag[2] = {tag0, d1};
+    std::memcpy(buf, tag, 16);
+    gs::queue::post(gs::queue::kGif, 1, 1 + kept, buf, (1 + kept) * 16);
+    return true;
+}
+
+// ---- geometry packets: one tag, PACKED, PRE, ST/RGBAQ/XYZ2 (0x512), triangles or one strip, no ADC
+bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t d0) {
+    const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu);
+    const std::uint64_t prim = (d0 >> 47) & 0x7FFu;
+    const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
+    if (!((d0 >> 46) & 1u) || nloop < 3 || nloop > kMaxVertices || qwc != 1u + 3u * nloop) return false;
+    if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
+    static std::uint8_t buf[sizeof(BatchHeader) + kMaxVertices * sizeof(gs::Vertex)];
+    const std::uint8_t *at = data + 16;
+    for (std::uint32_t i = 0; i < nloop; ++i, at += 48) {
+        std::uint32_t st[4], c[4], xyz[4];
+        std::memcpy(st, at, 16);
+        std::memcpy(c, at + 16, 16);
+        std::memcpy(xyz, at + 32, 16);
+        if ((xyz[3] >> 15) & 1u) return false;  // ADC: a strip restart or a skipped kick: the GIF path decides
+        gs::Vertex v{};
+        v.x = xyz[0] & 0xFFFFu;
+        v.y = xyz[1] & 0xFFFFu;
+        v.z = xyz[2];
+        v.r = static_cast<std::uint8_t>(c[0]);
+        v.g = static_cast<std::uint8_t>(c[1]);
+        v.b = static_cast<std::uint8_t>(c[2]);
+        v.a = static_cast<std::uint8_t>(c[3]);
+        std::memcpy(&v.s, &st[0], 4);
+        std::memcpy(&v.t, &st[1], 4);
+        std::memcpy(&v.q, &st[2], 4);
+        std::memcpy(buf + sizeof(BatchHeader) + static_cast<std::size_t>(i) * sizeof(gs::Vertex), &v, sizeof v);
+    }
+    const BatchHeader h{nloop, type, prim};
+    std::memcpy(buf, &h, sizeof h);
+    count_prim(prim);
+    g_c.batches.fetch_add(1, std::memory_order_relaxed);
+    g_c.batch_vertices.fetch_add(nloop, std::memory_order_relaxed);
+    gs::queue::post(gs::queue::kNativeBatch, 0, 0, buf, static_cast<std::uint32_t>(sizeof(BatchHeader) + static_cast<std::size_t>(nloop) * sizeof(gs::Vertex)));
+    return true;
+}
+
+}  // namespace
+
+bool native() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_RENDERER");
+        const bool b = e && std::strcmp(e, "native") == 0;
+        std::fprintf(stderr, "[render] PS2_RENDERER %s (VU1 chunks as batches built on the VU thread, identical GS state writes dropped; needs PS2_GS=hw and the threaded VU)\n",
+                     b ? "native" : "off");
+        return b;
+    }();
+    return on;
+}
+
+bool vu_packet(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    if (!native() || gs::queue::role() != gs::queue::Role::Vu) return false;
+    if (path != 1 || qwc < 2) {
+        g_c.other_packets.fetch_add(1, std::memory_order_relaxed);
+        invalidate();
+        return false;
+    }
+    std::uint64_t d0, d1;
+    std::memcpy(&d0, data, 8);
+    std::memcpy(&d1, data + 8, 8);
+    const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu), flg = static_cast<std::uint32_t>(d0 >> 58) & 3u, nreg = static_cast<std::uint32_t>(d0 >> 60) & 0xFu;
+    const bool eop = (d0 >> 15) & 1u;
+    if (flg == 0 && eop && nreg == 1 && (d1 & 0xFu) == 0xEu && nloop >= 1 && nloop <= kMaxStateWrites && qwc == 1u + nloop && !((d0 >> 46) & 1u))
+        return state_packet(data, d0);
+    if (flg == 0 && eop && nreg == 3 && d1 == 0x512ull) {
+        if (geometry_packet(data, qwc, d0)) return true;
+        g_c.geom_forwarded.fetch_add(1, std::memory_order_relaxed);
+        return false;  // only ST/RGBAQ/XYZ2 writes: no context register changes, the shadow stays valid
+    }
+    g_c.other_packets.fetch_add(1, std::memory_order_relaxed);
+    invalidate();
+    return false;
+}
+
+void note_other(std::uint32_t type) {
+    if (!native()) return;
+    using namespace gs::queue;
+    switch (type) {
+    case kGif: case kVif1: case kVif1Write: case kPath3Idle: case kVuFence: case kVblank: case kPresent: case kDownload: case kDownloadAsync: return;
+    default: invalidate(); return;
+    }
+}
+
+void rebuild_packet(const BatchHeader &h, const VertexView *v, std::uint8_t *out) {
+    const std::uint64_t d0 = (h.nloop & 0x7FFFull) | (1ull << 15) | (1ull << 46) | ((h.prim & 0x7FFull) << 47) | (3ull << 60), d1 = 0x512;
+    std::memcpy(out, &d0, 8);
+    std::memcpy(out + 8, &d1, 8);
+    std::uint8_t *at = out + 16;
+    for (std::uint32_t i = 0; i < h.nloop; ++i, at += 48) {
+        std::uint32_t st[4] = {0, 0, 0, 0}, xyz[4] = {v[i].x, v[i].y, v[i].z, 0};
+        std::memcpy(&st[0], &v[i].s, 4);
+        std::memcpy(&st[1], &v[i].t, 4);
+        std::memcpy(&st[2], &v[i].q, 4);
+        std::memcpy(at, st, 16);
+        std::memcpy(at + 16, v[i].rgba, 16);
+        std::memcpy(at + 32, xyz, 16);
+    }
+}
+
+void apply_batch(const std::uint8_t *payload, std::uint32_t bytes) {
+    BatchHeader h;
+    if (bytes < sizeof h) return;
+    std::memcpy(&h, payload, sizeof h);
+    if (h.nloop < 3 || h.nloop > kMaxVertices || bytes != sizeof h + static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex)) return;
+    static gs::Vertex verts[kMaxVertices];
+    std::memcpy(verts, payload + sizeof h, static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex));
+    if (gs::native_vertices(verts, h.nloop, h.prim)) return;
+    // Not drawable natively (CPU raster draw, vertex outside the GS range, a half-built primitive): the packet the
+    // old path would have walked, rebuilt from the same vertices.
+    g_c.batch_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    static VertexView view[kMaxVertices];
+    static std::uint8_t packet[16 * (1 + 3 * kMaxVertices)];
+    for (std::uint32_t i = 0; i < h.nloop; ++i) {
+        const gs::Vertex &s = verts[i];
+        view[i] = VertexView{s.x, s.y, s.z, {s.r, s.g, s.b, s.a}, s.s, s.t, s.q};
+    }
+    rebuild_packet(h, view, packet);
+    gif::render(1, packet, 1 + 3 * h.nloop);
+}
+
+void report() {
+    if (!native()) return;
+    auto take = [](std::atomic<std::uint64_t> &c) { return static_cast<unsigned long long>(c.exchange(0, std::memory_order_relaxed)); };
+    const unsigned long long batches = take(g_c.batches), verts = take(g_c.batch_vertices), fb = take(g_c.batch_fallbacks), fwd = take(g_c.geom_forwarded);
+    const unsigned long long sp = take(g_c.state_packets), sw = take(g_c.state_writes), sd = take(g_c.state_dropped), whole = take(g_c.state_whole), empty = take(g_c.state_empty);
+    const unsigned long long other = take(g_c.other_packets), resets = take(g_c.shadow_resets);
+    std::fprintf(stderr,
+                 "[render] native since last: %llu batches (%llu vertices; %llu came back as GIF packets, %llu geometry packets never converted); state: %llu packets, %llu writes, %llu dropped (%.0f%%), "
+                 "%llu packets dropped whole, %llu forwarded whole (side effects); %llu other packets, shadow forgotten %llu times\n",
+                 batches, verts, fb, fwd, sp, sw, sd, sw ? 100.0 * static_cast<double>(sd) / static_cast<double>(sw) : 0.0, empty, whole, other, resets);
+    std::fprintf(stderr,
+                 "[render] GS features in changed state: TEX0 psm CT32 %llu CT24 %llu CT16 %llu T8 %llu T4 %llu other %llu; TFX modulate %llu decal %llu highlight %llu highlight2 %llu; "
+                 "ALPHA common %llu other %llu; alpha test %llu, DATE %llu, no Z test %llu; PABE %llu FBA %llu; COLCLAMP off %llu dither %llu FBMSK %llu FOGCOL %llu; "
+                 "prims: tris %llu strips %llu, TME %llu FGE %llu ABE %llu AA1 %llu FST %llu CTXT %llu\n",
+                 take(g_c.tex_psm[0]), take(g_c.tex_psm[1]), take(g_c.tex_psm[2]), take(g_c.tex_psm[3]), take(g_c.tex_psm[4]), take(g_c.tex_psm[5]),
+                 take(g_c.tfx[0]), take(g_c.tfx[1]), take(g_c.tfx[2]), take(g_c.tfx[3]), take(g_c.alpha_common), take(g_c.alpha_other), take(g_c.atest_on), take(g_c.date_on),
+                 take(g_c.ztest_off), take(g_c.pabe_on), take(g_c.fba_on), take(g_c.colclamp_off), take(g_c.dither_on), take(g_c.fbmsk_set), take(g_c.fogcol_set), take(g_c.prim_tris),
+                 take(g_c.prim_strips), take(g_c.prim_tme), take(g_c.prim_fge), take(g_c.prim_abe), take(g_c.prim_aa1), take(g_c.prim_fst), take(g_c.prim_ctxt));
+}
+
+}

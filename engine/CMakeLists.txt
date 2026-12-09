@@ -49,6 +49,7 @@ add_library(ps2runtime STATIC
     runtime/src/gs/gs.cpp
     runtime/src/gs/gif.cpp
     runtime/src/gs/queue.cpp
+    runtime/src/render/render.cpp
     runtime/src/gs/raster.cpp
     runtime/src/iop/cpu.cpp
     runtime/src/iop/kernel.cpp

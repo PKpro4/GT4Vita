@@ -5,6 +5,7 @@
 #include "gs/gs.hpp"
 #include "gs/hw/hw.hpp"
 #include "gs/queue.hpp"
+#include "render/render.hpp"
 #include "hw.hpp"
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
@@ -739,6 +740,7 @@ void report_vu_time() {
     vu::print_native_stats();
     vu::print_entry_counters();
     vif::unpack_report();
+    render::report();
     if (!programs.empty())
         std::fprintf(stderr, "[vu] VU1 programs since last (own time, waits taken out): %.0f ms in %llu calls; slowest: %s\n", static_cast<double>(total) / 1e3,
                      static_cast<unsigned long long>(calls), line.c_str());
@@ -751,6 +753,7 @@ void run_vu_thread() {
         gs::queue::Header h;
         const std::uint8_t *payload = nullptr;
         while (in.peek(h, payload)) {
+            render::note_other(h.type);
             switch (h.type) {
             case gs::queue::kVif1: {
                 const VuDoing doing("VIF1 data (unpacks)");

@@ -1,0 +1,119 @@
+// PC check of render/render.cpp with stubbed GS queue: no game, no GL. Run: bash native/tools/render_check/build.sh
+#include "../../../engine/runtime/src/render/render.hpp"
+#include "../../../engine/runtime/src/gs/gs.hpp"
+#include "../../../engine/runtime/src/gs/queue.hpp"
+#include "../../../engine/runtime/src/gs/gif.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+using namespace ps2;
+
+struct Posted { std::uint32_t type, arg0, arg1; std::vector<std::uint8_t> data; };
+static std::vector<Posted> g_posts;
+static gs::queue::Role g_role = gs::queue::Role::Vu;
+static bool g_native_ok = true;
+static std::vector<std::uint8_t> g_walked;
+
+namespace ps2::gs::queue {
+Role &role() { return g_role; }
+void post(Type type, std::uint32_t a0, std::uint32_t a1, const void *data, std::uint32_t bytes) {
+    g_posts.push_back({type, a0, a1, std::vector<std::uint8_t>(static_cast<const std::uint8_t *>(data), static_cast<const std::uint8_t *>(data) + bytes)});
+}
+}
+namespace ps2::gs { bool native_vertices(Vertex *, std::uint32_t, std::uint64_t) { return g_native_ok; } }
+namespace ps2::gif { void render(int, const std::uint8_t *d, std::uint32_t q) { g_walked.assign(d, d + q * 16); } }
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
+
+static std::vector<std::uint8_t> state_packet(const std::vector<std::pair<std::uint64_t, std::uint64_t>> &w) {
+    std::vector<std::uint8_t> p(16 * (1 + w.size()));
+    const std::uint64_t d0 = w.size() | (1ull << 15) | (1ull << 60), d1 = 0xE;
+    std::memcpy(p.data(), &d0, 8);
+    std::memcpy(p.data() + 8, &d1, 8);
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        std::memcpy(p.data() + 16 + i * 16, &w[i].first, 8);
+        std::memcpy(p.data() + 24 + i * 16, &w[i].second, 8);
+    }
+    return p;
+}
+
+static std::vector<std::uint8_t> geometry(std::uint32_t n, std::uint64_t prim, bool adc, unsigned seed) {
+    std::srand(seed);
+    render::BatchHeader h{n, static_cast<std::uint32_t>(prim & 7), prim};
+    std::vector<render::VertexView> v(n);
+    for (auto &x : v) {
+        x.x = std::rand() & 0xFFFF; x.y = std::rand() & 0xFFFF; x.z = static_cast<std::uint32_t>(std::rand()) * 2654435761u;
+        for (auto &c : x.rgba) c = std::rand() & 0xFF;
+        x.s = std::rand() / 1000.0f; x.t = std::rand() / 777.0f; x.q = 1.0f + std::rand() / 99999.0f;
+    }
+    std::vector<std::uint8_t> p(16 * (1 + 3 * n));
+    render::rebuild_packet(h, v.data(), p.data());
+    if (adc) { std::uint32_t w = 0x8000; std::memcpy(p.data() + 16 + 32 + 12, &w, 4); }
+    return p;
+}
+
+int main() {
+    setenv("PS2_RENDERER", "native", 1);
+    // state: first packet goes through whole (nothing known), the same again is dropped, a changed one is reduced
+    auto a = state_packet({{0x1111, 0x42}, {0x2222, 0x47}, {0x3333, 0x4C}});
+    CHECK(!render::vu_packet(1, a.data(), 4) && g_posts.empty() == true);  // all three new: returns false = caller posts the original
+    CHECK(render::vu_packet(1, a.data(), 4) && g_posts.empty());           // identical: dropped whole
+    auto b = state_packet({{0x1111, 0x42}, {0x9999, 0x47}, {0x3333, 0x4C}});
+    CHECK(render::vu_packet(1, b.data(), 4) && g_posts.size() == 1);       // one register changed: reduced packet posted
+    if (g_posts.size() == 1) {
+        CHECK(g_posts[0].type == gs::queue::kGif && g_posts[0].arg1 == 2 && g_posts[0].data.size() == 32);
+        std::uint64_t d0, v, r; std::memcpy(&d0, g_posts[0].data.data(), 8); std::memcpy(&v, g_posts[0].data.data() + 16, 8); std::memcpy(&r, g_posts[0].data.data() + 24, 8);
+        CHECK((d0 & 0x7FFF) == 1 && v == 0x9999 && r == 0x47 && (d0 & (1ull << 15)));
+    }
+    g_posts.clear();
+    // a packet with a CLUT load (TEX0 with CLD=1) goes whole and forgets the shadow
+    auto c = state_packet({{0x1111, 0x42}, {1ull << 61, 0x06}});
+    CHECK(!render::vu_packet(1, c.data(), 3));
+    CHECK(!render::vu_packet(1, a.data(), 4));  // shadow was forgotten: nothing may be dropped
+    // TEX0 without a CLUT load is a plain store
+    auto d = state_packet({{0x77, 0x06}});
+    CHECK(!render::vu_packet(1, d.data(), 2));
+    CHECK(render::vu_packet(1, d.data(), 2));
+    // TEXFLUSH is never dropped
+    auto e = state_packet({{0, 0x3F}});
+    CHECK(!render::vu_packet(1, e.data(), 2) && !render::vu_packet(1, e.data(), 2));
+    // another queue message forgets the shadow
+    render::vu_packet(1, a.data(), 4);
+    render::note_other(gs::queue::kReset);
+    CHECK(!render::vu_packet(1, a.data(), 4));
+    render::note_other(gs::queue::kVblank);
+    CHECK(render::vu_packet(1, a.data(), 4));
+    // geometry: a strip and triangles become batches; the rebuilt packet equals the original
+    for (unsigned seed = 1; seed <= 200; ++seed) {
+        const bool strip = seed & 1;
+        const std::uint32_t n = strip ? 3 + seed % 40 : 3 * (1 + seed % 30);
+        const std::uint64_t prim = (strip ? 4 : 3) | (1u << 4) | (1u << 6) | ((seed & 3) << 8);
+        auto p = geometry(n, prim, false, seed);
+        g_posts.clear();
+        CHECK(render::vu_packet(1, p.data(), 1 + 3 * n) && g_posts.size() == 1 && g_posts[0].type == gs::queue::kNativeBatch);
+        if (g_posts.size() != 1) continue;
+        g_native_ok = (seed % 5) != 0;
+        g_walked.clear();
+        render::apply_batch(g_posts[0].data.data(), static_cast<std::uint32_t>(g_posts[0].data.size()));
+        if (!g_native_ok) {
+            CHECK(g_walked.size() == p.size());
+            CHECK(g_walked == p);  // the GIF path gets exactly the packet it would have had
+        } else {
+            CHECK(g_walked.empty());
+        }
+    }
+    // not converted: ADC vertex, no PRE, wrong register list, wrong path: all stay GIF packets
+    g_native_ok = true;
+    { auto p = geometry(6, 4 | 0x10, true, 9); g_posts.clear(); CHECK(!render::vu_packet(1, p.data(), 19) && g_posts.empty()); }
+    { auto p = geometry(6, 4 | 0x10, false, 9); CHECK(!render::vu_packet(3, p.data(), 19)); }
+    { auto p = geometry(6, 4 | 0x10, false, 9); p[8] = 0x13; CHECK(!render::vu_packet(1, p.data(), 19)); }
+    g_role = gs::queue::Role::Emulation;
+    { auto p = geometry(6, 4 | 0x10, false, 9); CHECK(!render::vu_packet(1, p.data(), 19)); }
+    render::report();
+    std::printf(fails ? "render_check: %d FAILED\n" : "render_check: all checks passed\n", fails);
+    return fails != 0;
+}

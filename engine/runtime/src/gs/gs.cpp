@@ -3,6 +3,7 @@
 
 #include "gif.hpp"
 #include "queue.hpp"
+#include "../render/render.hpp"
 #include "raster.hpp"
 #include "hw/hw.hpp"
 #include "../hw.hpp"
@@ -1363,7 +1364,7 @@ void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint8_t f, b
 bool native_batch_on() {
     static const bool on = [] {
         const char *e = std::getenv("PS2_NATIVE_BATCH");
-        const bool b = e && *e && *e != '0';
+        const bool b = (e && *e && *e != '0') || render::native();
         std::fprintf(stderr, "[gs] PS2_NATIVE_BATCH %s (VU1 chunks as triangle strips without GIF decode; needs PS2_GS=hw)\n", b ? "on" : "off");
         return b;
     }();
@@ -1386,48 +1387,16 @@ bool native_strips(const Vertex *v, const int *lens, int n) {
     return true;
 }
 
-// PS2_NATIVE_BATCH, the caller: a whole VU1 chunk packet (one tag, PACKED, 3 registers ST/RGBAQ/XYZ2, triangles or one strip,
-// no ADC vertex) is turned into Vertex strips here, without the per-qword GIF walk, and drawn through native_strips. The 27A8
-// hand-written program (and every other VU1 program that kicks this shape) takes this path unchanged. Anything else, or a vertex
-// outside the guard band, or a CPU-raster draw: false, and gif::render walks the packet as before.
-bool native_packet(const std::uint8_t *data, std::uint32_t qwc) {
-    if (!native_batch_on() || qwc < 10 || qwc > 1u + 3u * 700u) return false;
-    std::uint64_t d0, d1;
-    std::memcpy(&d0, data, 8);
-    std::memcpy(&d1, data + 8, 8);
-    const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu);
-    if (((d0 >> 58) & 3u) != 0 || ((d0 >> 60) & 0xFu) != 3 || d1 != 0x512ull || qwc != 1u + 3u * nloop || nloop < 3) return false;
+// The part of native_packet that comes after the decode, shared with render::apply_batch (PS2_RENDERER=native, where the
+// decode happened on the VU thread, so f/u/v are patched here from the GS registers: `patch`).
+bool native_draw(Vertex *verts, std::uint32_t nloop, std::uint64_t prim, bool pre, bool patch) {
     State &s = g_state;
-    const bool pre = (d0 >> 46) & 1u;
-    const std::uint64_t prim = pre ? ((d0 >> 47) & 0x7FFu) : s.prim;
     const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
-    if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
-    static Vertex verts[700];
     static int lens[234];
-    const std::uint32_t fog = static_cast<std::uint32_t>(s.fog >> 56);
-    std::uint32_t uvw[2];
-    std::memcpy(uvw, &s.uv, 8);
-    const std::uint8_t *at = data + 16;
-    for (std::uint32_t i = 0; i < nloop; ++i, at += 48) {
-        std::uint32_t st[4], c[4], xyz[4];
-        std::memcpy(st, at, 16);
-        std::memcpy(c, at + 16, 16);
-        std::memcpy(xyz, at + 32, 16);
-        if ((xyz[3] >> 15) & 1u) return false;  // ADC: a strip restart or skipped kick
-        Vertex &v = verts[i];
-        v.x = xyz[0] & 0xFFFFu;
-        v.y = xyz[1] & 0xFFFFu;
-        v.z = xyz[2];
-        v.f = static_cast<std::uint8_t>(fog);
-        v.r = static_cast<std::uint8_t>(c[0]);
-        v.g = static_cast<std::uint8_t>(c[1]);
-        v.b = static_cast<std::uint8_t>(c[2]);
-        v.a = static_cast<std::uint8_t>(c[3]);
-        std::memcpy(&v.s, &st[0], 4);
-        std::memcpy(&v.t, &st[1], 4);
-        std::memcpy(&v.q, &st[2], 4);
-        v.u = uvw[0] & 0x3FFFu;
-        v.v = (uvw[0] >> 16) & 0x3FFFu;
+    if (patch) {
+        const std::uint8_t fog = static_cast<std::uint8_t>(s.fog >> 56);
+        const std::uint32_t u = static_cast<std::uint32_t>(s.uv) & 0x3FFFu, w = static_cast<std::uint32_t>(s.uv >> 16) & 0x3FFFu;
+        for (std::uint32_t i = 0; i < nloop; ++i) verts[i].f = fog, verts[i].u = u, verts[i].v = w;
     }
     int n = 1;
     lens[0] = static_cast<int>(nloop);
@@ -1463,6 +1432,58 @@ bool native_packet(const std::uint8_t *data, std::uint32_t qwc) {
     if (!(tried & 0xFFFFu)) std::fprintf(stderr, "[gs] PS2_NATIVE_BATCH: %llu chunks tried, %llu drawn natively, %llu sent down the GIF path\n", static_cast<unsigned long long>(tried),
                                          static_cast<unsigned long long>(taken), static_cast<unsigned long long>(tried - taken));
     return ok;
+}
+
+bool native_vertices(Vertex *verts, std::uint32_t nloop, std::uint64_t prim) {
+    if (!native_batch_on() || nloop < 3 || nloop > 700) return false;
+    const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
+    if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
+    return native_draw(verts, nloop, prim, true, true);
+}
+
+// PS2_NATIVE_BATCH, the caller: a whole VU1 chunk packet (one tag, PACKED, 3 registers ST/RGBAQ/XYZ2, triangles or one strip,
+// no ADC vertex) is turned into Vertex strips here, without the per-qword GIF walk, and drawn through native_strips. The 27A8
+// hand-written program (and every other VU1 program that kicks this shape) takes this path unchanged. Anything else, or a vertex
+// outside the guard band, or a CPU-raster draw: false, and gif::render walks the packet as before.
+bool native_packet(const std::uint8_t *data, std::uint32_t qwc) {
+    if (!native_batch_on() || qwc < 10 || qwc > 1u + 3u * 700u) return false;
+    std::uint64_t d0, d1;
+    std::memcpy(&d0, data, 8);
+    std::memcpy(&d1, data + 8, 8);
+    const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu);
+    if (((d0 >> 58) & 3u) != 0 || ((d0 >> 60) & 0xFu) != 3 || d1 != 0x512ull || qwc != 1u + 3u * nloop || nloop < 3) return false;
+    State &s = g_state;
+    const bool pre = (d0 >> 46) & 1u;
+    const std::uint64_t prim = pre ? ((d0 >> 47) & 0x7FFu) : s.prim;
+    const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
+    if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
+    static Vertex verts[700];
+    const std::uint32_t fog = static_cast<std::uint32_t>(s.fog >> 56);
+    std::uint32_t uvw[2];
+    std::memcpy(uvw, &s.uv, 8);
+    const std::uint8_t *at = data + 16;
+    for (std::uint32_t i = 0; i < nloop; ++i, at += 48) {
+        std::uint32_t st[4], c[4], xyz[4];
+        std::memcpy(st, at, 16);
+        std::memcpy(c, at + 16, 16);
+        std::memcpy(xyz, at + 32, 16);
+        if ((xyz[3] >> 15) & 1u) return false;  // ADC: a strip restart or skipped kick
+        Vertex &v = verts[i];
+        v.x = xyz[0] & 0xFFFFu;
+        v.y = xyz[1] & 0xFFFFu;
+        v.z = xyz[2];
+        v.f = static_cast<std::uint8_t>(fog);
+        v.r = static_cast<std::uint8_t>(c[0]);
+        v.g = static_cast<std::uint8_t>(c[1]);
+        v.b = static_cast<std::uint8_t>(c[2]);
+        v.a = static_cast<std::uint8_t>(c[3]);
+        std::memcpy(&v.s, &st[0], 4);
+        std::memcpy(&v.t, &st[1], 4);
+        std::memcpy(&v.q, &st[2], 4);
+        v.u = uvw[0] & 0x3FFFu;
+        v.v = (uvw[0] >> 16) & 0x3FFFu;
+    }
+    return native_draw(verts, nloop, prim, pre, false);
 }
 
 void write(std::uint32_t reg, std::uint64_t value) {
@@ -2162,6 +2183,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         switch (h.type) {
         case queue::kGif: gif::render(static_cast<int>(h.arg0), payload, h.arg1); break;
         case queue::kGifReset: gif::render_reset(); break;
+        case queue::kNativeBatch: render::apply_batch(payload, h.bytes); break;
         case queue::kReset: render_reset(); break;
         case queue::kSoftReset: soft_reset(); break;
         case queue::kVblank:

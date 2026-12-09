@@ -58,6 +58,9 @@ void write(std::uint32_t reg, std::uint64_t value);
 bool native_strips(const Vertex *v, const int *lens, int n);
 // The caller: a whole VU1 chunk packet (see gs.cpp). False: nothing drawn, walk it as a GIF packet.
 bool native_packet(const std::uint8_t *data, std::uint32_t qwc);
+// PS2_RENDERER=native, render thread: the vertices of one VU1 chunk packet (PRE tag, prim = its PRIM bits, f/u/v still 0)
+// are drawn as strips. False: nothing drawn, the caller walks the same packet down the GIF path.
+bool native_vertices(Vertex *verts, std::uint32_t nloop, std::uint64_t prim);
 void signal(std::uint32_t reg, std::uint64_t value);
 void note_transfer(std::uint32_t reg, std::uint64_t value);
 void write_packed(std::uint32_t reg, const Reg128 &q);

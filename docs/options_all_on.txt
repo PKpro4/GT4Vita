@@ -27,3 +27,6 @@ PS2_CLUT_CACHE=1
 PS2_GL_CACHE=1
 PS2_TIMER_EVERY=8
 PS2_ADAPTIVE_VSYNC=1
+# Renderer rewrite (docs/RENDERER_REWRITE.md): VU1 chunks become batches built on the VU thread, identical GS state writes dropped.
+# Needs PS2_GS=hw and the threaded VU. Replaces PS2_NATIVE_BATCH's render-thread decode (that one stays as fallback).
+PS2_RENDERER=native

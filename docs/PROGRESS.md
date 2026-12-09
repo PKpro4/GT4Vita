@@ -204,3 +204,11 @@ reads, -O3 on the hot files, shorter late frames); big wins still need the nativ
 - Adaptive vsync: done (above).
 - 444 MHz clocks: already present (host/vita.cpp: ARM 444, bus 222, GPU 222, xbar 166).
 - Not done: merging draws of identical state (the Track A state cache owns it), the interpreted VU1 program (needs a log that names its entry), -ffast-math (not bit-exact).
+## Renderer rewrite (2026-12-09)
+- New module `engine/runtime/src/render/` (render.cpp, render.hpp), switch `PS2_RENDERER=native`, default OFF, in docs/options_all_on.txt.
+- Done: VU-thread batches (kNativeBatch), lazy-leader dropping of identical GS state writes, GS feature counters (`[render]` lines).
+  Reuses Track A `native_strips`/`draw_strips`; one refactor in gs.cpp (`native_draw` shared by `native_packet` and the new `native_vertices`).
+- Hooks (all small): gif.cpp `out()`, system.cpp `run_vu_thread` + `report_vu_time`, gs.cpp dispatch case, queue.hpp enum (appended).
+- Checked: Linux + Vita runtime compile; PC check `native/tools/render_check/build.sh` passes (state drop/forward rules, batch -> rebuilt
+  packet identical). Not run on the game/Vita.
+- Not built: model VBOs with GPU matrix transform (needs pre-VU1 chunk + shader variant + live-out emulation); see docs/RENDERER_REWRITE.md.

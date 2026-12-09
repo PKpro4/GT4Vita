@@ -2,6 +2,7 @@
 
 #include "gs.hpp"
 #include "queue.hpp"
+#include "../render/render.hpp"
 
 #include "ps2/state.hpp"
 
@@ -227,6 +228,7 @@ void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
         return;
     }
     if (gs::queue::role() != gs::queue::Role::Vu) scan(g_scan[path], data, qwc);
+    if (render::vu_packet(path, data, qwc)) return;  // PS2_RENDERER=native: batched or dropped here
     gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(path), qwc, data, qwc * 16);
 }
 
