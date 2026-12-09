@@ -462,10 +462,31 @@ float u2f(std::uint32_t v) {
     return f;
 }
 
+// Track A step 1 (docs/NEXT_TASK.md): per MSCAL entry, what the program sent to the GS. Only counted with
+// PS2_TRACKA_COUNTERS=1 (default off); printed with the "[vu] VU1 programs" line.
+struct EntryCount {
+    std::atomic<std::uint64_t> calls{0}, kicks{0}, tags{0}, qwords{0};
+};
+EntryCount g_entry_count[2048];
+std::uint32_t g_cur_entry = 0;  // VU1 thread only
+bool tracka_counters() {
+    static const bool on = [] {
+        const char *v = std::getenv("PS2_TRACKA_COUNTERS");
+        const bool b = v && *v && *v != '0';
+        if (b) std::fprintf(stderr, "[tracka] PS2_TRACKA_COUNTERS=1: per-entry GS packet counters on\n");
+        return b;
+    }();
+    return on;
+}
+void note_entry_call(std::uint32_t pc) {
+    g_cur_entry = (pc & 16383u) >> 3;
+    if (tracka_counters()) g_entry_count[g_cur_entry].calls.fetch_add(1, std::memory_order_relaxed);
+}
+
 void xgkick(Unit &u, std::uint32_t address) {
     if (g_reference_dry) return;
     std::uint8_t buffer[16 * 1024 + 16];
-    std::uint32_t q = address & (u.data_qwords - 1), count = 0;
+    std::uint32_t q = address & (u.data_qwords - 1), count = 0, ntags = 0;
     bool done = false;
     while (!done && count < u.data_qwords) {
         Reg128 tag;
@@ -473,6 +494,7 @@ void xgkick(Unit &u, std::uint32_t address) {
         std::memcpy(buffer + count * 16, &tag, 16);
         ++q;
         ++count;
+        ++ntags;
         const std::uint32_t nloop = static_cast<std::uint32_t>(tag.d[0]) & 0x7FFFu;
         const bool eop = (tag.d[0] >> 15) & 1u;
         const std::uint32_t flg = static_cast<std::uint32_t>(tag.d[0] >> 58) & 3u;
@@ -482,6 +504,12 @@ void xgkick(Unit &u, std::uint32_t address) {
         for (std::uint32_t i = 0; i < body && count < u.data_qwords; ++i, ++q, ++count)
             std::memcpy(buffer + count * 16, qword(u, q), 16);
         done = eop;
+    }
+    if (tracka_counters()) {
+        EntryCount &e = g_entry_count[g_cur_entry];
+        e.kicks.fetch_add(1, std::memory_order_relaxed);
+        e.tags.fetch_add(ntags, std::memory_order_relaxed);
+        e.qwords.fetch_add(count, std::memory_order_relaxed);
     }
     const VuDoing doing("XGKICK packets (VU1 to GS)");
     gif::transfer(1, buffer, count);
@@ -834,6 +862,23 @@ void print_native_stats() {
         std::fprintf(stderr, "[vu] hand-written %s: %s\n", s.name, line.c_str());
     }
 }
+void print_entry_counters() {
+    if (!tracka_counters()) return;
+    static std::uint64_t last[2048][4] = {};
+    std::string line;
+    char part[160];
+    for (int i = 0; i < 2048; ++i) {
+        const std::uint64_t c[4] = {g_entry_count[i].calls.load(std::memory_order_relaxed), g_entry_count[i].kicks.load(std::memory_order_relaxed),
+                                    g_entry_count[i].tags.load(std::memory_order_relaxed), g_entry_count[i].qwords.load(std::memory_order_relaxed)};
+        if (c[0] == last[i][0]) continue;
+        std::snprintf(part, sizeof part, "%s%04X: %llu calls, %llu kicks, %llu GIF tags, %llu qwords", line.empty() ? "" : "; ", i << 3,
+                      static_cast<unsigned long long>(c[0] - last[i][0]), static_cast<unsigned long long>(c[1] - last[i][1]),
+                      static_cast<unsigned long long>(c[2] - last[i][2]), static_cast<unsigned long long>(c[3] - last[i][3]));
+        line += part;
+        for (int k = 0; k < 4; ++k) last[i][k] = c[k];
+    }
+    std::fprintf(stderr, "[tracka] per MSCAL entry since last: %s\n", line.empty() ? "nothing" : line.c_str());
+}
 bool g_kick_dry = false;  // a checked run: kicks are logged, not sent
 std::atomic<std::uint64_t> g_native_calls{0}, g_native_checks{0}, g_native_mismatches{0};
 
@@ -1091,6 +1136,7 @@ void run_entry(int unit, std::uint32_t pc) {
                 if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
                 return;
             }
+            note_entry_call(pc);
             const std::uint64_t t0 = platform::clock_us(), w0 = vu_waited_us();
             const ProgramFn reference = g_entries[(pc & 16383u) >> 3].reference;
             {
@@ -1126,6 +1172,7 @@ void run_entry(int unit, std::uint32_t pc) {
         }
     }
     if (unit == 1) {
+        note_entry_call(pc);
         const std::uint64_t t0 = platform::clock_us(), w0 = vu_waited_us();
         {
             const VuDoing doing("VU1 microcode, interpreted");
