@@ -1,78 +1,91 @@
-# Next task: start the native renderer (the way it was done for PaRappa 2)
+# Assignment: make GT4Vita fast (native renderer + faster game code), autonomously
 
-Read first: `docs/PARAPPA2_LESSONS.md`, `docs/NATIVE_RENDERER_DESIGN.md` (sections 0, 4, 5), `docs/PORT_NOTES.md`.
+Read first: `docs/PARAPPA2_LESSONS.md` (what made the author's PaRappa 2 Vita port run at ~60 fps),
+`docs/NATIVE_RENDERER_DESIGN.md` (sections 0, 4, 5), `docs/PLAN.md`, `docs/STUDY_DECOMP.md`, `docs/PORT_NOTES.md`.
 
 ## Goal
-Races run at ~2.5-4 fps because the render thread is full (GIF packet decode per vertex, per-primitive GS state,
-CLUT/texture VRAM emulation). In PaRappa 2 the big win was NOT making the GS emulation faster; it was taking
-model geometry out of it: cached vertex data, one batched draw per chunk, GS state resolved once. Do the same here.
-Start the native renderer now, in small steps that can each be checked on the Vita.
+Races run at ~2.5-4 fps. Cause: the render thread is full (GIF packet decode per vertex, per-primitive GS state,
+CLUT/texture VRAM emulation ~86k CLUT loads per 30 s) and the PS2 game code itself takes ~125 ms a frame.
+Fix both, in parallel:
+- **Track A, native renderer** (the PaRappa 2 move): take model geometry out of the GS emulation, do not just make
+  the emulation faster.
+- **Track B, faster game code**: compile hot decomp functions natively (biased-pointer hybrid).
+
+## Working mode (owner's instruction): autonomous and fast
+Do not ask for permission or confirmation: decide, build, test, measure, commit and push to main, continue.
+- Run steps and both tracks in parallel where they do not touch the same files (subagents / worktrees).
+- Put several independent changes into ONE test build, each behind its own switch in options.txt. Log each switch's
+  effect separately so a bad change can be turned off without losing the rest.
+- If a change breaks the picture (compare with the oracle path) or gains nothing: switch it off by default, note it
+  in PROGRESS.md and move on. Do not stop to ask.
+- Keep `docs/PROGRESS.md` current after every step and commit often (a startup hook shows it at every session start,
+  including `claude --resume`; it must always say where to continue).
+- Hard limits that stay: never commit game data, ISOs, dumps (`race.ram`, `race.spr`) or generated game code; do not
+  delete the owner's files or rewrite git history; do not touch anything outside this repo.
+
+## Testing without the real Vita (do this for EVERY build, before bothering the owner)
+Use three levels, cheapest first. Record the results of each in PROGRESS.md.
+1. **PC / Linux build** (reference for correctness, runs from the disc image; `tools/measure_linux.sh`,
+   `tools/baseline_linux.sh`, `tools/regress.sh`): run a fixed race scenario (scripted pad input, fixed clock if
+   possible), compare screenshots/`capture::prim` draw logs old path vs new path, report pixel differences.
+   Device-independent numbers to track here: draws per frame, GL calls per frame, primitives per frame,
+   CLUT loads, flushes, GIF bytes, time per stage of the sampler. These predict Vita gains better than any fps.
+2. **Vita3K** (a Vita emulator; a copy is installed on the owner's Mac at
+   `~/ParappaTheRapper2DecompVita/tools/vita3k/Vita3K.app`; check `Vita3K --help` for command line install/run
+   flags; if you run on another machine, install it from https://github.com/Vita3K/Vita3K/releases).
+   Install the built VPK, put the game data where the VPK expects it, run a scripted race (pad script like the
+   PaRappa 2 port) and read `log.txt` and the screenshots. Use it to find crashes, black/garbled pictures, wrong
+   colours, hangs, missing functions and to get fps. **Honest limit:** Vita3K runs on the host CPU/GPU, so its fps is
+   NOT the real Vita fps (the CPU-bound game is much faster there, GPU-bound parts differ). Use it for correctness
+   and for *relative* comparison (build A vs build B, same machine, same scenario), never quote its fps as the
+   Vita's. It may also crash for emulator reasons unrelated to the port (PaRappa 2 hit that: a Vita3K start crash
+   after "GS created"); if so, say so in PROGRESS.md and rely on level 1.
+3. **Real Vita**: only the owner can do this. Do it only after levels 1 and 2 pass, and only for the numbers
+   nothing else can give (true fps, GXM behaviour, memory). When you need it, tell the owner exactly which build and
+   which switches to test and which log lines to send back. Keep working on other steps while you wait.
+
+Every change is reported in PROGRESS.md as: switch name, what was measured at levels 1/2/3 before and after,
+picture identical yes/no, status (on by default / off / reverted).
 
 ## Rules (from PaRappa 2)
-1. **Measure before and after** every step (the existing stage sampler / CLUT counters, fps, `[vu]` line). A step
-   that does not move a measured number is reverted.
-2. **Keep the old path as an oracle** behind a switch in options.txt (default off until verified). Compare
-   screenshots / `capture::prim` draw logs old vs new on the same frame; report pixel differences.
-3. **Only implement GS features that a race really uses.** Count them first (T2), implement only those, and
-   fall back to the old path for everything else (clipped chunks, odd states).
-4. One change per test build. Never commit game data, dumps (`race.ram`, `race.spr`), ISOs or generated code.
-5. Do not claim a speed-up from reasoning alone: a speed-up counts only when a Vita `log.txt` or a PC measurement shows it.
+1. Measure before and after every step. A step that does not move a measured number is reverted.
+2. Keep the old path as an oracle behind a switch (default off until verified).
+3. Only implement GS features a race really uses: count them first, fall back to the old path for the rest.
+4. A speed-up counts only if a measurement shows it (level 1 counters, level 2 relative, level 3 real fps).
+5. Earlier "skip the flush around CLUT loads" broke colours: make flushes unnecessary, do not skip them.
 
-## Steps (map to T1-T6 in NATIVE_RENDERER_DESIGN.md section 5)
-1. **T2 counters (1 day).** Per MSCAL operand per 30 s: chunks, vertices, chunks needing clip, culled triangles;
-   plus: how many draws per frame are model chunks vs 2D/effect, how many distinct GS states per frame.
-   Print in the existing `[vu] VU1 programs` line. Report the numbers to me before going further.
-2. **Stage 2 first (the PaRappa 2 move).** Add `hw::draw_strips(State, Vertex*, strip_lengths, n)` and a hook so a
-   chunk produced by the (translated or later native) VU1 draw stage is posted as ONE batch instead of a GIF packet
-   decoded vertex by vertex. Start with the single most common program (27A8, clip pre-pass, fall back to the
-   translated path if any vertex needs clipping). Switch: `PS2_NATIVE_BATCH=1`. Acceptance: identical picture on a
-   fixed recorded frame, and the "GIF packets" share of the render thread drops.
-3. **Resolve state once.** Cache decoded GS state + texture/CLUT name per (TEX0, CLUT, ALPHA, TEST) key so repeated
-   chunks do not re-resolve it (the "lazy leader / range state cache" from PaRappa 2). Count GL/GXM calls per frame
-   before and after.
-4. **Static model buffers.** For models whose vertex data does not change, upload vertices/indices once to GPU
-   buffers and draw with a matrix; this is the PaRappa 2 "native 3D GPU transform" step. Only after 2-3 are verified.
-5. **Hand-written NEON VU1 draw stage (T3-T4)** is useful only after steps 2-3 (the design notes it does not change
-   fps while the render thread is the limit).
-6. Palette/CLUT work: 86k CLUT loads per 30 s. Key the texture cache on the CLUT *contents* (stamp per slot), as in
-   PaRappa 2, so an unrelated CLUT load does not re-decode or flush. Earlier "skip flushes" broke colours, so do not
-   skip flushes; make them unnecessary.
+## Track A steps (T1-T6 in NATIVE_RENDERER_DESIGN.md section 5)
+1. **Counters (T2).** Per MSCAL operand per 30 s: chunks, vertices, chunks needing clip, culled triangles; model
+   chunks vs 2D/effect draws per frame; distinct GS states per frame. Print in the `[vu] VU1 programs` line.
+2. **Batched draws (the PaRappa 2 move).** `hw::draw_strips(State, Vertex*, strip_lengths, n)` plus a hook so a
+   chunk from the VU1 draw stage is posted as ONE batch instead of a GIF packet decoded vertex by vertex. Start with
+   the most common program (27A8) with the clip pre-pass; fall back to the translated path if any vertex needs
+   clipping. Switch `PS2_NATIVE_BATCH=1`.
+3. **Resolve state once**: cache decoded GS state + texture/CLUT name per (TEX0, CLUT, ALPHA, TEST) key (lazy leader /
+   range state cache). Count GL/GXM calls per frame before/after.
+4. **Static model buffers**: upload vertices/indices once to GPU buffers, draw with a matrix (native 3D GPU
+   transform). After 2-3 are verified.
+5. **Hand-written NEON VU1 draw stage (T3-T4)**: useful only after 2-3 (it does not change fps while the render
+   thread is the limit).
+6. **CLUT/texture cache keyed on CLUT contents** (stamp per slot, hash pre-filter) so unrelated CLUT loads do not
+   re-decode or flush.
 
-## Working mode: autonomous and fast (owner's instruction)
-The owner does not want to approve each step. Do not ask for permission or confirmation: decide, build, measure,
-commit and push to main, then continue with the next step. Work as fast as possible:
-- Run steps and both tracks in parallel where they do not touch the same files (use subagents / worktrees).
-- Put several independent changes into ONE test build, each behind its own switch in options.txt, so a single Vita
-  run tests many things. Log each switch's effect separately so one bad change can be turned off without losing the rest.
-- Prefer measured, reversible changes. If a change breaks the picture (compare against the oracle path), turn its
-  switch off by default and move on; do not stop to ask.
-- Keep `docs/PROGRESS.md` current after every step and commit often, so work survives `--resume`.
-- Only stop and wait for the owner for what only they can do: running a build on the real Vita and pasting
-  `log.txt`. When you wait, say exactly which build/switches to test and which numbers to send back.
-Hard limits that stay even in autonomous mode: never commit game data, ISOs, dumps (`race.ram`, `race.spr`) or
-generated game code; do not delete the owner's files or rewrite git history; do not touch anything outside this repo.
+## Track B steps: faster PS2 game code
+The design doc (4.4) says EE time is ~125 ms a frame, so a perfect renderer alone stops at ~8-12 fps. The decomp
+(~98% matched) has C++ source for most functions. Method already chosen: **biased-pointer hybrid**
+(`docs/STUDY_DECOMP.md` 1.5 and 7, `PORT_NOTES.md` "Hybrid converter", `native/tools/biasptr.py`,
+`native/arm-compile`): compile selected decomp functions for ARM, run on guest memory (guest = host - g_ram), hook them
+in place of the recompiled function.
+1. Rank the hot EE functions with the existing sampler over a race (known: `RunwayData::checkHit 0x3E5FD8`,
+   `ModelSet2::_render 0x455708`, display-list builders; `0x4AB548/0x4AB6D8` are waiting loops). Report the top 20.
+2. Convert one at a time, smallest hot function with decomp source first. Keep the recompiled version as `reference`.
+3. Verify each with the shadow harness (native vs recompiled on the same input): 0 differences over many calls at
+   level 1/2 before it is on by default; confirm at level 3 when the owner next tests.
+4. Measure the share of frame time removed after each; drop functions that gain nothing.
+5. Batch retranslations (they take hours): collect several hooks per build.
+6. Functions without decomp source (e.g. `ModelSet2::_render`) need Ghidra/MIPS reading first (T7); never guess.
+Expect wins from a handful of hot functions, not from converting the whole game.
 
-## Track B (second track, after step 1): make the PS2 game code itself faster
-The design doc (4.4) says the EE side alone is ~125 ms a frame, so even a perfect renderer stops at ~8-12 fps.
-The game logic must be sped up too. The decomp (gt4-decomp, ~98% matched) has C++ source for most functions.
-The repo already chose the method: the **biased-pointer hybrid** (docs/STUDY_DECOMP.md sec. 1.5 and 7,
-PORT_NOTES.md "Hybrid converter", `native/tools/biasptr.py`, `native/arm-compile`): compile selected decomp functions
-natively for ARM, run on guest memory (guest address = host - g_ram), and hook them in place of the recompiled
-function. Everything else stays recompiled.
-1. **Find the hot guest functions** with the existing sampler: rank EE functions by share of time over a race
-   (already known: `RunwayData::checkHit 0x3E5FD8`, `ModelSet2::_render 0x455708`, display-list builders,
-   `0x4AB548/0x4AB6D8` are waiting loops, not work). Report the top 20 with their share before converting anything.
-2. **Convert one at a time**, smallest hot function that has decomp source first (`biasptr.py`). Hook it via the
-   existing native-function mechanism with the recompiled version kept as `reference`.
-3. **Verify every function with the shadow harness**: run native and recompiled on the same input and compare
-   registers/memory results; 0 differences over many calls on the Vita before it is switched on by default.
-4. Measure the frame time share removed after each function. Stop converting a function that gains nothing.
-5. Batch the retranslation: a retranslation takes hours, so collect several hooks per build.
-6. Functions without decomp source (e.g. `ModelSet2::_render`) need Ghidra/MIPS reading first (T7); do not guess.
-Honest expectation: wins come from a handful of hot functions, not from rewriting everything. Do not try to
-convert the whole game; convert by measured share.
-
-## Keep docs/PROGRESS.md up to date
-After every step write (or update) `docs/PROGRESS.md`: what is done, the measured numbers (before/after), the
-switch names, what the next step is, and what you are waiting for from the owner (e.g. a Vita log). A startup hook
-shows this file at the start of every session, including `claude --resume`, so it must always say where to continue.
+## Start
+First message: list the three test levels you can actually run on this machine (PC build? Vita3K? ) and what is
+missing for each, then do Track A step 1 and Track B step 1 in parallel, and run them through levels 1 and 2.
