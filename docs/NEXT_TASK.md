@@ -39,8 +39,28 @@ Start the native renderer now, in small steps that can each be checked on the Vi
    skip flushes; make them unnecessary.
 
 ## First message to send me when you start
-State which of 1-6 you are doing, the exact files you will touch, how you will measure it, and the switch name.
+State which of 1-6 (or Track B) you are doing, the exact files you will touch, how you will measure it, and the switch name.
 Then do step 1 only.
+
+## Track B (second track, after step 1): make the PS2 game code itself faster
+The design doc (4.4) says the EE side alone is ~125 ms a frame, so even a perfect renderer stops at ~8-12 fps.
+The game logic must be sped up too. The decomp (gt4-decomp, ~98% matched) has C++ source for most functions.
+The repo already chose the method: the **biased-pointer hybrid** (docs/STUDY_DECOMP.md sec. 1.5 and 7,
+PORT_NOTES.md "Hybrid converter", `native/tools/biasptr.py`, `native/arm-compile`): compile selected decomp functions
+natively for ARM, run on guest memory (guest address = host - g_ram), and hook them in place of the recompiled
+function. Everything else stays recompiled.
+1. **Find the hot guest functions** with the existing sampler: rank EE functions by share of time over a race
+   (already known: `RunwayData::checkHit 0x3E5FD8`, `ModelSet2::_render 0x455708`, display-list builders,
+   `0x4AB548/0x4AB6D8` are waiting loops, not work). Report the top 20 with their share before converting anything.
+2. **Convert one at a time**, smallest hot function that has decomp source first (`biasptr.py`). Hook it via the
+   existing native-function mechanism with the recompiled version kept as `reference`.
+3. **Verify every function with the shadow harness**: run native and recompiled on the same input and compare
+   registers/memory results; 0 differences over many calls on the Vita before it is switched on by default.
+4. Measure the frame time share removed after each function. Stop converting a function that gains nothing.
+5. Batch the retranslation: a retranslation takes hours, so collect several hooks per build.
+6. Functions without decomp source (e.g. `ModelSet2::_render`) need Ghidra/MIPS reading first (T7); do not guess.
+Honest expectation: wins come from a handful of hot functions, not from rewriting everything. Do not try to
+convert the whole game; convert by measured share.
 
 ## Keep docs/PROGRESS.md up to date
 After every step write (or update) `docs/PROGRESS.md`: what is done, the measured numbers (before/after), the
