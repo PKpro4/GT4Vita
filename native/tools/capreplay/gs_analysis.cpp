@@ -425,6 +425,8 @@ int main(int argc, char **argv) {
             if (native_mode) std::printf("  (VU-thread decode %.2f ms/frame, not counted)\n", vu_ms / std::max(1u, nframes));
             std::printf("loop %2d: %.2f ms CPU (%.2f ms/frame over %u frames) mem %016llX pic %016llX\n", it, dt, dt / std::max(1u, nframes), nframes, (unsigned long long)hm, (unsigned long long)hp);
         }
+        if (const char *mp = std::getenv("GSA_MEMDUMP"))  // GS memory after the last loop, to find which pages two runs disagree on
+            if (std::FILE *f = std::fopen(mp, "wb")) { std::fwrite(ps2::gs::memory(), 1, ps2::gs::kMemorySize, f); std::fclose(f); }
         if (const char *pp = std::getenv("GSA_PPM")) {  // the displayed picture of the last loop as PPM
             std::vector<std::uint32_t> rgba;
             u32 w = 0, hh = 0;

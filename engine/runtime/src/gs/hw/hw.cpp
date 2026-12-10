@@ -35,6 +35,7 @@ extern "C" void (*vgl_scene_hook)(int kind, uint32_t value, uint32_t fb);  // to
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1336,6 +1337,9 @@ struct Setup {
     // lies there (GLVertex::f, see pal_colour), so draws reading different CLUTs of one target share a batch
     // (test 27: GT4 draws a race's 8-pixel strips each with its own CLUT, 8 to a 64 x 32 block).
     std::uint32_t gpu_clut;
+    // PS2_PAL_VTX: 1 = this draw's palette is a row of g_palettes that every vertex names in its fog slot (GLVertex::f), so draws with
+    // different CLUTs share a batch and a CLUT load no longer ends it. clut is then 0 (and csa 0 for 8-bit indices).
+    std::uint32_t palv;
     // Not 0 (a fingerprint of Batch::lut, low bit set): the race colour filter's lookup, see filter_draw.
     std::uint32_t lut;
 };
@@ -1351,8 +1355,46 @@ struct Batch {
     Setup s{};
     std::vector<GLVertex> v;
     float minx = 0, miny = 0, maxx = 0, maxy = 0;
+    std::uint32_t palbase = 0;    // with Setup::palv: the first row of the group of kPalvGroup rows the vertices name (fog slot = fog + 256 * (row - palbase))
     std::uint32_t lut[256] = {};  // with Setup::lut: the CLUT each channel is looked up in
 } g_batch;
+
+// Batch break statistics (PS2_BATCH_STATS, default on while stats are on: only counters): why each batch ended.
+enum BrkWhy { kBrkOther, kBrkSetup, kBrkFilter, kBrkReadTransfer, kBrkReadClut, kBrkReadDisplay, kBrkReadAll, kBrkReadWrite, kBrkReadTexture, kBrkReadOverlap,
+              kBrkReadGrow, kBrkReadEvict, kBrkReadCpuDraw, kBrkClutGpu, kBrkClutHit, kBrkPalGroup, kBrkUpload, kBrkPresent, kBrkCount };
+const char *const kBrkName[kBrkCount] = {"other", "state change", "colour filter", "CPU read: transfer", "CPU read: CLUT load", "CPU read: display", "CPU read: all memory",
+                                         "CPU read: before write", "CPU read: texture", "CPU read: overlap", "CPU read: grow", "CPU read: evict", "CPU read: CPU draw",
+                                         "CLUT from target (batch reads CPU CLUT)", "CLUT load over the batch's own target", "palette row group full", "image upload", "present"};
+struct BrkStats {
+    std::uint64_t n[kBrkCount] = {};
+    std::uint64_t verts[kBrkCount] = {};
+    std::map<std::uint32_t, std::uint64_t> diff;  // for kBrkSetup: set of differing groups
+    std::uint64_t mp_atst = 0, mp_twice = 0, mp_alpha = 0, mp_depth = 0, mp_fetch = 0;
+} g_brk;
+int g_brk_next = kBrkOther;
+std::uint32_t g_brk_diff = 0;
+enum { kDfTexAddr = 1, kDfClut = 2, kDfTexParam = 4, kDfBlend = 8, kDfAlphaTest = 16, kDfDepth = 32, kDfFrame = 64, kDfScissor = 128, kDfPrim = 256, kDfFilter = 512 };
+const char *const kDfName[10] = {"tex addr/size", "CLUT", "tex params", "blend", "alpha test/DATE", "depth", "frame", "scissor", "prim attrs", "filter lut"};
+std::uint32_t setup_diff(const Setup &a, const Setup &b) {
+    std::uint32_t m = 0;
+#define NE(f) (a.f != b.f)
+    if (NE(tbp) || NE(tbw) || NE(tpsm) || NE(tw) || NE(th)) m |= kDfTexAddr;
+    if (NE(csa) || NE(clut) || NE(cpsm) || NE(gpu_clut)) m |= kDfClut;
+    if (NE(lut)) m |= kDfFilter;
+    if (NE(tcc) || NE(tfx) || NE(bilinear) || NE(wms) || NE(wmt) || NE(minu) || NE(maxu) || NE(minv) || NE(maxv) || NE(ta0) || NE(ta1) || NE(aem) || NE(fogcol)) m |= kDfTexParam;
+    if (NE(abe) || NE(a) || NE(b) || NE(c) || NE(d) || NE(fix) || NE(pabe) || NE(colclamp) || NE(fba)) m |= kDfBlend;
+    if (NE(ate) || NE(atst) || NE(aref) || NE(afail) || NE(date) || NE(datm)) m |= kDfAlphaTest;
+    if (NE(zbp) || NE(zpsm) || NE(zmsk) || NE(zte) || NE(ztst)) m |= kDfDepth;
+    if (NE(fbp) || NE(fbw) || NE(fpsm) || NE(fbmsk)) m |= kDfFrame;
+    if (NE(scax0) || NE(scax1) || NE(scay0) || NE(scay1)) m |= kDfScissor;
+    if (NE(kind) || NE(tme) || NE(fge) || NE(fst)) m |= kDfPrim;
+#undef NE
+    return m;
+}
+inline void brk_setup(const Setup &a, const Setup &b) {
+    g_brk_next = kBrkSetup;
+    g_brk_diff = setup_diff(a, b);
+}
 void note_program_pixels(std::uint32_t bits, const Batch &b, GLenum mode);
 
 std::uint32_t g_generation = ~0u;
@@ -1372,6 +1414,17 @@ std::uint32_t z_max(std::uint32_t zpsm) {
     case PSMZ16: case PSMZ16S: return 0xFFFFu;
     default: return 0xFFFFFFFFu;
     }
+}
+
+// PS2_PAL_VTX=1 (default off): see Setup::palv.
+bool pal_vtx_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_PAL_VTX");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_PAL_VTX %s (palette row per vertex: CLUT changes do not end batches)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
 }
 
 std::uint32_t clut_hash_compute(std::uint32_t psm, std::uint32_t csa) {
@@ -1503,6 +1556,11 @@ Setup make_setup(const State &st) {
                 else materialize_clut(kClutFormat);
             }
             s.clut = s.gpu_clut ? s.gpu_clut : clut_hash(s.tpsm, s.csa);
+            if (pal_vtx_on() && !s.gpu_clut && !g_pal_cpu && (!s.bilinear || (s.wms != 3 && s.wmt != 3))) {
+                s.palv = 1;
+                s.clut = 0;
+                if (s.tpsm == PSMT8 || s.tpsm == PSMT8H) s.csa = 0;
+            }
         }
         const bool texa = s.tpsm == PSMCT24 || s.tpsm == PSMZ24 || is16(s.tpsm) || (palette && s.cpsm != PSMCT32 && s.cpsm != PSMCT24);
         if (texa) {
@@ -1548,6 +1606,7 @@ enum : std::uint32_t {
     kZSwap = 1u << 27,              // a Z-format texture sampled in a colour target or the reverse (bind_texture)
     kFlat = 1u << 29,               // PS2_GL_FLAT / the benchmark: a flat vertex-colour shader
     kAlphaIdx = 1u << 28,           // with kPalette: PSMT8H indices, the alpha of the 32-bit target sampled in place
+    kPalVtx = 1u << 31,             // with kPalette: the palette row comes per vertex (fog slot), Setup::palv
     kMaskBits = 1u << 30,           // with kFetch: FBMSK keeps single bits (band); without, each byte is kept whole or not (mix)
 };
 
@@ -1669,6 +1728,8 @@ vec4 pal_colour(float i) {
     float pc_j = i + 8.0 * (pmod(floor(i / 8.0), 2.0) - pmod(floor(i / 16.0), 2.0));
     return texture2D(u_pal, (pc_o + vec2(pmod(pc_j, 16.0), floor(pc_j / 16.0)) + 0.5) * u_pc.zw);
 }
+#elif PALETTE && PALVTX
+vec4 pal_colour(float i) { return texture2D(u_pal, vec2((i + 0.5) / 256.0, u_palrow + (floor((v_tex.w + 0.25) / 256.0) + 0.5) / 1024.0)); }
 #elif PALETTE
 vec4 pal_colour(float i) { return texture2D(u_pal, vec2((i + 0.5) / 256.0, u_palrow)); }
 #endif
@@ -1725,7 +1786,11 @@ void main() {
 #endif
 #endif
 #if FOG
+#if PALVTX
+    float f = floor(v_tex.w - 256.0 * floor((v_tex.w + 0.25) / 256.0) + 0.01);  // the palette row is above the fog byte
+#else
     float f = floor(v_tex.w + 0.01);
+#endif
     c.rgb = floor((f * c.rgb + (255.0 - f) * u_fog.rgb) / 256.0);
 #endif
 #if ATST == 1
@@ -1946,6 +2011,7 @@ const Program *program(std::uint32_t bits) {
     def("MASKBITS", bits & kMaskBits ? 1 : 0);
     def("NEAREST", bits & kNearest ? 1 : 0);
     def("PALETTE", bits & kPalette ? 1 : 0);
+    def("PALVTX", bits & kPalVtx ? 1 : 0);
     def("REMAP", bits & kRemap ? 1 : 0);
     def("PALTARGET", bits & kPalTarget ? 1 : 0);
     def("LUT", bits & kLut ? 1 : 0);
@@ -3325,26 +3391,51 @@ void make_remap4_table() {
 bool indexed(std::uint32_t psm) { return psm == PSMT8 || psm == PSMT8H || psm == PSMT4 || psm == PSMT4HL || psm == PSMT4HH; }
 
 float palette_row(const std::uint32_t *row);
+std::uint32_t palette_index(const std::uint32_t *row);
 
-float palette_row(const Setup &s) {
-    const RenderDoing doing("draw setup: palette rows");
-    std::uint32_t row[256] = {};
+void palette_of(const Setup &s, std::uint32_t *row) {
     const bool four = s.tpsm == PSMT4 || s.tpsm == PSMT4HL || s.tpsm == PSMT4HH;
     const bool wide = s.cpsm == PSMCT32 || s.cpsm == PSMCT24;
     for (std::uint32_t i = 0; i < (four ? 16u : 256u); ++i) {
         const std::uint32_t e = four ? clut_now()[((s.csa & 15u) * 16u + i) & 511u] : clut_now()[i];
         row[i] = wide ? e : expand16(e, s.ta0, s.ta1, s.aem);
     }
+}
+
+constexpr std::uint32_t kPalvGroup = 64;  // rows a batch names per group: fog byte + 256 * row stays under 2^15, so a float keeps 0.002 of a fog step
+std::uint32_t g_palette_gen = 1;  // counts the times the rows were handed out again
+
+// PS2_PAL_VTX: the row (an index) of the palette draw `s` reads now, remembered per CLUT stamp and its parameters.
+std::uint32_t palv_index(const Setup &s) {
+    static struct {
+        std::uint32_t stamp = 0, gen = 0, four = 0, csa = 0, cpsm = 0, ta0 = 0, ta1 = 0, aem = 0, row = 0;
+    } memo;
+    const std::uint32_t four = s.tpsm == PSMT4 || s.tpsm == PSMT4HL || s.tpsm == PSMT4HH;
+    if (memo.stamp == g_clut_stamp && memo.gen == g_palette_gen && memo.four == four && memo.csa == s.csa && memo.cpsm == s.cpsm && memo.ta0 == s.ta0 && memo.ta1 == s.ta1 && memo.aem == s.aem)
+        return memo.row;
+    std::uint32_t row[256] = {};
+    palette_of(s, row);
+    std::uint32_t r = palette_index(row);
+    memo.stamp = g_clut_stamp, memo.gen = g_palette_gen, memo.four = four, memo.csa = s.csa, memo.cpsm = s.cpsm, memo.ta0 = s.ta0, memo.ta1 = s.ta1, memo.aem = s.aem, memo.row = r;
+    return r;
+}
+
+float palette_row(const Setup &s) {
+    const RenderDoing doing("draw setup: palette rows");
+    std::uint32_t row[256] = {};
+    palette_of(s, row);
     return palette_row(row);
 }
 
 // The row of g_palettes holding these 256 colours (made when none does yet).
-float palette_row(const std::uint32_t *row) {
+float palette_row(const std::uint32_t *row) { return (static_cast<float>(palette_index(row)) + 0.5f) / kPaletteRows; }
+
+std::uint32_t palette_index(const std::uint32_t *row) {
     const std::size_t bytes = 256 * sizeof(std::uint32_t);
     const std::uint64_t print = fingerprint(reinterpret_cast<const std::uint8_t *>(row), bytes);
     const auto it = g_palette_rows.find(print);
     if (it != g_palette_rows.end() && std::memcmp(&g_palette_data[static_cast<std::size_t>(it->second) * 256], row, bytes) == 0)
-        return (static_cast<float>(it->second) + 0.5f) / kPaletteRows;
+        return it->second;
     if (!g_palettes) {
         glGenTextures(1, &g_palettes);
         glBindTexture(GL_TEXTURE_2D, g_palettes);
@@ -3353,7 +3444,9 @@ float palette_row(const std::uint32_t *row) {
         g_palette_data.assign(static_cast<std::size_t>(kPaletteRows) * 256, 0);
     }
     if (g_palette_next == kPaletteRows) {
+        flush();  // PS2_PAL_VTX: an open batch names rows by number: it is drawn before they are handed out again
         gpu_wait();  // the draws reading the old rows are done
+        ++g_palette_gen;
         g_palette_rows.clear();
         g_palette_next = 0;
     }
@@ -3369,7 +3462,7 @@ float palette_row(const std::uint32_t *row) {
 #endif
     g_palette_rows[print] = r;
     ++g_count.palettes;
-    return (static_cast<float>(r) + 0.5f) / kPaletteRows;
+    return r;
 }
 
 // Brings the kept CLUT to g_state.clut: its pixels straight from GL (the target's pages in
@@ -3453,6 +3546,7 @@ void use_palette(const Setup &s, const Target &into, Bound &out) {
         ++g_count.gpu_clut_lost;
         warn("a batch's kept-CLUT target was gone or drawn into (colours from the last CPU CLUT)");
     }
+    if (s.palv) return;  // the rows come per vertex
     out.palette_row = palette_row(s);
 }
 
@@ -3984,7 +4078,7 @@ void run(Batch &b) {
     if (s.tme) {
         common |= kTex | (s.tfx << kTfxShift) | (s.tcc ? kTcc : 0u) | (tex.rgb24 ? kRgb24 : 0u) | (s.bilinear ? 0u : kNearest) | (tex.palette ? kPalette : 0u) |
                   (tex.remap ? kRemap : 0u) | (tex.pal_tex ? kPalTarget : 0u) | (s.lut ? kLut : 0u) | (tex.zswap ? kZSwap : 0u) |
-                  (tex.alpha_index ? kAlphaIdx : 0u);
+                  (tex.alpha_index ? kAlphaIdx : 0u) | (s.palv && tex.palette && !tex.pal_tex ? kPalVtx : 0u);
         common |= static_cast<std::uint32_t>(wrap_mode(s.wms, tex.direct || tex.remap)) << kWrapSShift;
         common |= static_cast<std::uint32_t>(wrap_mode(s.wmt, tex.direct || tex.remap)) << kWrapTShift;
     }
@@ -4066,6 +4160,9 @@ void run(Batch &b) {
         }
     }
     if (passes.empty()) return;
+    if (nstages > 1) ++g_brk.mp_atst;
+    if (blend.twice && s.abe) ++g_brk.mp_twice;
+    if (s.abe && blend.alpha_c) ++g_brk.mp_alpha;
 
     const int sx0 = static_cast<int>(s.scax0), sy0 = static_cast<int>(s.scay0);
     const int sx1 = std::min(static_cast<int>(s.scax1), static_cast<int>(t->w) - 1), sy1 = std::min(static_cast<int>(s.scay1), static_cast<int>(t->h) - 1);
@@ -4192,7 +4289,7 @@ void run(Batch &b) {
         u4(*prog, 0, prog->xform, 2.0f / static_cast<float>(t->w), 2.0f / static_cast<float>(t->ah), 0, 0);
         if (s.tme) {
             if (tex.pal_tex) u4(*prog, 1, prog->pc, 0, 0, tex.pc[2], tex.pc[3]);
-            else if (tex.palette) u4(*prog, 2, prog->palrow, tex.palette_row, 0, 0, 0, true);
+            else if (tex.palette) u4(*prog, 2, prog->palrow, s.palv ? static_cast<float>(b.palbase) / kPaletteRows : tex.palette_row, 0, 0, 0, true);
             if (s.lut) u4(*prog, 2, prog->palrow, lut_row, 0, 0, 0, true);
             if (tex.remap) u4(*prog, 3, prog->rp, tex.rp[0], tex.rp[1], tex.rp[2], tex.rp[3]);
             u4(*prog, 4, prog->st, st_x, st_y, tex.norm_w, tex.norm_h);
@@ -4465,7 +4562,11 @@ void filter_emit(const Setup &strip) {
     l.maxv = std::min<std::uint32_t>(strip.scay1, 1023);
     l.lut = static_cast<std::uint32_t>(fingerprint(reinterpret_cast<const std::uint8_t *>(g_filter.lut), sizeof g_filter.lut)) | 1u;
     Batch &b = g_batch;
-    if (b.open && (std::memcmp(&b.s, &l, sizeof l) != 0 || std::memcmp(b.lut, g_filter.lut, sizeof b.lut) != 0)) flush();
+    if (b.open && (std::memcmp(&b.s, &l, sizeof l) != 0 || std::memcmp(b.lut, g_filter.lut, sizeof b.lut) != 0)) {
+        if (std::memcmp(&b.s, &l, sizeof l) != 0) brk_setup(b.s, l), g_brk_diff |= kDfFilter;
+        else g_brk_next = kBrkFilter;
+        flush();
+    }
     if (!b.open) {
         b.open = true;
         g_batch_serial = 0;
@@ -4533,11 +4634,16 @@ bool clut_noflush() {
     return any;
 }
 
+bool batch_hits_span(std::uint32_t first, std::uint32_t end) {
+    const Batch &b = g_batch;
+    return b.open && span_of(b.s.fbp, b.s.fbw, b.s.fpsm, 0, 0, std::max<std::uint32_t>(b.s.fbw, 1) * 64, static_cast<std::uint32_t>(std::max(0.0f, std::ceil(b.maxy))) + 1).hits(first, end);
+}
+
 bool batch_spares(std::uint32_t first, std::uint32_t end) {
     const Batch &b = g_batch;
     // PS2_CLUT_NOFLUSH=1 (experiment): any open batch that draws nowhere near this CLUT stays open, not only the ones reading kept CLUTs; a CLUT load
     // then no longer closes every batch (each flush costs a GL submit; test 62's showroom spent 6-19 s of 30 s in CLUT loads).
-    return b.open && (clut_noflush() || b.s.gpu_clut || b.s.lut) &&
+    return b.open && (clut_noflush() || b.s.gpu_clut || b.s.lut || b.s.palv || (pal_vtx_on() && !(b.s.tme && indexed(b.s.tpsm)))) &&
            !span_of(b.s.fbp, b.s.fbw, b.s.fpsm, 0, 0, std::max<std::uint32_t>(b.s.fbw, 1) * 64, static_cast<std::uint32_t>(std::max(0.0f, std::ceil(b.maxy))) + 1)
                 .hits(first, end);
 }
@@ -4641,9 +4747,12 @@ bool into_page(Batch &b) {
 }
 
 void flush() {
-    if (!g_batch.open) return;
+    if (!g_batch.open) {
+        g_brk_next = kBrkOther;
+        return;
+    }
     const ClutSnapScope clut_snap_scope;  // PS2_CLUT_CACHE: read the batch's palette copy, then drop it
-    if (g_clut_snap_live && gsdbg::on() && !g_batch.s.gpu_clut && !g_batch.s.lut && indexed(g_batch.s.tpsm) && !g_batch.v.empty()) {
+    if (g_clut_snap_live && gsdbg::on() && !g_batch.s.gpu_clut && !g_batch.s.lut && indexed(g_batch.s.tpsm) && !g_batch.s.palv && !g_batch.v.empty()) {
         // PS2_GS_DEBUG: the copy must hold the colours the batch's Setup hashed when its draws were made.
         const bool eight = g_batch.s.tpsm == PSMT8 || g_batch.s.tpsm == PSMT8H;
         const std::uint32_t first = eight ? 0u : (g_batch.s.csa & 15u) * 16u, count = eight ? 256u : 16u;
@@ -4653,7 +4762,16 @@ void flush() {
         if (h != g_batch.s.clut) ++gsdbg::c.cc_bad;
     }
     g_batch.open = false;
+    const int brk_why = g_brk_next;
+    g_brk_next = kBrkOther;
     if (g_batch.v.empty()) return;
+    ++g_brk.n[brk_why];
+    g_brk.verts[brk_why] += g_batch.v.size();
+    if (brk_why == kBrkSetup) ++g_brk.diff[g_brk_diff];
+    if (brk_why == kBrkClutGpu || brk_why == kBrkReadClut) {
+        const Setup &q = g_batch.s;
+        ++g_brk.diff[0x10000u | q.tme | indexed(q.tpsm) << 1 | q.palv << 2 | q.fge << 3 | q.bilinear << 4 | (q.gpu_clut ? 1u : 0u) << 5 | (q.lut ? 1u : 0u) << 6];
+    }
     apply_written();
     const Counters before = g_count;
     if (g_batch.s.fbw != 0 || into_page(g_batch)) run(g_batch);
@@ -4792,7 +4910,7 @@ void update_setup(const State &st) {
     g_generation = g_setup_generation;
     const Setup s = make_setup_cached(st);
     // The race colour filter's draws do not end a batch (filter_draw takes them, or draw() ends it).
-    if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0 && !filter_shaped(st, s)) flush();
+    if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0 && !filter_shaped(st, s)) brk_setup(g_batch.s, s), flush();
     g_setup = s;
     if (!++g_setup_serial) ++g_setup_serial;
 }
@@ -4947,10 +5065,14 @@ void draw(const State &st, const Vertex *v, int count) {
         }
     }
     if (fast ? ((st.prim & 7u) == 6 && !filter_off() && setup_shaped() && filter_draw(st, v)) : filter_draw(st, v)) return;
+    // PS2_PAL_VTX: the palette's row is settled before the batch is looked at (a wrap of the rows draws the open batch first).
+    const std::uint32_t palv_row = g_setup.palv ? palv_index(g_setup) : 0u;
+    const std::uint32_t palv_base = palv_row / kPalvGroup * kPalvGroup;
     Batch &b = g_batch;
+    if (b.open && b.s.palv && g_setup.palv && b.palbase != palv_base) g_brk_next = kBrkPalGroup, flush();
     if (b.open) {
         if (!fast || g_batch_serial != g_setup_serial) {
-            if (std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) flush();
+            if (std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) brk_setup(b.s, g_setup), flush();
             else g_batch_serial = g_setup_serial;  // equal: the batch holds this Setup (a no-op for the old path, which never reads it)
         }
     }
@@ -4958,6 +5080,7 @@ void draw(const State &st, const Vertex *v, int count) {
         b.open = true;
         g_batch_serial = g_setup_serial;
         b.s = g_setup;
+        b.palbase = palv_base;
         if (fast && b.v.capacity() == 0) b.v.reserve(8192);
         b.minx = b.miny = 1e9f;
         b.maxx = b.maxy = -1e9f;
@@ -5005,6 +5128,9 @@ void draw(const State &st, const Vertex *v, int count) {
     default:
         break;
     }
+    if (s.palv) {
+        for (std::size_t i = had; i < b.v.size(); ++i) b.v[i].f = (s.fge ? b.v[i].f : 0.0f) + 256.0f * static_cast<float>(palv_row - b.palbase);
+    }
     if (s.gpu_clut) {
         // update_setup made sure the kept CLUT is in s.gpu_clut's target; make_setup that the
         // draw has no fog, so the fog slot carries where the CLUT lies (clut_on_gpu: x and y
@@ -5041,7 +5167,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
     if (!g_ready) return;
     if (why != kWhyWrite && end - first < kMemorySize) trace("CPU reads bytes %X-%X (%s)", first, end, kWhyName[why]);
     if (end - first < kMemorySize) check_depth({first, end}, "the CPU reads or writes a Z buffer (depth is kept on the GPU only)");
-    if (!((g_batch.s.lut || (why == kWhyClut && clut_noflush())) && batch_spares(first, end)) && !(why == kWhyClut && clut_cache_spares(first, end))) flush();  // a filter batch stays open over the CLUT loads between its blocks
+    if (!((g_batch.s.lut || (why == kWhyClut && (clut_noflush() || g_batch.s.palv || (pal_vtx_on() && !(g_batch.s.tme && indexed(g_batch.s.tpsm)))))) && batch_spares(first, end)) && !(why == kWhyClut && clut_cache_spares(first, end))) g_brk_next = (why == kWhyClut && batch_hits_span(first, end)) ? kBrkClutHit : kBrkReadTransfer + why, flush();  // a filter batch stays open over the CLUT loads between its blocks
     apply_written();
     for (auto &t : g_targets)
         if (t->dirty && t->span.hits(first, end)) {
@@ -5187,6 +5313,7 @@ void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::ui
     range(bp, bw, psm, x, y, w, h, first, end);
     trace("CPU writes bytes %X-%X (image transfer: psm %02X bw %u, %ux%u at %u,%u)", first, end, psm, bw, w, h, x, y);
     std::snprintf(g_write_desc, sizeof g_write_desc, "write bp %u bw %u psm %02X %ux%u at %u,%u", bp, bw, psm, w, h, x, y);
+    g_brk_next = kBrkUpload;
     flush();  // draws so far land before the transfer
     apply_written();
     if (!no_write_skip()) forget_overwritten(bp, bw, psm, x, y, w, h);
@@ -5214,7 +5341,7 @@ bool clut_on_gpu(std::uint32_t cbp) {
     // Draws so far must be in GL before its pixels are looked for. A batch of strips reading
     // kept CLUTs (or of filter blocks) stays open (the next one joins it) unless it draws where
     // this CLUT lies: what GT4 drew into the CLUT's target went out when that batch began.
-    if (!batch_spares(first, end) && !clut_cache_spares(first, end)) flush();
+    if (!batch_spares(first, end) && !clut_cache_spares(first, end)) g_brk_next = batch_hits_span(first, end) ? kBrkClutHit : kBrkClutGpu, flush();
     apply_written();
     Target *found = nullptr;
     for (auto &tp : g_targets) {
@@ -5355,6 +5482,7 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     if (!ensure()) return false;
     note_slow_frame();
     const Timed timed(g_us.present, "present");
+    g_brk_next = kBrkPresent;
     flush();
     trace("present");
     apply_written();
@@ -5915,6 +6043,40 @@ void stats() {
             std::fprintf(stderr, "[hw] since last: other targets under a texture sampled in place, not downloaded: %llu\n",
                          static_cast<unsigned long long>(g_count.texdown_skipped - shown));
         shown = g_count.texdown_skipped;
+    }
+    {
+        std::uint64_t total = 0;
+        for (std::uint64_t n : g_brk.n) total += n;
+        if (total) {
+            std::string line;
+            std::vector<std::pair<std::uint64_t, int>> r;
+            for (int i = 0; i < kBrkCount; ++i)
+                if (g_brk.n[i]) r.push_back({g_brk.n[i], i});
+            std::sort(r.begin(), r.end(), [](const auto &x, const auto &y) { return x.first > y.first; });
+            for (const auto &e : r) {
+                char part[96];
+                std::snprintf(part, sizeof part, "%s%s %llu (%.1f%%, %.1f verts/batch)", line.empty() ? "" : "; ", kBrkName[e.second], static_cast<unsigned long long>(e.first),
+                              100.0 * static_cast<double>(e.first) / static_cast<double>(total), static_cast<double>(g_brk.verts[e.second]) / static_cast<double>(e.first));
+                line += part;
+            }
+            std::fprintf(stderr, "[hw] batch breaks by reason (%llu batches): %s\n", static_cast<unsigned long long>(total), line.c_str());
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> d;
+            for (const auto &kv : g_brk.diff) d.push_back({kv.second, kv.first});
+            std::sort(d.begin(), d.end(), [](const auto &x, const auto &y) { return x.first > y.first; });
+            std::string dl;
+            for (std::size_t i = 0; i < d.size() && i < 24; ++i) {
+                std::string names;
+                for (int b = 0; b < 10; ++b)
+                    if (!(d[i].second & 0x10000u) && d[i].second & (1u << b)) names += (names.empty() ? "" : "+") + std::string(kDfName[b]);
+                if (d[i].second & 0x10000u) names = "CLUT-break batch tme/indexed/palv/fge/bilinear/gpuclut/lut bits " + std::to_string(d[i].second & 0xFFFFu);
+                else if (names.empty()) names = "none (kind/serial only)";
+                dl += (dl.empty() ? "" : "; ") + std::to_string(d[i].first) + " x " + names;
+            }
+            std::fprintf(stderr, "[hw] state-change breaks by differing fields: %s\n", dl.c_str());
+            std::fprintf(stderr, "[hw] extra GL passes from batches: alpha-test stages %llu, blend twice %llu, alpha-writes-later %llu\n",
+                         static_cast<unsigned long long>(g_brk.mp_atst), static_cast<unsigned long long>(g_brk.mp_twice), static_cast<unsigned long long>(g_brk.mp_alpha));
+            g_brk = BrkStats{};
+        }
     }
     std::fprintf(stderr,
                  "[hw] %llu batches, %llu passes, %llu primitives; %llu targets made, %llu downloads (%llu px), %llu uploads (%llu px); "
