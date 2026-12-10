@@ -56,7 +56,7 @@ PS2_VU_CHECK_THROTTLE=1
 PS2_RENDER_DEBUG=1
 # the native batch paths now accept the REAL chunk shape (ST/RGBAQ/XYZF2, REGS 0x412); before this, nothing matched (0x512 was assumed)
 # risky: VU1 programs with an input seen before are replayed from a recording (every 32nd hit re-run and compared; self-disables after 3 mismatches)
-PS2_VU_MEMO=1
+# PS2_VU_MEMO=1 left off: test 67 showed 0.2% hits, replay cost 16 s per 30 s
 # if the Vita log shows entry 10A8 slower than before (114 us each), turn the hand-written one off: PS2_VU_NATIVE_OFF=6CD954479A2A5D0E
 # Worker R: CPU model of the 27A8 draw stage compared with the real VU1 output (changes nothing; [render-shadow] line)
 PS2_RENDER_SHADOW=1
@@ -66,3 +66,7 @@ PS2_RENDER_SHADOW=1
 PS2_GPU_EPOCH_WAIT=1
 # Worker H: a CPU read of a target waits for the one GXM scene that drew into it, not the whole GPU queue (needs libvitaGL rebuilt with tools/vitagl-fence.patch: tools/build_vitagl.sh; without it the switch does nothing). Log: [gsdbg] GPU_FENCE.
 PS2_GPU_FENCE=1
+
+# Worker W (showroom): longer ring spin before the 100 us sleep (6000 = about 150 us; 0 = off); per-draw statistics maps fed by every 8th draw only (PS2_DRAW_STATS_EVERY=1 = old, on by default)
+PS2_RING_SPIN_LONG=6000
+PS2_DRAW_STATS_EVERY=8

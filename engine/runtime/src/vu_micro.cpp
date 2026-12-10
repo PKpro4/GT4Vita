@@ -1248,6 +1248,10 @@ bool memo_call(ProgramFn fn, std::uint32_t pc) {
     static std::uint8_t before_mem[16384];
     MemoStats &st = g_memo_stats;
     ++st.calls;
+    if (st.calls == 20000 && st.hits * 20 < st.calls) {  // under 5% hits: the hashing and recording cost more than they save
+        g_memo_dead = true;
+        std::fprintf(stderr, "[vu-memo] switched off: only %llu hits in %llu calls\n", static_cast<unsigned long long>(st.hits), static_cast<unsigned long long>(st.calls));
+    }
     const std::uint64_t th = platform::clock_us();
     std::uint64_t h1, h2;
     memo_hash(pc, h1, h2);
@@ -1302,11 +1306,11 @@ void memo_report_impl() {
     const MemoStats &st = g_memo_stats;
     if (!st.calls) return;
     std::fprintf(stderr,
-                 "[vu-memo] calls %llu, hits %llu (%.1f%%), recorded %llu, not recorded (chained/huge) %llu, checks %llu, MISMATCHES %llu, cache flushes %llu, cache %.1f MB / %zu entries; "
+                 "[vu-memo] calls %llu, hits %llu (%.1f%%), recorded %llu, not recorded (chained/huge) %llu, checks %llu, MISMATCHES %llu, cache flushes %llu, cache %.1f MB / %llu entries; "
                  "hashing cost %.0f ms, replay cost %.0f ms, program time saved %.0f ms%s\n",
                  static_cast<unsigned long long>(st.calls), static_cast<unsigned long long>(st.hits), 100.0 * static_cast<double>(st.hits) / static_cast<double>(st.calls),
                  static_cast<unsigned long long>(st.records), static_cast<unsigned long long>(st.skipped_big), static_cast<unsigned long long>(st.checks),
-                 static_cast<unsigned long long>(st.mismatches), static_cast<unsigned long long>(st.flushes), static_cast<double>(g_memo_bytes) / 1048576.0, g_memo.size(),
+                 static_cast<unsigned long long>(st.mismatches), static_cast<unsigned long long>(st.flushes), static_cast<double>(g_memo_bytes) / 1048576.0, static_cast<unsigned long long>(g_memo.size()),
                  static_cast<double>(st.hash_us) / 1e3, static_cast<double>(st.replay_us) / 1e3, static_cast<double>(st.saved_us) / 1e3, g_memo_dead ? " (SWITCHED OFF)" : "");
 }
 

@@ -94,8 +94,8 @@ void stability_options(void) {
     if (const char *s = std::getenv("PS2_SAFE"); s && *s == '1') {
         for (const char *k : kExperimental) unsetenv(k);
         for (const char *k : kDefaultOn) setenv(k, "0", 1);
-        std::fprintf(stderr, "[stability] PS2_SAFE=1: %zu experimental switches removed, %zu default-on speedups set to 0\n", std::size(kExperimental),
-                     std::size(kDefaultOn));
+        std::fprintf(stderr, "[stability] PS2_SAFE=1: %llu experimental switches removed, %llu default-on speedups set to 0\n",
+                     static_cast<unsigned long long>(std::size(kExperimental)), static_cast<unsigned long long>(std::size(kDefaultOn)));
     }
     int unknown = 0;
     extern char **environ;

@@ -281,3 +281,13 @@ Nothing run; compile/link checked only.
   effect-buffer drop) cover what can be done blind; tests 40/41 found framebuffer-switch and per-overlay cost not reducible by ordering.
   Further load/store (GXM surface load/store flags, discard of unused attachments) cannot be judged without the per-scene times of the next
   log: read the `[hw]` scene time lines of test 67/68 first.
+
+## Worker X (crash, test 67)
+- Cause of the test 67 crash: Vita newlib does not support `%zu`/`%zd`: it prints "zu" and does NOT consume the argument, so every later
+  argument is shifted. In `[vu-memo]` the final `%s` (" (SWITCHED OFF)") got the bits of a double as its pointer -> data abort in the
+  string function (fault address 9374BC68, r0/r1 consecutive, pc in libc). That also explains the garbage numbers ("hashing cost 7295...",
+  "4853313044736 direct reads"): shifted arguments, not memory corruption.
+- Fixed all `%zu`/`%zx` uses (disc.cpp, vu_micro.cpp, host/profile.cpp, host/stability.cpp): cast to unsigned long long + `%llu`.
+- `PS2_VU_MEMO`: stays default OFF, removed from options_all_on.txt (test 67: 0.2% hits, 16 s replay cost per 30 s); now switches itself off
+  after 20000 calls if under 5% hit.
+- crash.txt works (it was written; it just had not synced when first listed). The log is flushed every second, so the last lines are in log.txt.

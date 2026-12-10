@@ -191,8 +191,8 @@ void report() {
     static const bool dbg = [] { const char *e = std::getenv("PS2_SPEED_DEBUG"); return e && *e && *e != '0'; }();
     if (!dbg) return;
     std::lock_guard<std::mutex> lock(g_chunk_mutex);
-    std::fprintf(stderr, "[speed2] disc cache (%s): %llu chunk hits, %llu chunk loads of %zu KB, %llu direct reads\n", cache_on() ? "on" : "off",
-                 static_cast<unsigned long long>(g_chunk_hits), static_cast<unsigned long long>(g_chunk_loads), kChunk / 1024, static_cast<unsigned long long>(g_chunk_direct));
+    std::fprintf(stderr, "[speed2] disc cache (%s): %llu chunk hits, %llu chunk loads of %llu KB, %llu direct reads\n", cache_on() ? "on" : "off",
+                 static_cast<unsigned long long>(g_chunk_hits), static_cast<unsigned long long>(g_chunk_loads), static_cast<unsigned long long>(kChunk / 1024), static_cast<unsigned long long>(g_chunk_direct));
 }
 
 bool ready(std::uint32_t sector, std::uint32_t count) {

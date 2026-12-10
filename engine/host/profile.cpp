@@ -88,9 +88,9 @@ void write_profile(const char *path) {
     if (!f) return;
     std::fprintf(f, "# samples %llu lost %llu\n", static_cast<unsigned long long>(g_samples), static_cast<unsigned long long>(g_lost));
     for (std::size_t i = 0; i < kSlots; ++i)
-        if (g_hits[i]) std::fprintf(f, "%zx %u\n", i << 4, g_hits[i]);
+        if (g_hits[i]) std::fprintf(f, "%llx %u\n", static_cast<unsigned long long>(i << 4), g_hits[i]);
     for (std::size_t i = 0; i < kSlots; ++i)
-        if (g_caller_hits[i]) std::fprintf(f, "^ %zx %u\n", i << 4, g_caller_hits[i]);
+        if (g_caller_hits[i]) std::fprintf(f, "^ %llx %u\n", static_cast<unsigned long long>(i << 4), g_caller_hits[i]);
     std::map<std::string, std::uint64_t> outside;
     for (std::size_t i = 0; i < kOutside; ++i) {
         if (!g_outside_pc[i]) continue;
