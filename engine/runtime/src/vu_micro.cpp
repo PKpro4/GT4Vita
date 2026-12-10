@@ -1024,9 +1024,7 @@ void check_native(ProgramFn reference, ProgramFn native) {
     if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
 }
 
-namespace {
 void memo_report_impl();
-}
 void memo_report() { memo_report_impl(); }
 std::uint64_t native_calls() { return g_native_calls.load(std::memory_order_relaxed); }
 std::uint64_t native_checks() { return g_native_checks.load(std::memory_order_relaxed); }
