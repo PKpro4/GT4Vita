@@ -30,3 +30,4 @@ build-*/
 eboot.bin
 param.sfo
 __pycache__/
+__pycache__/
