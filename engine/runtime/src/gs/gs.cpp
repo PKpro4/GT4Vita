@@ -438,7 +438,7 @@ void image24_fast(const std::uint8_t *data, std::size_t bytes, std::uint32_t dbp
     for (; i < bytes && g_transfer.active; ++i) g_carry[g_carried++] = data[i];
 }
 
-void feed_image(const std::uint8_t *data, std::size_t bytes) {
+void feed_image_raw(const std::uint8_t *data, std::size_t bytes) {
     const PartTimer timed(g_part_us[0], "image transfers");
     const std::uint32_t image_psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
     g_image_bytes[image_psm] += bytes;
@@ -541,6 +541,175 @@ void hw_transfer(std::uint64_t dir) {
         hw::before_write(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu,
                          static_cast<std::uint32_t>(pos >> 32) & 0x7FFu, static_cast<std::uint32_t>(pos >> 48) & 0x7FFu, w, h);
     }
+}
+
+// PS2_UPLOAD_SAME_SKIP=1 (default off): an image upload (TRXDIR 0) whose bytes equal what GS memory already holds at its destination
+// (compared in the swizzled layout through read_row, so per PSM) is dropped: no VRAM write and no hw::before_write (the texture / render-target
+// invalidation and the flush it costs). The before_write is deferred from TRXDIR to the first piece that differs, and the pieces before it were
+// identical, so memory ends up as with the old path. Only when no live render target overlaps the destination (RAM is then the master; hw::upload_ram_current).
+// PS2_UPLOAD_SAME_CHECK=1: every 8th eligible transfer is written the old way and its probe verdict compared with whether memory really changed
+// (log: [gsdbg] UPLOAD_SAME MISMATCH). Formats: PSMCT32, CT16, CT16S, T8, T4; the others take the old path.
+struct UpSame {
+    int mode = -1;  // bit0 skip, bit1 check
+    bool active = false, deferred = false, check = false, same = true;
+    std::uint32_t first = 0, end = 0;
+    std::vector<std::uint8_t> snap;
+    std::uint64_t eligible = 0, skipped = 0, skipped_bytes = 0, partial = 0, partial_bytes = 0, declined_target = 0, declined_psm = 0, unfinished = 0, written = 0, written_bytes = 0;
+    std::uint64_t checks = 0, check_bad = 0, check_missed = 0, check_same = 0;
+    std::uint64_t shown[10] = {};
+    std::uint64_t xfer_bytes = 0;
+} g_up;
+
+bool up_psm_ok(std::uint32_t psm) { return psm == PSMCT32 || psm == PSMCT16 || psm == PSMCT16S || psm == PSMT8 || psm == PSMT4; }
+
+void up_read_mode() {
+    if (g_up.mode >= 0) return;
+    g_up.mode = 0;
+    const char *e = std::getenv("PS2_UPLOAD_SAME_SKIP");
+    if (e && e[0] == '1') g_up.mode |= 1;
+    e = std::getenv("PS2_UPLOAD_SAME_CHECK");
+    if (e && e[0] == '1') g_up.mode |= 2;
+    if (g_up.mode) std::fprintf(stderr, "[gs] PS2_UPLOAD_SAME_SKIP %s, PS2_UPLOAD_SAME_CHECK %s (hw only: identical uploads skip the VRAM write and the invalidation)\n", g_up.mode & 1 ? "on" : "off", g_up.mode & 2 ? "on" : "off");
+}
+
+// TRXDIR 0 with the registers set. True: the hw::before_write is deferred (the caller must not call hw_transfer).
+bool up_begin() {
+    up_read_mode();
+    g_up.active = g_up.deferred = g_up.check = false;
+    g_up.same = true;
+    g_up.xfer_bytes = 0;
+    if (!g_up.mode || !hw::on() || !cpu_raster() || gpu_on()) return false;
+    const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+    const std::uint32_t psm = static_cast<std::uint32_t>(buf >> 56) & 0x3Fu;
+    const std::uint32_t w = static_cast<std::uint32_t>(reg) & 0xFFFu, h = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
+    if (!w || !h) return false;
+    if (!up_psm_ok(psm)) {
+        ++g_up.declined_psm;
+        return false;
+    }
+    ++g_up.eligible;
+    hw::range(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, psm, static_cast<std::uint32_t>(pos >> 32) & 0x7FFu,
+              static_cast<std::uint32_t>(pos >> 48) & 0x7FFu, w, h, g_up.first, g_up.end);
+    if (g_up.end > kMemorySize) g_up.end = kMemorySize;
+    if (g_up.first >= g_up.end) return false;
+    if ((g_up.mode & 2) && g_up.eligible % 8 == 0) {
+        g_up.check = g_up.active = true;
+        g_up.snap.assign(g_memory + g_up.first, g_memory + g_up.end);
+        return false;
+    }
+    if (!(g_up.mode & 1)) return false;
+    if (!hw::upload_ram_current(g_up.first, g_up.end)) {
+        ++g_up.declined_target;
+        return false;
+    }
+    g_up.active = g_up.deferred = true;
+    return true;
+}
+
+// Compares the piece with GS memory from the transfer position. All equal: true (and with `commit` the position is moved past it).
+bool up_compare(std::uint32_t psm, const std::uint8_t *data, std::size_t bytes, std::uint32_t dbp, std::uint32_t dbw, std::uint32_t dsax, std::uint32_t dsay,
+                std::uint32_t rrw, std::uint32_t rrh, bool commit) {
+    const std::uint32_t bits = bits_per_pixel(psm);
+    const std::uint32_t mask = bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1u;
+    std::uint32_t tx = g_transfer.x, ty = g_transfer.y;
+    bool active = true;
+    std::uint32_t values[256], cur[256];
+    for (std::size_t bit = 0; bit + bits <= bytes * 8 && active;) {
+        const std::uint32_t x = (dsax + tx) & 0x7FFu, y = (dsay + ty) & 0x7FFu;
+        const std::size_t left = (bytes * 8 - bit) / bits;
+        const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>({left, rrw - tx, 2048 - x, 256}));
+        const std::uint8_t *from = data + bit / 8;
+        switch (bits) {
+        case 32: std::memcpy(values, from, n * 4u); break;
+        case 16:
+            for (std::uint32_t i = 0; i < n; ++i) values[i] = static_cast<std::uint32_t>(from[2 * i] | (from[2 * i + 1] << 8));
+            break;
+        case 8:
+            for (std::uint32_t i = 0; i < n; ++i) values[i] = from[i];
+            break;
+        default:
+            for (std::uint32_t i = 0, b = static_cast<std::uint32_t>(bit); i < n; ++i, b += 4) values[i] = (data[b / 8] >> (b & 4)) & 15u;
+            break;
+        }
+        read_row(psm, dbp, dbw, x, y, n, cur);
+        for (std::uint32_t i = 0; i < n; ++i)
+            if ((cur[i] & mask) != values[i]) return false;
+        bit += static_cast<std::size_t>(n) * bits;
+        if ((tx += n) >= rrw) {
+            tx = 0;
+            if (++ty >= rrh) active = false;
+        }
+    }
+    if (commit) {
+        g_transfer.x = tx, g_transfer.y = ty, g_transfer.active = active;
+    }
+    return true;
+}
+
+// feed_image's entry. True: the piece was identical and dropped.
+bool up_piece(const std::uint8_t *data, std::size_t bytes) {
+    if (!g_transfer.active || (g_state.trxdir & 3u) != 0) return false;
+    const std::uint32_t psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
+    const std::uint64_t buf = g_state.bitbltbuf, pos = g_state.trxpos, reg = g_state.trxreg;
+    const std::uint32_t dbp = static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, dbw = static_cast<std::uint32_t>(buf >> 48) & 0x3Fu;
+    const std::uint32_t dsax = static_cast<std::uint32_t>(pos >> 32) & 0x7FFu, dsay = static_cast<std::uint32_t>(pos >> 48) & 0x7FFu;
+    const std::uint32_t rrw = static_cast<std::uint32_t>(reg) & 0xFFFu, rrh = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
+    if (!rrw || !up_psm_ok(psm)) return false;
+    g_up.xfer_bytes += bytes;
+    const bool same = g_up.same && up_compare(psm, data, bytes, dbp, dbw, dsax, dsay, rrw, rrh, g_up.deferred);
+    if (!same) g_up.same = false;
+    if (g_up.deferred) {
+        if (same) {
+            if (!g_transfer.active) {  // the whole transfer was identical
+                ++g_up.skipped;
+                g_up.skipped_bytes += g_up.xfer_bytes;
+                g_up.active = g_up.deferred = false;
+            }
+            return true;
+        }
+        // first difference: the invalidation the transfer would have made at TRXDIR, then everything as before
+        g_up.deferred = false;
+        g_up.active = false;
+        ++g_up.partial;
+        g_up.partial_bytes += g_up.xfer_bytes - bytes;
+        hw_transfer(0);
+    }
+    return false;
+}
+
+// Sampled check, after the old path wrote the whole transfer.
+void up_check_done() {
+    g_up.active = false;
+    if (g_up.snap.size() != g_up.end - g_up.first) return;
+    const bool changed = std::memcmp(g_up.snap.data(), g_memory + g_up.first, g_up.snap.size()) != 0;
+    ++g_up.checks;
+    if (!changed) ++g_up.check_same;
+    if (!changed && !g_up.same) ++g_up.check_missed;
+    if (changed && g_up.same) {
+        ++g_up.check_bad;
+        if (g_up.check_bad <= 8) std::fprintf(stderr, "[gsdbg] UPLOAD_SAME MISMATCH: probe said identical but GS memory changed (bytes %X-%X, %llu transfer bytes)\n", g_up.first, g_up.end, static_cast<unsigned long long>(g_up.xfer_bytes));
+    }
+}
+
+void feed_image(const std::uint8_t *data, std::size_t bytes) {
+    if (g_up.active && up_piece(data, bytes)) return;
+    feed_image_raw(data, bytes);
+    if (g_up.active && g_up.check && !g_transfer.active) up_check_done();
+}
+
+void up_report() {
+    if (!g_up.mode) return;
+    std::uint64_t cur[10] = {g_up.eligible, g_up.skipped, g_up.skipped_bytes, g_up.partial, g_up.partial_bytes, g_up.declined_target, g_up.declined_psm, g_up.checks, g_up.check_bad, g_up.check_missed};
+    std::uint64_t d[10];
+    for (int i = 0; i < 10; ++i) {
+        d[i] = cur[i] - g_up.shown[i];
+        g_up.shown[i] = cur[i];
+    }
+    std::fprintf(stderr,
+                 "[gsdbg] UPLOAD_SAME since last: eligible transfers %llu, skipped whole %llu (%.2f MB, %llu invalidations avoided), differed after an identical start %llu (%.2f MB identical prefix), "
+                 "declined: target overlap %llu, format %llu; self-check %llu transfers, MISMATCH %llu (false positive), probe missed identical %llu\n",
+                 static_cast<unsigned long long>(d[0]), static_cast<unsigned long long>(d[1]), d[2] / 1e6, static_cast<unsigned long long>(d[1]), static_cast<unsigned long long>(d[3]), d[4] / 1e6,
+                 static_cast<unsigned long long>(d[5]), static_cast<unsigned long long>(d[6]), static_cast<unsigned long long>(d[7]), static_cast<unsigned long long>(d[8]), static_cast<unsigned long long>(d[9]));
 }
 
 void local_copy() {
@@ -1590,7 +1759,8 @@ void write(std::uint32_t reg, std::uint64_t value) {
                          static_cast<unsigned long long>(s.bitbltbuf), static_cast<unsigned long long>(s.trxpos), static_cast<unsigned long long>(s.trxreg));
         }
         capture::transfer(s, value);
-        hw_transfer(value & 3u);
+        if ((value & 3u) != 0) g_up.active = g_up.deferred = false;
+        if (!((value & 3u) == 0 && up_begin())) hw_transfer(value & 3u);
         s.trxdir = value;
         g_transfer = Transfer{};
         g_carried = 0;
@@ -2256,6 +2426,7 @@ void render_times() {
     }
     if (!line.empty()) std::fprintf(stderr, "[gs] image transfers since last by format: %s\n", line.c_str());
     image_report();
+    up_report();
 }
 
 Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_present, double budget_ms) {
@@ -2373,6 +2544,7 @@ void dump_region(const char *spec) {
 void stats() {
     if (const char *spec = std::getenv("PS2_DUMP_VRAM")) dump_region(spec);
     hw::stats();
+    up_report();
 #ifdef PS2_GPU
     gpu::stats();
 #endif

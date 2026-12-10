@@ -4783,13 +4783,58 @@ bool race_window_open(std::uint64_t seen) {
     return c_now - c_seen < 2000000u;
 }
 
+// Race detection from the draws themselves (PS2_RACE_DETECT, default on; 0 = only the colour filter opens the race window, as before). The race colour filter
+// (filter_draw) is the old and only signal, and it never fired in test 70's race (low effects and fast race stayed off). A race is recognised by its frame
+// layout instead: the race frame is a 640-wide (bw 10) PSMCT32 colour target, and the reflection map (bw 2, 128 x 256) is drawn into the SAME base,
+// aliasing the frame's first pages. Seeing a bw 2 colour draw at the base of a bw 10 target that took >= 32 draws opens the race window (the same
+// g_race_seen_us the filter sets, at most once per presented frame) and remembers that base as the race frame bp (g_race_fbp), which low effects use
+// instead of the hardcoded 6720. Real capture (test 70): frame bp 6720 bw 10, map bp 6720 bw 2, display copy 6720 -> DISPFB bp 4480 / 0 (PSMCT24).
+bool g_race_detect = true;
+std::uint32_t g_race_fbp = 0;  // learned race frame base (0: none yet)
+struct RaceDetect {
+    struct Slot {
+        std::uint32_t bp = ~0u, n = 0;
+        std::uint64_t used = 0;
+    } slot[4];
+    std::uint64_t stored_frame = ~0ull, seen = 0, detections = 0;
+    std::uint32_t last_bp = ~0u;
+} g_rd;
+inline void race_detect(const Setup &s) {
+    if (s.fpsm != PSMCT32 || (s.fbw != 10u && s.fbw != 2u)) return;
+    RaceDetect::Slot *hit = nullptr, *oldest = &g_rd.slot[0];
+    for (auto &sl : g_rd.slot) {
+        if (sl.bp == s.fbp) hit = &sl;
+        if (sl.used < oldest->used) oldest = &sl;
+    }
+    if (s.fbw == 10u) {
+        if (!hit) {
+            hit = oldest;
+            hit->bp = s.fbp;
+            hit->n = 0;
+        }
+        if (hit->n < 1000000u) ++hit->n;
+        hit->used = g_rd.seen = g_rd.seen + 1;
+        return;
+    }
+    if (!hit || hit->n < 32u || g_rd.stored_frame == g_frames) return;
+    g_rd.stored_frame = g_frames;
+    g_race_seen_us.store(platform::clock_us(), std::memory_order_relaxed);
+    if (!g_race_from) g_race_from = g_frames + 1;
+    if (g_race_fbp != s.fbp) {
+        g_race_fbp = s.fbp;
+        ++g_rd.detections;
+        std::fprintf(stderr, "[lowfx] race detected from the draws: frame bp %u (bw 10 colour target, %u draws) with a bw 2 map drawn at the same base (detection #%llu)\n", s.fbp, hit->n,
+                     static_cast<unsigned long long>(g_rd.detections));
+    }
+}
+
 // PS2_LOW_FX (default on, PS2_LOW_FX=0 = exact old behaviour): trades race effects for fps by dropping draws as early as the Setup is known
 // (before the colour filter, vertex conversion, batching and state setup). Only while a race is on (race_window_open, the colour filter drew in the last 2 s).
 //  a) the 128 x 256 map (bp 6720 bw 2) is redrawn every PS2_LOW_FX_MAP_EVERY-th frame (default 4, 0 = never); in between its draws are dropped (stale reflections).
 //  b) PS2_LOW_FX_POST (default 1): full-screen (>= 90% of 640 x 448) blended sprites into the race frame (bp PS2_LOW_FX_FRAME_BP, default 6720, bw 10)
 //     that texture from a render target (blur / glow / colour filter / heat haze feedback) are dropped. Opaque draws, the clear and the display copy
 //     (other target, no blending) are kept.
-bool g_lowfx = true, g_lowfx_post = true;
+bool g_lowfx = true, g_lowfx_post = true, g_lowfx_bp_set = false;
 std::uint32_t g_lowfx_every = 4, g_lowfx_bp = 6720;
 struct LowFxCount {
     std::uint64_t map_drop = 0, map_keep = 0, post_passes = 0, post_prims = 0;
@@ -4797,7 +4842,9 @@ struct LowFxCount {
 } g_lfc, g_lfc_shown;
 inline bool lowfx_drop(const State &st, const Vertex *v, int count, bool fast) {
     const Setup &s = g_setup;
-    if (s.fbp == 6720u && s.fbw == 2u) {
+    // the race frame base: PS2_LOW_FX_FRAME_BP when given, else the one race_detect learned, else the old 6720
+    const std::uint32_t frame_bp = g_lowfx_bp_set ? g_lowfx_bp : g_race_fbp ? g_race_fbp : g_lowfx_bp;
+    if (s.fbp == frame_bp && s.fbw == 2u) {
         const std::uint64_t seen = g_race_seen_us.load(std::memory_order_relaxed);
         if (!seen || !(fast ? race_window_open(seen) : platform::clock_us() - seen < 2000000u)) return false;
         g_lfc.in_post = false;
@@ -4808,7 +4855,7 @@ inline bool lowfx_drop(const State &st, const Vertex *v, int count, bool fast) {
         ++g_lfc.map_drop;
         return true;
     }
-    if (!g_lowfx_post || s.fbp != g_lowfx_bp || s.fbw != 10u || !s.tme || !s.abe || (st.prim & 7u) != 6 || count < 2) return false;
+    if (!g_lowfx_post || s.fbp != frame_bp || s.fbw != 10u || !s.tme || !s.abe || (st.prim & 7u) != 6 || count < 2) return false;
     if (s.fpsm == PSMZ32 || s.fpsm == PSMZ24 || storage(s.fpsm) == PSMZ32) return false;
     const std::int64_t dx = static_cast<std::int64_t>(v[1].x) - static_cast<std::int64_t>(v[0].x);
     const std::int64_t dy = static_cast<std::int64_t>(v[1].y) - static_cast<std::int64_t>(v[0].y);
@@ -4843,6 +4890,7 @@ void draw(const State &st, const Vertex *v, int count) {
     if (g_skip_all) return;
     for (const std::uint32_t f : g_skip) if (f == g_setup.fbp) return;
     for (const auto &f : g_skip_fb) if (f.first == g_setup.fbp && f.second == g_setup.fbw) return;
+    if (g_race_detect) race_detect(g_setup);
     if (g_lowfx && lowfx_drop(st, v, count, fast)) return;
     if (g_setup.fbp == 12224u || g_setup.fbp == 12576u || g_setup.fbp == 11936u || (g_setup.fbw == 10 && (g_setup.fpsm == PSMZ32 || g_setup.fpsm == PSMZ24 || storage(g_setup.fpsm) == PSMZ32))) {
         // (test 58: another race had the effect buffers at bp 13632/13664/13696, so a Z-format colour target 640 wide counts too)
@@ -5100,6 +5148,19 @@ void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::ui
     if (!no_write_skip()) forget_overwritten(bp, bw, psm, x, y, w, h);
     if (!fresh_write(bp, bw, psm, x, y, w, h, first, end) && !partial_write(bp, bw, psm, x, y, w, h, first, end)) before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
+}
+
+// PS2_UPLOAD_SAME_SKIP: whether RAM bytes [first, end) are the whole truth: no live render target holds (possibly newer) pixels there and the open
+// batch draws nowhere near. Then an upload equal to RAM changes nothing for any target or texture.
+bool upload_ram_current(std::uint32_t first, std::uint32_t end) {
+    if (!g_ready || g_broken) return false;
+    for (const auto &tp : g_targets)
+        if (!tp->stale && tp->span.hits(first, end)) return false;
+    const Batch &b = g_batch;
+    if (b.open &&
+        span_of(b.s.fbp, b.s.fbw, b.s.fpsm, 0, 0, std::max<std::uint32_t>(b.s.fbw, 1) * 64, static_cast<std::uint32_t>(std::max(0.0f, std::ceil(b.maxy))) + 1).hits(first, end))
+        return false;
+    return true;
 }
 
 bool clut_on_gpu(std::uint32_t cbp) {
@@ -5382,10 +5443,11 @@ void frame_shown() {
         if (const char *e = std::getenv("PS2_LOW_FX")) g_lowfx = std::strcmp(e, "0") != 0;
         if (const char *e = std::getenv("PS2_LOW_FX_POST")) g_lowfx_post = std::strcmp(e, "0") != 0;
         if (const char *e = std::getenv("PS2_LOW_FX_MAP_EVERY")) g_lowfx_every = static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10));
-        if (const char *e = std::getenv("PS2_LOW_FX_FRAME_BP")) g_lowfx_bp = static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10));
+        if (const char *e = std::getenv("PS2_LOW_FX_FRAME_BP")) g_lowfx_bp = static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10)), g_lowfx_bp_set = true;
+        if (const char *e = std::getenv("PS2_RACE_DETECT")) g_race_detect = std::strcmp(e, "0") != 0;
         if (g_lowfx)
-            std::fprintf(stderr, "[lowfx] on: map (bp 6720 bw 2) redrawn every %u frames (0 = never), full-screen blended render-target post passes into bp %u %s, in races only; PS2_LOW_FX=0 = off\n",
-                         g_lowfx_every, g_lowfx_bp, g_lowfx_post ? "dropped" : "kept");
+            std::fprintf(stderr, "[lowfx] on: map (bw 2 at the race frame base) redrawn every %u frames (0 = never), full-screen blended render-target post passes into the race frame (bw 10) %s, in races only; frame bp %s (default %u); race window also opened by the draw-layout detector (PS2_RACE_DETECT %s); PS2_LOW_FX=0 = off\n",
+                         g_lowfx_every, g_lowfx_post ? "dropped" : "kept", g_lowfx_bp_set ? "fixed by PS2_LOW_FX_FRAME_BP" : "learned from the draws", g_lowfx_bp, g_race_detect ? "on" : "off");
         else
             std::fprintf(stderr, "[lowfx] off (PS2_LOW_FX=0)\n");
         if (const char *e = std::getenv("PS2_BENCH")) {
@@ -5502,9 +5564,10 @@ void report_render_scale() {
 void stats() {
     if (!g_wanted) return;
     if (g_lowfx)
-        std::fprintf(stderr, "[lowfx] map draws dropped %llu kept %llu, post passes dropped %llu (prims %llu), other effect targets: fast race (separate switch)\n",
+        std::fprintf(stderr, "[lowfx] map draws dropped %llu kept %llu, post passes dropped %llu (prims %llu), race frame bp %u (%llu detections), other effect targets: fast race (separate switch)\n",
                      static_cast<unsigned long long>(g_lfc.map_drop - g_lfc_shown.map_drop), static_cast<unsigned long long>(g_lfc.map_keep - g_lfc_shown.map_keep),
-                     static_cast<unsigned long long>(g_lfc.post_passes - g_lfc_shown.post_passes), static_cast<unsigned long long>(g_lfc.post_prims - g_lfc_shown.post_prims));
+                     static_cast<unsigned long long>(g_lfc.post_passes - g_lfc_shown.post_passes), static_cast<unsigned long long>(g_lfc.post_prims - g_lfc_shown.post_prims),
+                     g_race_fbp, static_cast<unsigned long long>(g_rd.detections));
     g_lfc_shown = g_lfc;
     gpu_time::report();
     report_render_scale();

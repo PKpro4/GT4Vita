@@ -393,6 +393,13 @@ void set_path3_masked(bool masked) {
 
 namespace ps2::gif {
 
+bool path_state(int path, std::uint32_t &flg, std::uint32_t &nloop, std::uint32_t &loop, std::uint32_t &nreg, std::uint32_t &reg, std::uint64_t &regs, bool &address_data) {
+    if (path < 1 || path > 3 || !g_paths[path].active) return false;
+    const Path &p = g_paths[path];
+    flg = p.flg, nloop = p.nloop, loop = p.loop, nreg = p.nreg, reg = p.reg, regs = p.regs, address_data = p.address_data;
+    return true;
+}
+
 void state(ps2::state::Stream &s) {
     s.tag("gif");
     s.pod(g_paths);

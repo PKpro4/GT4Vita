@@ -37,6 +37,8 @@ void before_read(std::uint32_t first, std::uint32_t end, int why = kReadAll);
 // as before_read over its pages, except pages it replaces whole, and the bytes are marked
 // changed, so targets and cached textures there are refreshed before the GPU uses them again.
 void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h);
+// PS2_UPLOAD_SAME_SKIP: true when RAM bytes [first, end) are current (no live render target or open batch draws there).
+bool upload_ram_current(std::uint32_t first, std::uint32_t end);
 // A CLUT load of 256 32-bit entries (CSM1) from cbp, where GL drew and RAM is behind: true
 // when it stays on the GPU (palette draws read it from the target GL drew it in, and
 // g_state.clut gets it only when something on the CPU needs it); false: load it as usual.
@@ -71,6 +73,7 @@ inline bool draw_on_cpu(const State &, const Vertex *, int) { return false; }
 enum ReadWhy { kReadTransfer, kReadClut, kReadDisplay, kReadAll };
 inline void before_read(std::uint32_t, std::uint32_t, int = kReadAll) {}
 inline void before_write(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
+inline bool upload_ram_current(std::uint32_t, std::uint32_t) { return false; }
 inline bool clut_on_gpu(std::uint32_t) { return false; }
 inline bool filter_skips_clut(std::uint32_t) { return false; }
 inline void before_clut_load(bool) {}

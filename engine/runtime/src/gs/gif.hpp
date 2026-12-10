@@ -9,6 +9,8 @@ class Stream;
 namespace ps2::gif {
 
 void state(ps2::state::Stream &s);
+// Where a path stands inside a GIF tag (offline analysis tools): false when no tag is open.
+bool path_state(int path, std::uint32_t &flg, std::uint32_t &nloop, std::uint32_t &loop, std::uint32_t &nreg, std::uint32_t &reg, std::uint64_t &regs, bool &address_data);
 
 void reset();
 void stats();
