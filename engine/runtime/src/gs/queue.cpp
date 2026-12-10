@@ -69,6 +69,12 @@ std::atomic<std::uint64_t> g_spin_ok{0}, g_spin_nap{0};
 template <typename F>
 bool spin_until(F done) {
     static const int budget = [] {
+        // PS2_RING_SPIN_LONG (default 0 = off): a longer spin (iterations of `yield`, about 25 ns each, so 6000 is
+        // roughly 150 us) before the 100 us sleep, which on the Vita lasts a whole scheduler slice. In the showroom
+        // 511,507 waits per 30 s went to sleep; a hand-off between two cores should cost microseconds.
+        const char *l = std::getenv("PS2_RING_SPIN_LONG");
+        const int lng = l ? std::atoi(l) : 0;
+        if (lng > 0) return lng;
         const char *e = std::getenv("PS2_RING_SPIN");
         return e ? std::atoi(e) : 400;
     }();

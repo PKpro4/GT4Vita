@@ -966,6 +966,7 @@ struct Overlap {
 std::vector<Overlap> g_overlaps;
 // Batches that read their own frame, for the stats line: by blend equation (a b c d, 3 = not
 // blended), with why (partial FBMSK, blend, PABE, DATE only) in the top bits.
+std::atomic<std::uint64_t> g_draw_stats_skipped{0};  // PS2_DRAW_STATS_EVERY
 std::unordered_map<std::uint32_t, std::uint64_t> g_fetch_why;
 // Partial FBMSK values (psm in the top bits) and CLUT reads that had to wait for a target,
 // by what was last drawn into that target, for the stats lines.
@@ -3817,10 +3818,21 @@ void run(Batch &b) {
     // With framebuffer fetch but no GL blending over it (the Vita: a __nativecolor shader
     // skips the blend unit), DATE draws blend in the shader too instead of reading a copy.
     const bool fetch = partial || blend.fetch || (s.abe && s.pabe) || (date && g_fetch.on && !g_fetch.blend);
-    if (fetch || date)
+    // PS2_DRAW_STATS_EVERY (default 8, 1 = every draw as before): the statistics maps below (a string key
+    // is formatted per partial-mask draw) are only fed by every Nth draw. They are reports only; the picture is unchanged.
+    static const unsigned stats_every = [] {
+        const char *e = std::getenv("PS2_DRAW_STATS_EVERY");
+        const long v = e && *e ? std::strtol(e, nullptr, 10) : 8;
+        return v < 1 ? 1u : static_cast<unsigned>(v);
+    }();
+    static thread_local unsigned stats_n = 0;
+    const bool stats = stats_every <= 1 || ++stats_n >= stats_every;
+    if (stats) stats_n = 0;
+    else g_draw_stats_skipped.fetch_add(1, std::memory_order_relaxed);
+    if (stats && (fetch || date))
         ++g_fetch_why[(partial ? 0x1000u : 0u) | (blend.fetch ? 0x2000u : 0u) | ((s.abe && s.pabe) ? 0x4000u : 0u) | (date ? 0x8000u : 0u) |
                       (s.abe ? (s.a << 6 | s.b << 4 | s.c << 2 | s.d) : 0xFFu) | (blend.fetch && s.c == 1 && ct24 ? 0x100u : 0u)];
-    if (partial) {
+    if (partial && stats) {
         ++g_partial_masks[static_cast<std::uint64_t>(s.fpsm) << 32 | s.fbmsk];
         char key[160];
         std::snprintf(key, sizeof key, "fb bp %u bw %u, %dx%d, tme %u tbp %u psm %02X, abe %u, ate %u atst %u aref %u", s.fbp, s.fbw,
@@ -5395,6 +5407,11 @@ void stats() {
             std::fprintf(stderr, "[hw] textures sampled in place since last (no download, no decode): Z-format from colour or the reverse %llu, PSMT8H indices from alpha %llu\n",
                          static_cast<unsigned long long>(g_count.zswap - zswap_shown), static_cast<unsigned long long>(g_count.alpha_index - alpha_shown));
         zswap_shown = g_count.zswap, alpha_shown = g_count.alpha_index;
+    }
+    {
+        static const bool dbg = [] { const char *e = std::getenv("PS2_SPEED_DEBUG"); return e && *e && *e != '0'; }();
+        const std::uint64_t skipped = g_draw_stats_skipped.exchange(0);
+        if (dbg && skipped) std::fprintf(stderr, "[speed3] PS2_DRAW_STATS_EVERY: %llu draws skipped the per-draw statistics maps\n", static_cast<unsigned long long>(skipped));
     }
     if (!g_fetch_why.empty()) {
         std::vector<std::pair<std::uint32_t, std::uint64_t>> v(g_fetch_why.begin(), g_fetch_why.end());
