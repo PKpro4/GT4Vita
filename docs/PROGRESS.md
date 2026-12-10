@@ -263,3 +263,21 @@ Worker R link fix: vu::memo_report_impl was declared inside an anonymous namespa
 - New check (PS2_GS_DEBUG=1): every 32nd avoided download wait does glFinish afterwards and re-hashes the target's texels; a change logs "[gsdbg] STALE DOWNLOAD ..." and counts in "[gsdbg] GPU_EPOCH_WAIT: avoided / checks / STALE". If STALE > 0 a gpu_sampled/gpu_drew call is missing: fix that site or set PS2_GPU_EPOCH_WAIT=0.
 - Not done (needs a run or a vitaGL patch): async read-back with fence, CPU shadow copy per dirty rect, batching several reads into one wait. Biggest remaining downloads in test 66: CLUT downloads (pages 496-507, ~120 per 30 s) and "texture downloads (below)" of the 640x224 effect target at bp 4480.
 - Vita and Linux (ps2run) builds link. Edit: gs/hw/hw.cpp only (counters ew_*, g_wait_skipped, download()).
+
+## Worker H (GPU fence + GPU load), 2026-12-10
+Nothing run; compile/link checked only.
+- **PS2_GPU_FENCE=1 (off; needs libvitaGL rebuilt: `bash tools/build_vitagl.sh`, done here, symbol `vglSceneFlush` present).**
+  `tools/vitagl-fence.patch` adds `vglSceneFlush()`: ends the open scene like glFinish but does not wait; returns the fence value
+  the GPU will write to `query_fence`. vitaGL already notes each scene's framebuffer + final fence value in `vgl_scene_hook`
+  (scene-hook patch); hw.cpp maps framebuffer -> slot owner target -> last scene value (`gpufence::g_scene`). `gpu_wait_for`
+  for a CPU READ (not a write) now polls `*query_fence.address` for that one scene instead of glFinish; a target with no known
+  scene, a scene newer than the flush, or a wait over 2 s falls back to glFinish. Uploads (CPU writes) still use the old wait.
+  Weak symbol: a libvitaGL without the patch simply leaves the switch inert. Needs PS2_GPU_EPOCH_WAIT on (default).
+  Check: Worker G's PS2_GS_DEBUG sampled stale-read check runs every 32nd avoided wait (real glFinish + re-hash, `STALE DOWNLOAD`
+  line). Log: `[gsdbg] GPU_FENCE: N download waits ended at one scene (X ms waiting), M already done, K fell back`.
+  Honest limit: the 85 ms waits were the GPU working through its queue; a scene wait only shortens them when other targets' scenes are
+  queued behind the one being read. If `already done`+`ended at one scene` is small and K large, switch it off.
+- **GPU load (job 2): no code change.** The tools already there (depth-off patch, scene timing per target in the `[hw] GPU time` lines,
+  effect-buffer drop) cover what can be done blind; tests 40/41 found framebuffer-switch and per-overlay cost not reducible by ordering.
+  Further load/store (GXM surface load/store flags, discard of unused attachments) cannot be judged without the per-scene times of the next
+  log: read the `[hw]` scene time lines of test 67/68 first.
