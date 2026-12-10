@@ -1420,12 +1420,12 @@ std::uint64_t g_shadow_same = 0, g_shadow_differ = 0, g_shadow_handed = 0;
 // dead after the return).
 std::uint64_t g_slice_budget[2], g_slice_checks = 0;
 
-void mask_slice(std::vector<std::uint8_t> &v, std::uint32_t sp) {
+void mask_slice(std::vector<std::uint8_t> &v, std::uint32_t sp, bool keep_v0 = false) {
     constexpr std::size_t kCpu = 8 + 4 + 8;  // magic, version, tag "ee"
     Cpu cpu;
     std::memcpy(static_cast<void *>(&cpu), v.data() + kCpu, sizeof cpu);
     for (int r = 1; r < 26; ++r)
-        if (r < 16 || r > 23) cpu.r[r] = Reg128{};
+        if ((r < 16 || r > 23) && !(keep_v0 && r == 2)) cpu.r[r] = Reg128{};
     cpu.hi = cpu.lo = Reg128{};
     cpu.sa = 0;
     cpu.budget = 0;
@@ -1433,6 +1433,11 @@ void mask_slice(std::vector<std::uint8_t> &v, std::uint32_t sp) {
     const std::uint32_t low = sp >= 0x800u ? sp - 0x800u : 0u;
     if (sp <= kRamSize) std::memset(v.data() + kCpu + sizeof(Cpu) + low, 0, sp - low);
 }
+
+// Hot natives (hot_natives.cpp: checkHit 0x003E5FD8, getSymbolName 0x00327178) are checked by shadow_slice with v0 (the result) kept in the
+// compare; per hot native: checks, differing checks, summed budget (native / translated; calibrates the rough c.budget charge of the native).
+std::uint64_t g_hot_checks[2], g_hot_differ[2], g_hot_budget[2][2];
+int hot_index(std::uint32_t pc) { return pc == 0x003E5FD8u ? 0 : pc == 0x00327178u ? 1 : -1; }
 
 bool shadow_slice(Cpu &c, std::uint32_t pc) {
     constexpr std::int32_t kLarge = 1 << 30;
@@ -1469,16 +1474,23 @@ bool shadow_slice(Cpu &c, std::uint32_t pc) {
     g_in_shadow = false;
     const std::int32_t translated_used = kLarge - c.budget;
     std::vector<std::uint8_t> translated = snapshot_state();
-    mask_slice(native, sp);
-    mask_slice(translated, sp);
-    ++g_slice_checks;
-    g_slice_budget[0] += static_cast<std::uint64_t>(native_used);
-    g_slice_budget[1] += static_cast<std::uint64_t>(translated_used);
+    const int hot = hot_index(pc);
+    mask_slice(native, sp, hot >= 0);
+    mask_slice(translated, sp, hot >= 0);
+    if (hot >= 0) {
+        ++g_hot_checks[hot];
+        g_hot_budget[hot][0] += static_cast<std::uint64_t>(native_used);
+        g_hot_budget[hot][1] += static_cast<std::uint64_t>(translated_used);
+    } else {
+        ++g_slice_checks;
+        g_slice_budget[0] += static_cast<std::uint64_t>(native_used);
+        g_slice_budget[1] += static_cast<std::uint64_t>(translated_used);
+    }
     std::size_t at = 0;
     const std::size_t n = std::min(native.size(), translated.size());
     while (at < n && native[at] == translated[at]) ++at;
     if (at == n && native.size() == translated.size()) ++g_shadow_same;
-    else if (++g_shadow_differ <= 20) {
+    else if ((hot >= 0 ? ++g_hot_differ[hot] : 0, ++g_shadow_differ <= 20)) {
         using ull = unsigned long long;
         constexpr std::size_t kCpu = 8 + 4 + 8;
         if (at >= kCpu && at < kCpu + sizeof(Cpu))
@@ -1600,7 +1612,7 @@ bool shadow(Cpu &c, std::uint32_t pc) {
     }();
     if (only && pc != only) return call_native(c, pc);
     if (!exact || it->second++ % shadow_every()) return call_native(c, pc);
-    if (pc == 0x00563F98u) return shadow_slice(c, pc);
+    if (pc == 0x00563F98u || hot_index(pc) >= 0) return shadow_slice(c, pc);
     if (pc == 0x005733E8u) return shadow_loop(c, pc, 88u);   // 0x00573360 saves ra at 0x58(sp)
     if (pc == 0x003271D0u) return shadow_loop(c, pc, 104u);  // 0x00327178 at 0x68(sp)
     const std::uint64_t ra = c.r[31].d[0];
@@ -1672,6 +1684,11 @@ void report_natives() {
     if (shadow_every()) {
         std::fprintf(stderr, "[native] shadow checks so far: %llu same, %llu different, %llu handed over (not compared)\n",
                      static_cast<unsigned long long>(g_shadow_same), static_cast<unsigned long long>(g_shadow_differ), static_cast<unsigned long long>(g_shadow_handed));
+        for (int h = 0; h < 2; ++h)
+            if (g_hot_checks[h])
+                std::fprintf(stderr, "[native] hot shadow %s: %llu checks, %llu differing, budget per call native %llu, translated %llu\n", h ? "getSymbolName" : "checkHit",
+                             static_cast<unsigned long long>(g_hot_checks[h]), static_cast<unsigned long long>(g_hot_differ[h]), static_cast<unsigned long long>(g_hot_budget[h][0] / g_hot_checks[h]),
+                             static_cast<unsigned long long>(g_hot_budget[h][1] / g_hot_checks[h]));
         if (g_slice_checks)
             std::fprintf(stderr, "[native] slice shadow checks %llu: budget per slice native %llu, translated %llu\n", static_cast<unsigned long long>(g_slice_checks),
                          static_cast<unsigned long long>(g_slice_budget[0] / g_slice_checks), static_cast<unsigned long long>(g_slice_budget[1] / g_slice_checks));

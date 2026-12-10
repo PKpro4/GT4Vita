@@ -90,6 +90,42 @@ void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std:
             return;
         }
     }
+    if (skip == 0) {
+        // No skipping (wl == cl): runs up to the memory wrap with no per-quadword cycle/wrap bookkeeping, same conversion per element.
+        std::uint32_t n = 0;
+        while (n < num) {
+            const std::uint32_t at = addr & mask;
+            const std::uint32_t run = std::min(num - n, mask + 1 - at);
+            std::uint8_t *dst = mem + static_cast<std::size_t>(at) * 16;
+            const std::uint8_t *src = bytes + static_cast<std::size_t>(n) * Components * (Bits / 8);
+            for (std::uint32_t i = 0; i < run; ++i, dst += 16, src += Components * (Bits / 8)) {
+                std::uint32_t value[4];
+                for (std::uint32_t j = 0; j < Components; ++j) {
+                    if constexpr (Bits == 32) {
+                        std::memcpy(&value[j], src + j * 4, 4);
+                    } else if constexpr (Bits == 16) {
+                        std::uint16_t h;
+                        std::memcpy(&h, src + j * 2, 2);
+                        value[j] = Usn ? h : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(h)));
+                    } else {
+                        value[j] = Usn ? src[j] : static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(src[j])));
+                    }
+                }
+                if constexpr (Components == 1) {
+                    value[1] = value[2] = value[3] = value[0];
+                } else if constexpr (Components == 2) {
+                    value[2] = value[0];
+                    value[3] = value[1];
+                } else if constexpr (Components == 3) {
+                    value[3] = 0;
+                }
+                std::memcpy(dst, value, 16);
+            }
+            n += run;
+            addr += run;
+        }
+        return;
+    }
     std::uint32_t cycle = 0;
     for (std::uint32_t n = 0; n < num; ++n) {
         std::uint32_t value[4];

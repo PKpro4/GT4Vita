@@ -314,10 +314,10 @@ int main(int argc, char **argv) {
 
     // speed: whole chains (27A8 and what the clipper test hands over to), memory reused, registers reset
     if (argc > 3) {
-        for (int kind = 0; kind < 4; ++kind) {
+        for (int kind = getenv("BENCH10A8") ? 4 : 0; kind < 5; ++kind) {
             const int N = 100000;
             static Chunk set[64], work;
-            for (int i = 0; i < 64; ++i) make(set[i], kind == 1 ? kNear : kInside);
+            for (int i = 0; i < 64; ++i) { make(set[i], kind == 1 ? kNear : kInside); if (kind == 4) prep_stub(set[i], 10); }
             auto bench = [&](bool native) {
                 double best = 1e30;
                 for (int pass = 0; pass < 5; ++pass) {
@@ -326,7 +326,7 @@ int main(int argc, char **argv) {
                         for (int i = 0; i < 64; ++i) {
                             work.r = set[i].r; std::memcpy(work.mem, set[i].mem, 16384);  // chain programs write; keep the copy cheap and equal
                             g_top = 0; g_kicks.clear();
-                            if (kind == 3) { work.r.vi[2] = 0; const std::uint16_t cnt = 40; std::memcpy(work.mem + 192 * 16, &cnt, 2); } run_chain(work, kind == 2 ? 7 : kind == 3 ? 9 : 0, native);
+                            if (kind == 3) { work.r.vi[2] = 0; const std::uint16_t cnt = 40; std::memcpy(work.mem + 192 * 16, &cnt, 2); } run_chain(work, kind == 2 ? 7 : kind == 3 ? 9 : kind == 4 ? 10 : 0, native);
                         }
                     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / ((N / 64) * 64);
                     if (us < best) best = us;
@@ -334,7 +334,7 @@ int main(int argc, char **argv) {
                 return best;
             };
             const double a = bench(false), b = bench(true);
-            std::printf("speed (%s chunks, whole chain incl. the 16 KB memory copy, best of 5): translated %.3f us, native %.3f us, %.2fx\n", kind == 0 ? "inside" : kind == 1 ? "crossing" : kind == 2 ? "2058 inside" : "1508", a, b, a / b);
+            std::printf("speed (%s chunks, whole chain incl. the 16 KB memory copy, best of 5): translated %.3f us, native %.3f us, %.2fx\n", kind == 0 ? "inside" : kind == 1 ? "crossing" : kind == 2 ? "2058 inside" : kind == 3 ? "1508" : "10A8", a, b, a / b);
         }
     }
     return bad ? 1 : 0;
