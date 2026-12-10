@@ -2,6 +2,7 @@
 #include "ps2/platform.hpp"
 
 #include "dmac.hpp"
+#include "framecap.hpp"
 #include "gs/gif.hpp"
 #include "gs/queue.hpp"
 #include "hw.hpp"
@@ -486,6 +487,17 @@ void reset() {
 
 void reset_vu_side() { g_vu_side = Unit{}; }
 
+// Frame capture: with a VU1 thread VIF1 really runs in g_vu_side; a replay has one thread and runs g_units[1].
+void adopt_vu_side() { g_units[1] = g_vu_side; }
+
+void dump(int unit, std::uint32_t *out) {
+    const Unit &u = unit == 1 && gs::queue::vu_active() ? g_vu_side : g_units[unit];
+    const std::uint32_t head[16] = {u.stat, u.err, u.mark, u.cycle, u.mode, u.num, u.mask, u.code, u.itops, u.base, u.ofst, u.tops, u.itop, u.top, u.dbf, u.stalled};
+    std::memcpy(out, head, sizeof head);
+    std::memcpy(out + 16, u.row, 16);
+    std::memcpy(out + 20, u.col, 16);
+}
+
 void unpack_report() {
     const std::uint64_t calls = g_up_calls - g_up_shown[0], fast = g_up_fast_qw - g_up_shown[1], slow = g_up_slow_qw - g_up_shown[2];
     const std::uint64_t us = g_up_sampled_us - g_up_shown[3], n = g_up_sampled_n - g_up_shown[4];
@@ -515,6 +527,7 @@ void stats() {
 }
 
 void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {
+    if (unit == 1 && framecap::on() && !shadow(unit)) framecap::vif1_data(data, qwc);
     if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, qwc, 0, data, qwc * 16);
     Unit &u = state(unit);
     if (u.pending.empty() && !u.stalled) {
@@ -563,6 +576,7 @@ std::uint32_t read(int unit, std::uint32_t reg) {
 }
 
 void write(int unit, std::uint32_t reg, std::uint32_t value) {
+    if (unit == 1 && framecap::on() && !shadow(unit)) framecap::vif1_write(reg, value);
     if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1Write, reg, value, nullptr, 0);
     Unit &u = state(unit);
     switch (reg) {

@@ -2,6 +2,7 @@
 #include "window.hpp"
 
 #include "ps2/stall.hpp"
+#include "../runtime/src/framecap.hpp"
 #include "ps2/system.hpp"
 #ifdef __vita__
 #include "vita.hpp"
@@ -107,6 +108,15 @@ void swap_adaptive() {
 #endif
 
 #if defined(__vita__) && defined(PS2_HW)
+// PS2_CAPTURE=1: what the Vita is about to show (the back buffer, just before the swap), for comparing with capreplay's render.
+void capture_screenshot() {
+    constexpr int kW = 960, kH = 544;
+    static std::vector<std::uint8_t> pixels(static_cast<std::size_t>(kW) * kH * 4);
+    glFinish();
+    glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    ps2::framecap::screenshot_submit(pixels.data(), kW, kH, true);
+}
+
 // PS2_GS=hw on the Vita: vitaGL draws the frames, so no SDL renderer (it would claim GXM).
 // vitaGL compiles its shaders on the console with ur0:data/libshacccg.suprx; without that
 // file the software renderer is used.
@@ -271,6 +281,7 @@ void poll_port(int port) {
         ry = axis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
     }
     rumble(port);
+    if (port == 0) ps2::framecap::pad_poll(pressed);
     static std::uint64_t last[2] = {~0ull, ~0ull};
     const std::uint64_t state = pressed | (static_cast<std::uint64_t>(rx) << 16) | (static_cast<std::uint64_t>(ry) << 24) | (static_cast<std::uint64_t>(lx) << 32) |
                                 (static_cast<std::uint64_t>(ly) << 40) | (static_cast<std::uint64_t>(l2) << 48) | (static_cast<std::uint64_t>(r2) << 56);
@@ -926,7 +937,10 @@ int run_window(const std::function<int()> &emulate) {
         poll();
         const ps2::Rendered rendered = ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0);
 #if defined(__vita__) && defined(PS2_HW)
-        if (rendered == ps2::Rendered::presented && g_vitagl) swap_adaptive();
+        if (rendered == ps2::Rendered::presented && g_vitagl) {
+            if (ps2::framecap::screenshot_wanted()) capture_screenshot();
+            swap_adaptive();
+        }
 #endif
         if (rendered == ps2::Rendered::idle) ps2::wait_render_work(4);
     }

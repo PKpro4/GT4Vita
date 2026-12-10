@@ -4,6 +4,7 @@
 #include "gif.hpp"
 #include "queue.hpp"
 #include "../render/render.hpp"
+#include "../framecap.hpp"
 #include "raster.hpp"
 #include "hw/hw.hpp"
 #include "../hw.hpp"
@@ -1480,13 +1481,13 @@ bool native_packet(const std::uint8_t *data, std::uint32_t qwc) {
     std::memcpy(&d0, data, 8);
     std::memcpy(&d1, data + 8, 8);
     const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu);
-    if (((d0 >> 58) & 3u) != 0 || ((d0 >> 60) & 0xFu) != 3 || (d1 != 0x512ull && d1 != 0x412ull) || qwc != 1u + 3u * nloop || nloop < 3) return false;
+    if (((d0 >> 58) & 3u) != 0 || ((d0 >> 60) & 0xFu) != 3 || ((d1 & 0xFFFull) != 0x512ull && (d1 & 0xFFFull) != 0x412ull) || qwc != 1u + 3u * nloop || nloop < 3) return false;
     State &s = g_state;
     const bool pre = (d0 >> 46) & 1u;
     const std::uint64_t prim = pre ? ((d0 >> 47) & 0x7FFu) : s.prim;
     const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
     if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) return false;
-    const bool xyzf = d1 == 0x412ull;  // ST, RGBAQ, XYZF2: what the GT4 VU1 programs really kick (NATIVE_RENDERER_DESIGN.md 0xF1)
+    const bool xyzf = (d1 & 0xFFFull) == 0x412ull;  // ST, RGBAQ, XYZF2: what the GT4 VU1 programs really kick (NATIVE_RENDERER_DESIGN.md 0xF1)
     static Vertex verts[700];
     const std::uint32_t fog = static_cast<std::uint32_t>(s.fog >> 56);
     std::uint32_t uvw[2];
@@ -1974,7 +1975,14 @@ std::uint64_t read_privileged(std::uint32_t address) {
     }
 }
 
+void dump_privileged(std::uint64_t *out) {
+    const std::uint64_t v[19] = {g_pmode, g_smode1, g_smode2, g_srfsh, g_synch1, g_synch2, g_syncv, g_dispfb[0], g_display[0], g_dispfb[1], g_display[1],
+                                 g_extbuf, g_extdata, g_extwrite, g_bgcolor, g_csr, g_imr, g_busdir, g_siglblid};
+    std::memcpy(out, v, sizeof v);
+}
+
 void write_privileged(std::uint32_t address, std::uint64_t value) {
+    if (framecap::on()) framecap::gs_priv(address, value);
     switch (address & 0x1FF0u) {
     case 0x0000:
         if (trace_display() && value != g_pmode) std::fprintf(stderr, "[gs] pmode 0x%llX\n", static_cast<unsigned long long>(value));
@@ -2035,6 +2043,7 @@ void write_privileged(std::uint32_t address, std::uint64_t value) {
 void vblank(bool start) {
     if (start) {
         capture::vblank();
+        if (!queue::vu_active()) framecap::frame_mark();  // with a VU1 thread the mark is taken there, in order with its data
         g_odd_field = !g_odd_field;
         raise(8);
         if (queue::active()) queue::post(queue::kVblank, 0, 0, nullptr, 0);

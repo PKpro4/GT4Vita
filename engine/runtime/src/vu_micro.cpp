@@ -1,6 +1,7 @@
 #include "vu_micro.hpp"
 #include "render/render.hpp"
 
+#include "framecap.hpp"
 #include "gs/gif.hpp"
 #include "gs/queue.hpp"
 #include "vu_jit_web.hpp"
@@ -1330,7 +1331,7 @@ bool shadow_call(ProgramFn fn, std::uint32_t pc) {
     return true;
 }
 
-void run_entry(int unit, std::uint32_t pc) {
+void run_entry_body(int unit, std::uint32_t pc) {
     // Compiled programs are the default; retain an interpreter override for
     // differential checks and diagnosing newly recorded programs.
     static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;
@@ -1468,6 +1469,20 @@ void run_entry(int unit, std::uint32_t pc) {
         return;
     }
     run_fast(unit, pc);
+}
+
+// Frame capture: one VU_START / VU_END record around each VU1 program run (which implementation runs is recorded with it).
+void run_entry(int unit, std::uint32_t pc) {
+    if (unit != 1 || !framecap::on()) {
+        run_entry_body(unit, pc);
+        return;
+    }
+    static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;
+    const ProgramFn fn = interpret_only ? nullptr : lookup(pc);
+    const EntryCache &e = g_entries[(pc & 16383u) >> 3];
+    framecap::vu_start(pc & 16383u, !fn ? framecap::kInterpreted : e.reference ? framecap::kNative : framecap::kCompiled, e.key, g_top[1], g_itop[1], g_vu1.vi);
+    run_entry_body(unit, pc);
+    framecap::vu_end(pc & 16383u, g_vu1.tpc);
 }
 
 ProgramFn lookup(std::uint32_t address) {

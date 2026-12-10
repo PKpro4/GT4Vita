@@ -2,6 +2,7 @@
 
 #include "gs.hpp"
 #include "queue.hpp"
+#include "../framecap.hpp"
 #include "../render/render.hpp"
 
 #include "ps2/state.hpp"
@@ -224,6 +225,7 @@ bool hold_here() { return !gs::queue::vu_active() || gs::queue::role() == gs::qu
 
 void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (!qwc) return;
+    if (framecap::on()) framecap::gif_packet(path, data, qwc);
     if (!gs::queue::active()) {
         render(path, data, qwc);
         return;

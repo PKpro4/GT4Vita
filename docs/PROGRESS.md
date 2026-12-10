@@ -349,3 +349,19 @@ Test 67 log: `native draw: tried 0 ... not path 1 N; register list is not ST/RGB
 - Harness (`native/tools/vu1native/build.sh 200000 5`; generated units precompiled separately to save build time): 200,000 chunks seeds 5 and 9, 0 mismatches (all 27A8/1C78/2908/2978 chain entries, memory/VF/VI/ACC/MAC/CLIP/kicks). Debug counters and `PS2_VU_NATIVE_OFF=936075FFBE07F724` untouched.
 - PC bench (27A8 inside chunks incl. 16 KB copy): native 7.4-8.6 us old vs 8.4-13 us new, ranges overlap; the machine was loaded (load 6-8) so +-20% noise hides any difference. x86 has a fast double divide, so no PC gain is expected. The Vita gain is unmeasured and may be small.
 - **Duplicate-chunk shortcut: not done.** Reproducing a repeat needs all of memory writes (up to ~700 qwords), kicks, registers and ACC/MAC/CLIP history; STATUS is already not reproduced, and the input compare (3+ KB) plus a stored output would cost a good part of the 94 us. Not safe to write without device timings.
+
+## Capture (2026-12-10)
+Frame capture for developing and checking the native VU1 renderer offline: `PS2_CAPTURE=1`, trigger L+R+SELECT held 1 s (or
+`PS2_CAPTURE_AFTER_S`), writes `ux0:data/gt4vita/capture/cap_NNN.bin` plus `cap_NNN_fK.tga` screenshots of what was displayed;
+`PS2_SHOT_EVERY_S` takes periodic gameplay screenshots. PC tool: `native/tools/capreplay` (info / replay / native / dump / render).
+Format and all switches: docs/CAPTURE_FORMAT.md. Hooks: engine/runtime/src/framecap.cpp. Verified on a synthetic capture only
+(replay clean, deliberate corruption detected); nothing has run on the Vita yet: the glReadPixels back-buffer read and the 96 MB
+allocation (Vita heap is 128 MB) are untested there.
+
+## Low effects (PS2_LOW_FX, 2026-12-10; compile-checked only, nothing run or measured)
+
+- `PS2_LOW_FX` (default 1; 0 = exact old behaviour; PS2_SAFE=1 turns it off) in `engine/runtime/src/gs/hw/hw.cpp` (`lowfx_drop`, called from `draw()` right after `update_setup` and the PS2_SKIP_* checks: before the colour filter, vertex conversion, batching and state setup). Only while a race is on (same 2 s `g_race_seen_us` window as fast race).
+- Map: draws into bp 6720 bw 2 (128x256) are kept only every `PS2_LOW_FX_MAP_EVERY`-th frame (default 4, 0 = never), dropped in between (reflections stale).
+- Post passes (`PS2_LOW_FX_POST`, default 1): sprites into the race frame (bp `PS2_LOW_FX_FRAME_BP`, default 6720, bw 10, colour format) with texturing + blending, covering >= 90% of 640x448 and whose texture base is a live render target are dropped. The final display copy (other target, no blending), opaque clear and HUD are not matched.
+- Log: one startup `[lowfx] on: ...` line; every stats period `[lowfx] map draws dropped X kept Y, post passes dropped Z (prims P)`.
+- NOT done: skipping image uploads/CLUT loads (not provably only used by dropped draws; PS2_NO_EFFECT_UPLOAD measured no gain, test 59); other effect targets (the 640-wide effect buffers are already dropped by PS2_FAST_RACE); the frame base is fixed (6720) unless PS2_LOW_FX_FRAME_BP is set, since another race had other bases.

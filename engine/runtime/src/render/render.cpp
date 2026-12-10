@@ -290,8 +290,8 @@ static bool split_packet(const std::uint8_t *data, std::uint32_t qwc) {
         bool done = false;
         if (flg == 0 && nreg == 1 && (d1 & 0xFu) == 0xEu && nloop >= 1 && nloop <= kMaxStateWrites && !((d0 >> 46) & 1u))
             done = state_packet(piece, d0);
-        else if (flg == 0 && nreg == 3 && (d1 == 0x512ull || d1 == 0x412ull)) {
-            done = geometry_packet(piece, seg[i].len, d0, d1 == 0x412ull);
+        else if (flg == 0 && nreg == 3 && ((d1 & 0xFFFull) == 0x512ull || (d1 & 0xFFFull) == 0x412ull)) {
+            done = geometry_packet(piece, seg[i].len, d0, (d1 & 0xFFFull) == 0x412ull);
             if (!done) g_c.geom_forwarded.fetch_add(1, std::memory_order_relaxed);
         } else {
             note_sig(d0, d1, seg[i].len);
@@ -321,8 +321,8 @@ bool vu_packet(int path, const std::uint8_t *data, std::uint32_t qwc) {
     const bool eop = (d0 >> 15) & 1u;
     if (flg == 0 && eop && nreg == 1 && (d1 & 0xFu) == 0xEu && nloop >= 1 && nloop <= kMaxStateWrites && qwc == 1u + nloop && !((d0 >> 46) & 1u))
         return state_packet(data, d0);
-    if (flg == 0 && eop && nreg == 3 && (d1 == 0x512ull || d1 == 0x412ull)) {
-        if (geometry_packet(data, qwc, d0, d1 == 0x412ull)) return true;
+    if (flg == 0 && eop && nreg == 3 && ((d1 & 0xFFFull) == 0x512ull || (d1 & 0xFFFull) == 0x412ull)) {
+        if (geometry_packet(data, qwc, d0, (d1 & 0xFFFull) == 0x412ull)) return true;
         g_c.geom_forwarded.fetch_add(1, std::memory_order_relaxed);
         return false;  // only ST/RGBAQ/XYZ2 writes: no context register changes, the shadow stays valid
     }

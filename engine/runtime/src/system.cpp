@@ -1,4 +1,5 @@
 #include "dmac.hpp"
+#include "framecap.hpp"
 #include "gs/gif.hpp"
 #include "vif.hpp"
 #include "vu_micro.hpp"
@@ -292,6 +293,7 @@ void vblank() {
         }
     }
     hw::vblank_start();
+    framecap::tick_vblank();
     iop::vblank(true);
     schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
     kernel::on_vblank_start();
@@ -443,6 +445,30 @@ void machine_state(state::Stream &s) {
     s.tag("end");
 }
 
+}
+
+// Frame capture (framecap.cpp): the sections the VU1/VIF1/GIF/GS replay needs, without the EE and IOP.
+std::vector<std::uint8_t> capture_state_blob(std::uint32_t &version, bool &vu_thread) {
+    sync_vu_thread();
+    vu_thread = gs::queue::vu_active();
+    version = kStateVersion;
+    state::Writer w;
+    w.set_version(kStateVersion);
+    vif::state(w);
+    vu::state(w);
+    gs::state(w);
+    gif::state(w);
+    return std::move(w.out);
+}
+
+void restore_capture_state(const std::uint8_t *data, std::size_t size, std::uint32_t version, bool vu_thread) {
+    state::Reader r(data, size);
+    r.set_version(version);
+    vif::state(r);
+    vu::state(r);
+    gs::state(r);
+    gif::state(r);
+    if (vu_thread) vif::adopt_vu_side();
 }
 
 bool save_state(const std::string &path) {
@@ -783,6 +809,7 @@ void run_vu_thread() {
         const std::uint8_t *payload = nullptr;
         while (in.peek(h, payload)) {
             render::note_other(h.type);
+            if (h.type == gs::queue::kVblank && framecap::on()) framecap::frame_mark();
             switch (h.type) {
             case gs::queue::kVif1: {
                 const VuDoing doing("VIF1 data (unpacks)");

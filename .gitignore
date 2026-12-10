@@ -31,3 +31,9 @@ eboot.bin
 param.sfo
 __pycache__/
 __pycache__/
+
+# --- Frame captures (game-derived data): never commit ---
+capture/
+cap_*.bin
+cap_*.tga
+shot_*.tga

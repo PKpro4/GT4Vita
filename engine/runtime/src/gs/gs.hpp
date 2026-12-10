@@ -52,6 +52,8 @@ std::uint8_t *memory();
 
 void init();
 void state(ps2::state::Stream &s);
+// Frame capture: 19 privileged registers (PMODE SMODE1 SMODE2 SRFSH SYNCH1 SYNCH2 SYNCV DISPFB1 DISPLAY1 DISPFB2 DISPLAY2 EXTBUF EXTDATA EXTWRITE BGCOLOR CSR IMR BUSDIR SIGLBLID)
+void dump_privileged(std::uint64_t *out);
 void reset();
 void write(std::uint32_t reg, std::uint64_t value);
 // Track A step 2 (PS2_NATIVE_BATCH=1, default off): native code hands over `n` triangle strips (lens[k] vertices each,
