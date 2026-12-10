@@ -133,9 +133,39 @@ int main() {
         if (!g_native_ok) CHECK(g_walked == p); else CHECK(g_walked.empty());
     }
     g_native_ok = true;
-    // not converted: ADC vertex, no PRE, wrong register list, wrong path: all stay GIF packets
+    // ADC vertex on the first vertex of a strip: converted (planned form, one run of all 6 vertices)
     g_native_ok = true;
-    { auto p = geometry(6, 4 | 0x10, true, 9); g_posts.clear(); CHECK(!render::vu_packet(1, p.data(), 19) && g_posts.empty()); }
+    {
+        auto p = geometry(6, 4 | 0x10, true, 9);
+        g_posts.clear();
+        CHECK(render::vu_packet(1, p.data(), 19) && g_posts.size() == 1 && g_posts[0].type == gs::queue::kNativeBatch);
+        if (g_posts.size() == 1) { g_seen.clear(); render::apply_batch(g_posts[0].data.data(), static_cast<std::uint32_t>(g_posts[0].data.size())); CHECK(g_seen.size() == 6); }
+    }
+    // ADC on vertex 3 and 4 of a strip of 8: triangles 3 and 4 are not drawn -> runs: vertices 0..3?? no: drawn triangles 2, 5, 6 -> a lone triangle (list) then a strip of 4
+    {
+        auto p = geometry(8, 4 | 0x10, false, 11);
+        for (int v : {3, 4}) { std::uint32_t w = 0x8000; std::memcpy(p.data() + 16 + 48 * v + 32 + 12, &w, 4); }
+        std::vector<gs::Vertex> pv(8);
+        std::vector<std::uint8_t> adc{0, 0, 0, 1, 1, 0, 0, 0};
+        gs::Vertex vv[8] = {};
+        for (int i = 0; i < 8; ++i) vv[i].x = static_cast<std::uint32_t>(i);
+        gs::Vertex out[24];
+        render::Run runs[8];
+        std::uint32_t nv = 0;
+        const std::uint32_t nr = render::plan_runs(4, vv, adc.data(), 8, out, runs, &nv);
+        CHECK(nr == 2 && runs[0].type == 3 && runs[0].count == 3 && runs[1].type == 4 && runs[1].count == 5);  // triangles drawn: 2, 5, 6, 7
+        CHECK(out[0].x == 0 && out[1].x == 1 && out[2].x == 2 && out[3].x == 3 && out[7].x == 7);
+        g_posts.clear();
+        CHECK(render::vu_packet(1, p.data(), 25) && g_posts.size() == 1 && g_posts[0].type == gs::queue::kNativeBatch);
+    }
+    // every kick has ADC: nothing is drawn, the chunk is consumed
+    {
+        auto p = geometry(6, 4 | 0x10, false, 12);
+        for (int v = 0; v < 6; ++v) { std::uint32_t w = 0x8000; std::memcpy(p.data() + 16 + 48 * v + 32 + 12, &w, 4); }
+        g_posts.clear();
+        CHECK(render::vu_packet(1, p.data(), 19) && g_posts.empty());
+    }
+    // not converted: no PRE, wrong register list, wrong path: all stay GIF packets
     { auto p = geometry(6, 4 | 0x10, false, 9); CHECK(!render::vu_packet(3, p.data(), 19)); }
     { auto p = geometry(6, 4 | 0x10, false, 9); p[8] = 0x13; CHECK(!render::vu_packet(1, p.data(), 19)); }
     // multi-tag packets (state tag without EOP + geometry tag): cut at tag borders, every piece goes its own way
@@ -152,13 +182,13 @@ int main() {
             std::uint64_t d0; std::memcpy(&d0, g_posts[0].data.data(), 8);
             CHECK(((d0 >> 15) & 1u) && (d0 & 0x7FFF) == 2 && g_posts[0].data.size() == 48);
         }
-        // the same state again plus an ADC geometry piece: state dropped whole, geometry forwarded as a GIF packet (EOP set)
+        // the same state again plus an ADC geometry piece: state dropped whole, geometry converted
         auto gadc = geometry(6, 4 | 0x10, true, 22);
         std::vector<std::uint8_t> three(st);
         three.insert(three.end(), gadc.begin(), gadc.end());
         g_posts.clear();
         CHECK(render::vu_packet(1, three.data(), 3 + 19));
-        CHECK(g_posts.size() == 1 && g_posts[0].type == gs::queue::kGif && g_posts[0].data.size() == 19 * 16);
+        CHECK(g_posts.size() == 1 && g_posts[0].type == gs::queue::kNativeBatch);
         // a tag that runs past the end of the packet: left to the GIF walker
         g_posts.clear();
         CHECK(!render::vu_packet(1, two.data(), 3 + 18) && g_posts.empty());

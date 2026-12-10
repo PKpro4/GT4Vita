@@ -1321,13 +1321,14 @@ bool shadow_call(ProgramFn fn, std::uint32_t pc) {
     if (!render::shadow_on() || g_entries[(pc & 16383u) >> 3].key != 0x936075FFBE07F724ull) return false;
     static std::uint64_t n = 0;
     if (++n % 16 != 0) return false;
-    static std::uint8_t snap[16384];
+    static std::uint8_t snap[16384], vfs[32 * 16];
     std::memcpy(snap, g_vu1_mem, sizeof snap);
+    std::memcpy(vfs, &g_vu1.vf[0], sizeof vfs);  // the matrix/viewport constants live in vf24..vf31 when the stub did not reload them
     std::vector<std::vector<std::uint8_t>> kicks;
     g_kick_record = &kicks;
     fn(g_vu1, g_vu1_mem);
     g_kick_record = nullptr;
-    render::model_shadow(snap, g_top[1], kicks);
+    render::model_shadow(snap, g_top[1], kicks, vfs);
     return true;
 }
 

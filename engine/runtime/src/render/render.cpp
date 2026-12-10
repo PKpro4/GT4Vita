@@ -23,6 +23,7 @@ struct Counters {
     std::atomic<std::uint64_t> state_packets{0}, state_writes{0}, state_dropped{0};  // lazy leader
     std::atomic<std::uint64_t> state_whole{0}, state_empty{0};                      // forwarded whole / dropped entirely
     std::atomic<std::uint64_t> other_packets{0}, shadow_resets{0};
+    std::atomic<std::uint64_t> adc_batches{0}, adc_runs{0}, adc_skipped_tris{0}, adc_dropped{0};  // chunks with ADC vertices converted by plan_runs
     // GS features of the state writes that really changed (what a native renderer must implement)
     std::atomic<std::uint64_t> tex_psm[6]{};  // CT32, CT24, CT16, T8, T4, other
     std::atomic<std::uint64_t> tfx[4]{};
@@ -184,22 +185,30 @@ bool state_packet(const std::uint8_t *data, std::uint64_t d0) {
     return true;
 }
 
-// ---- geometry packets: one tag, PACKED, PRE, ST/RGBAQ/XYZ2 (0x512), triangles or one strip, no ADC
-bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t d0, bool xyzf) {
+// ---- geometry packets: one tag, PACKED, PRE, ST/RGBAQ/XYZ(F)2, triangles / strip / fan, ADC vertices allowed
+}  // namespace
+
+const char *why_name(int w) { return w >= 0 && w < kWhyCount ? kWhyName[w] : "?"; }
+
+int decode_tag(const std::uint8_t *data, std::uint32_t qwc, gs::Vertex *vout, std::uint8_t *adc, std::uint32_t *nloop_out, std::uint64_t *prim_out, bool *xyzf_out) {
+    std::uint64_t d0, d1;
+    std::memcpy(&d0, data, 8);
+    std::memcpy(&d1, data + 8, 8);
     const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu);
     const std::uint64_t prim = (d0 >> 47) & 0x7FFu;
     const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
-    if (!((d0 >> 46) & 1u)) { why(kWhyNoPre); return false; }
-    if (nloop < 3 || nloop > kMaxVertices || qwc != 1u + 3u * nloop) { why(kWhyNloop); return false; }
-    if ((type != 3 && type != 4) || (type == 3 && nloop % 3 != 0)) { why(kWhyType); return false; }
-    static std::uint8_t buf[sizeof(BatchHeader) + kMaxVertices * sizeof(gs::Vertex)];
+    const bool xyzf = (d1 & 0xFFFull) == 0x412ull;
+    if (((d0 >> 58) & 3u) != 0 || ((d0 >> 60) & 0xFu) != 3 || (!xyzf && (d1 & 0xFFFull) != 0x512ull)) return kWhyRegs;
+    if (!((d0 >> 46) & 1u)) return kWhyNoPre;
+    if (nloop < 3 || nloop > kMaxVertices || qwc != 1u + 3u * nloop) return kWhyNloop;
+    if ((type != 3 && type != 4 && type != 5) || (type == 3 && nloop % 3 != 0)) return kWhyType;
     const std::uint8_t *at = data + 16;
     for (std::uint32_t i = 0; i < nloop; ++i, at += 48) {
         std::uint32_t st[4], c[4], xyz[4];
         std::memcpy(st, at, 16);
         std::memcpy(c, at + 16, 16);
         std::memcpy(xyz, at + 32, 16);
-        if ((xyz[3] >> 15) & 1u) { why(kWhyAdc); return false; }  // ADC: a strip restart or a skipped kick: the GIF path decides
+        adc[i] = static_cast<std::uint8_t>((xyz[3] >> 15) & 1u);
         gs::Vertex v{};
         v.x = xyz[0] & 0xFFFFu;
         v.y = xyz[1] & 0xFFFFu;
@@ -212,16 +221,101 @@ bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t 
         std::memcpy(&v.s, &st[0], 4);
         std::memcpy(&v.t, &st[1], 4);
         std::memcpy(&v.q, &st[2], 4);
-        std::memcpy(buf + sizeof(BatchHeader) + static_cast<std::size_t>(i) * sizeof(gs::Vertex), &v, sizeof v);
+        vout[i] = v;
     }
-    const BatchHeader h{nloop, type, xyzf ? 1u : 0u, 0, prim};
+    *nloop_out = nloop, *prim_out = prim, *xyzf_out = xyzf;
+    return 0;
+}
+
+std::uint32_t plan_runs(std::uint32_t type, const gs::Vertex *v, const std::uint8_t *adc, std::uint32_t n, gs::Vertex *out_v, Run *runs, std::uint32_t *out_nv) {
+    // GS kick rules (gs.cpp kick/vertex): PRIM resets the queue; the kick of vertex i draws the triangle ending in it unless that vertex had ADC.
+    // Strip: triangle i (i >= 2) = v[i-2], v[i-1], v[i]. Fan: v[0], v[i-1], v[i]. List: v[3t..3t+2] (the queue is emptied after every third vertex,
+    // drawn or not). Consecutive drawn triangles of a strip form one strip run; single triangles that follow each other are merged into one list run
+    // (same draw order, fewer draw calls). The last run of a strip keeps type 4, so the PRIM value the GS keeps afterwards stays the tag's.
+    std::uint32_t nv = 0, nr = 0;
+    auto add = [&](std::uint32_t t, std::uint32_t a, std::uint32_t b, std::uint32_t c) {  // a triangle of the list kind: extend or open a list run
+        if (nr && runs[nr - 1].type == 3 && runs[nr - 1].first + runs[nr - 1].count == nv) {
+            // extend the open list run
+        } else {
+            runs[nr++] = Run{nv, 0, 3};
+        }
+        out_v[nv++] = v[a], out_v[nv++] = v[b], out_v[nv++] = v[c];
+        runs[nr - 1].count += 3;
+        (void)t;
+    };
+    if (type == 3) {
+        for (std::uint32_t t = 0; t + 3 <= n; t += 3)
+            if (!adc[t + 2]) add(3, t, t + 1, t + 2);
+    } else if (type == 5) {
+        for (std::uint32_t i = 2; i < n; ++i)
+            if (!adc[i]) add(3, 0, i - 1, i);
+    } else {
+        std::uint32_t i = 2;
+        while (i < n) {
+            if (adc[i]) { ++i; continue; }
+            std::uint32_t e = i;
+            while (e + 1 < n && !adc[e + 1]) ++e;  // triangles i..e are drawn
+            const std::uint32_t tris = e - i + 1;
+            if (tris == 1 && e + 1 < n) {
+                add(3, i - 2, i - 1, i);  // a lone triangle that is not the last of the tag: list material
+            } else {
+                runs[nr++] = Run{nv, tris + 2, 4};
+                for (std::uint32_t k = i - 2; k <= e; ++k) out_v[nv++] = v[k];
+            }
+            i = e + 1;
+        }
+    }
+    *out_nv = nv;
+    return nr;
+}
+
+namespace {
+
+bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t d0, bool xyzf) {
+    static gs::Vertex verts[kMaxVertices];
+    static std::uint8_t adc[kMaxVertices];
+    std::uint32_t nloop = 0;
+    std::uint64_t prim = 0;
+    bool xyzf2 = false;
+    if (const int w = decode_tag(data, qwc, verts, adc, &nloop, &prim, &xyzf2)) { why(static_cast<Why>(w)); return false; }
+    (void)d0, (void)xyzf;
+    const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
+    bool any_adc = false;
+    for (std::uint32_t i = 0; i < nloop; ++i) any_adc |= adc[i] != 0;
+    static std::uint8_t buf[sizeof(BatchHeader) + 3 * kMaxVertices * sizeof(gs::Vertex) + kMaxVertices * sizeof(Run)];
+    if (any_adc) {  // planned form: vertices of the draw runs, then the runs
+        static gs::Vertex planned[3 * kMaxVertices];
+        static Run runs[kMaxVertices];
+        std::uint32_t nv = 0;
+        const std::uint32_t nr = plan_runs(type, verts, adc, nloop, planned, runs, &nv);
+        if (nr == 0) {  // every kick had ADC (a culled chunk): the GS draws nothing. Consumed; only PRIM/RGBAQ/ST are left unwritten, and every chunk starts with its own PRE
+            g_c.adc_dropped.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        const BatchHeader h{nv, type, xyzf2 ? 1u : 0u, nr, prim};
+        std::memcpy(buf, &h, sizeof h);
+        std::memcpy(buf + sizeof h, planned, static_cast<std::size_t>(nv) * sizeof(gs::Vertex));
+        std::memcpy(buf + sizeof h + static_cast<std::size_t>(nv) * sizeof(gs::Vertex), runs, static_cast<std::size_t>(nr) * sizeof(Run));
+        std::uint32_t skipped = 0;
+        for (std::uint32_t i = 2; i < nloop; ++i) skipped += adc[i] != 0 && (type != 3 || i % 3 == 2);
+        count_prim(prim);
+        g_c.adc_batches.fetch_add(1, std::memory_order_relaxed);
+        g_c.adc_runs.fetch_add(nr, std::memory_order_relaxed);
+        g_c.adc_skipped_tris.fetch_add(skipped, std::memory_order_relaxed);
+        g_c.batches.fetch_add(1, std::memory_order_relaxed);
+        g_c.batch_vertices.fetch_add(nv, std::memory_order_relaxed);
+        gs::queue::post(gs::queue::kNativeBatch, 0, 0, buf, static_cast<std::uint32_t>(sizeof h + static_cast<std::size_t>(nv) * sizeof(gs::Vertex) + static_cast<std::size_t>(nr) * sizeof(Run)));
+        return true;
+    }
+    if (type == 5) { why(kWhyType); return false; }  // fans without ADC: not seen, left to the GIF path
+    const BatchHeader h{nloop, type, xyzf2 ? 1u : 0u, 0, prim};
     std::memcpy(buf, &h, sizeof h);
+    std::memcpy(buf + sizeof h, verts, static_cast<std::size_t>(nloop) * sizeof(gs::Vertex));
     if (debug() && g_c.batches.load(std::memory_order_relaxed) % 16 == 0) {  // oracle compare: the batch rebuilt as a GIF packet must equal the packet it came from
         static VertexView view[kMaxVertices];
         static std::uint8_t packet[16 * (1 + 3 * kMaxVertices)];
         for (std::uint32_t i = 0; i < nloop; ++i) {
-            gs::Vertex sv;
-            std::memcpy(&sv, buf + sizeof(BatchHeader) + static_cast<std::size_t>(i) * sizeof(gs::Vertex), sizeof sv);
+            const gs::Vertex &sv = verts[i];
             view[i] = VertexView{sv.x, sv.y, sv.z, sv.f, {sv.r, sv.g, sv.b, sv.a}, sv.s, sv.t, sv.q};
         }
         rebuild_packet(h, view, packet);
@@ -235,7 +329,7 @@ bool geometry_packet(const std::uint8_t *data, std::uint32_t qwc, std::uint64_t 
     count_prim(prim);
     g_c.batches.fetch_add(1, std::memory_order_relaxed);
     g_c.batch_vertices.fetch_add(nloop, std::memory_order_relaxed);
-    gs::queue::post(gs::queue::kNativeBatch, 0, 0, buf, static_cast<std::uint32_t>(sizeof(BatchHeader) + static_cast<std::size_t>(nloop) * sizeof(gs::Vertex)));
+    gs::queue::post(gs::queue::kNativeBatch, 0, 0, buf, static_cast<std::uint32_t>(sizeof h + static_cast<std::size_t>(nloop) * sizeof(gs::Vertex)));
     return true;
 }
 
@@ -363,6 +457,39 @@ void apply_batch(const std::uint8_t *payload, std::uint32_t bytes) {
     BatchHeader h;
     if (bytes < sizeof h) return;
     std::memcpy(&h, payload, sizeof h);
+    if (h.pad) {  // planned form (a chunk with ADC vertices): h.nloop vertices, then h.pad draw runs; every run is a batch of its own
+        if (h.nloop < 3 || h.nloop > 3 * kMaxVertices || h.pad > kMaxVertices || bytes != sizeof h + static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex) + static_cast<std::size_t>(h.pad) * sizeof(Run)) { why(kWhyBadSize); return; }
+        static gs::Vertex pv[3 * kMaxVertices];
+        static Run runs[kMaxVertices];
+        std::memcpy(pv, payload + sizeof h, static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex));
+        std::memcpy(runs, payload + sizeof h + static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex), static_cast<std::size_t>(h.pad) * sizeof(Run));
+        for (std::uint32_t r = 0; r < h.pad; ++r) {
+            const Run &run = runs[r];
+            if (run.first + run.count > h.nloop || run.count < 3 || (run.type != 3 && run.type != 4)) { why(kWhyBadSize); continue; }
+            const std::uint64_t prim = (h.prim & ~7ull) | run.type;
+            if (debug()) g_tried.fetch_add(1, std::memory_order_relaxed);
+            if (gs::native_vertices(pv + run.first, run.count, prim, h.xyzf != 0)) {
+                if (debug()) g_ok.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (debug()) {
+                const int w = gs::native_why;
+                why(w == 1 ? kWhyBatchOff : w == 2 ? kWhyBusy : w == 3 ? kWhyCpuDraw : w == 4 ? kWhyDrawRefused : kWhyType);
+            }
+            g_c.batch_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            static VertexView view[3 * kMaxVertices];
+            static std::uint8_t packet[16 * (1 + 3 * 3 * kMaxVertices)];
+            for (std::uint32_t i = 0; i < run.count; ++i) {
+                const gs::Vertex &s = pv[run.first + i];
+                view[i] = VertexView{s.x, s.y, s.z, s.f, {s.r, s.g, s.b, s.a}, s.s, s.t, s.q};
+            }
+            BatchHeader rh = h;
+            rh.nloop = run.count, rh.pad = 0, rh.prim = prim;
+            rebuild_packet(rh, view, packet);
+            gif::render(1, packet, 1 + 3 * run.count);
+        }
+        return;
+    }
     if (h.nloop < 3 || h.nloop > kMaxVertices || bytes != sizeof h + static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex)) { why(kWhyBadSize); return; }
     static gs::Vertex verts[kMaxVertices];
     std::memcpy(verts, payload + sizeof h, static_cast<std::size_t>(h.nloop) * sizeof(gs::Vertex));
@@ -420,12 +547,13 @@ void report() {
     }
     auto take = [](std::atomic<std::uint64_t> &c) { return static_cast<unsigned long long>(c.exchange(0, std::memory_order_relaxed)); };
     const unsigned long long batches = take(g_c.batches), verts = take(g_c.batch_vertices), fb = take(g_c.batch_fallbacks), fwd = take(g_c.geom_forwarded);
+    const unsigned long long adcb = take(g_c.adc_batches), adcr = take(g_c.adc_runs), adcs = take(g_c.adc_skipped_tris), adcd = take(g_c.adc_dropped);
     const unsigned long long sp = take(g_c.state_packets), sw = take(g_c.state_writes), sd = take(g_c.state_dropped), whole = take(g_c.state_whole), empty = take(g_c.state_empty);
     const unsigned long long other = take(g_c.other_packets), resets = take(g_c.shadow_resets);
     std::fprintf(stderr,
-                 "[render] native since last: %llu batches (%llu vertices; %llu came back as GIF packets, %llu geometry packets never converted); state: %llu packets, %llu writes, %llu dropped (%.0f%%), "
+                 "[render] native since last: %llu batches (%llu vertices; %llu came back as GIF packets, %llu geometry packets never converted; %llu had ADC vertices -> %llu draw runs, %llu kicks skipped; %llu all-ADC chunks dropped); state: %llu packets, %llu writes, %llu dropped (%.0f%%), "
                  "%llu packets dropped whole, %llu forwarded whole (side effects); %llu other packets, shadow forgotten %llu times\n",
-                 batches, verts, fb, fwd, sp, sw, sd, sw ? 100.0 * static_cast<double>(sd) / static_cast<double>(sw) : 0.0, empty, whole, other, resets);
+                 batches, verts, fb, fwd, adcb, adcr, adcs, adcd, sp, sw, sd, sw ? 100.0 * static_cast<double>(sd) / static_cast<double>(sw) : 0.0, empty, whole, other, resets);
     std::fprintf(stderr,
                  "[render] GS features in changed state: TEX0 psm CT32 %llu CT24 %llu CT16 %llu T8 %llu T4 %llu other %llu; TFX modulate %llu decal %llu highlight %llu highlight2 %llu; "
                  "ALPHA common %llu other %llu; alpha test %llu, DATE %llu, no Z test %llu; PABE %llu FBA %llu; COLCLAMP off %llu dither %llu FBMSK %llu FOGCOL %llu; "

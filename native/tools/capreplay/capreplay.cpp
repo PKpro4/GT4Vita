@@ -4,20 +4,24 @@
 //   capreplay replay cap.bin               run with the translated VU1 programs, compare the PATH1 output with the recording
 //   capreplay native cap.bin               same with the hand-written programs enabled
 //   capreplay dump cap.bin --program <hex addr> --out dir/ [--native]
+//   capreplay nativecheck cap.bin          native batch conversion (render::decode_tag/plan_runs) against the GS vertex kick, per path-1 tag
 //   capreplay render cap.bin out.(ppm|tga) [--frame n]   replay, then write the GS display picture
 //   capreplay synth out_dir                write a small synthetic capture (no game data) through the real capture code
 #include "framecap.hpp"
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
 #include "hw.hpp"
+#include "render/render.hpp"
 #include "vif.hpp"
 #include "vu_micro.hpp"
 
 #include "ps2/system.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +33,31 @@
 #include <sys/stat.h>
 
 void register_generated_vu();
+
+// `nativecheck`: the GS rasteriser entry point is wrapped at link time (build.sh: -Wl,--wrap) so the primitives the GS vertex kick logic really produces
+// can be recorded instead of drawn. Every other command lets the call through.
+namespace ps2::gs { struct State; struct Vertex; }
+extern "C" void __real__ZN3ps22gs6raster4drawERKNS0_5StateEPKNS0_6VertexEi(const ps2::gs::State &, const ps2::gs::Vertex *, int);
+namespace {
+bool g_ref_on = false;
+struct RefDraw {
+    int needed;
+    std::uint32_t prim_type;
+    ps2::gs::Vertex v[3];
+};
+std::vector<RefDraw> g_ref;
+}  // namespace
+extern "C" void __wrap__ZN3ps22gs6raster4drawERKNS0_5StateEPKNS0_6VertexEi(const ps2::gs::State &s, const ps2::gs::Vertex *v, int needed) {
+    if (!g_ref_on) {
+        __real__ZN3ps22gs6raster4drawERKNS0_5StateEPKNS0_6VertexEi(s, v, needed);
+        return;
+    }
+    RefDraw d{};
+    d.needed = needed;
+    d.prim_type = static_cast<std::uint32_t>(s.prim) & 7u;
+    for (int i = 0; i < needed && i < 3; ++i) d.v[i] = v[i];
+    g_ref.push_back(d);
+}
 
 namespace fc = ps2::framecap;
 using Bytes = std::vector<std::uint8_t>;
@@ -170,6 +199,14 @@ void count_gif(const std::uint8_t *d, std::uint32_t qwc, GifCount &c) {
     }
 }
 
+std::vector<Bytes> g_inputs, g_input_regs;
+std::vector<std::uint64_t> g_start_fed;  // VIF1 bytes fed to the replay when each program started
+std::uint64_t g_fed = 0;
+bool g_collect_inputs = true;
+std::uint32_t g_only_pc = ~0u;  // collect the inputs of this program only (~0: all)
+bool replay(const Cap &cap, bool native, bool observe, Bytes &out);
+bool parse_mem(const Bytes &bytes, Cap &cap);
+
 int cmd_info(const Cap &cap) {
     static const char *const names[] = {"?", "meta", "snap_vu1", "snap_vif1", "snap_state", "snap_gs_priv"};
     std::map<std::uint32_t, std::uint64_t> count, bytes;
@@ -218,10 +255,24 @@ int cmd_info(const Cap &cap) {
     std::map<std::uint32_t, Prog> progs;
     for (const Call &c : calls_of(cap)) {
         Prog &p = progs[c.pc];
-        ++p.calls, p.in += c.vif_bytes_before, p.out += c.out.size(), p.key = c.key;
+        ++p.calls, p.out += c.out.size(), p.key = c.key;
         if (c.mode < 3) ++p.modes[c.mode];
     }
-    std::printf("VU1 programs (bytes in = VIF1 data received since the previous program):\n");
+    {  // bytes in: from a replay (PS2_GS=none), where the VIF1 data of each program is known exactly. The recording cannot say: with the VU1
+       // thread the Vif1Data records run ahead of the VuStart records by the thread's queue.
+        setenv("PS2_GS", "none", 1);
+        g_start_fed.clear();
+        g_collect_inputs = false;
+        Bytes out;
+        std::fflush(stdout);
+        if (replay(cap, true, true, out)) {
+            Cap mine;
+            parse_mem(out, mine);
+            const std::vector<Call> got = calls_of(mine);
+            for (std::size_t i = 0; i < got.size() && i < g_start_fed.size(); ++i) progs[got[i].pc].in += g_start_fed[i] - (i ? g_start_fed[i - 1] : 0);
+        }
+    }
+    std::printf("VU1 programs (bytes in = VIF1 data of each Vif1Data record, credited to the first program that starts inside it; from a replay):\n");
     for (const auto &[pc, p] : progs)
         std::printf("  %04X key %016llX: %llu calls (compiled %llu, native %llu, interpreted %llu), %llu B in, %llu B PATH1 out\n", pc, static_cast<unsigned long long>(p.key),
                     static_cast<unsigned long long>(p.calls), static_cast<unsigned long long>(p.modes[0]), static_cast<unsigned long long>(p.modes[1]), static_cast<unsigned long long>(p.modes[2]),
@@ -230,9 +281,10 @@ int cmd_info(const Cap &cap) {
 }
 
 // ---- replay ----
-std::vector<Bytes> g_inputs, g_input_regs;
 
-void observe_start(std::uint32_t) {
+void observe_start(std::uint32_t pc) {
+    g_start_fed.push_back(g_fed);
+    if (!g_collect_inputs || (g_only_pc != ~0u && pc != g_only_pc)) return;
     g_inputs.emplace_back(ps2::g_vu1_mem, ps2::g_vu1_mem + 16384);
     const auto *r = reinterpret_cast<const std::uint8_t *>(&ps2::vu::regs(1));
     g_input_regs.emplace_back(r, r + sizeof(ps2::Vu0Regs));
@@ -267,7 +319,7 @@ bool replay(const Cap &cap, bool native, bool observe, Bytes &out) {
     fc::begin_memory();
     for (const Rec &r : cap.recs) {
         switch (r.type) {
-        case fc::kVif1Data: ps2::vif::transfer(1, r.body, r.size / 16); break;
+        case fc::kVif1Data: g_fed += r.size, ps2::vif::transfer(1, r.body, r.size / 16); break;
         case fc::kVif1Write: {
             const auto w = get<fc::Vif1WriteBody>(r);
             ps2::vif::write(1, w.reg, w.value);
@@ -275,7 +327,7 @@ bool replay(const Cap &cap, bool native, bool observe, Bytes &out) {
         }
         case fc::kGif: {
             const auto g = get<fc::GifBody>(r);
-            if (g.path == 3) ps2::gif::render(3, r.body + sizeof g, g.qwc);  // PATH1 and PATH2 come out of the replay itself
+            if (g.path == 3 && !((cap.flags & fc::kFlagVuThread) && r.role == 0)) ps2::gif::render(3, r.body + sizeof g, g.qwc);  // with the VU1 thread PATH3 is recorded twice: role 0 when queued, role 1 in the order the GIF sees it  // PATH1 and PATH2 come out of the replay itself
             break;
         }
         case fc::kGsPriv: {
@@ -323,10 +375,57 @@ int cmd_replay(const Cap &cap, bool native) {
     if (!replay(cap, native, false, out)) return 2;
     Cap mine;
     parse_mem(out, mine);
-    const std::vector<Call> want = calls_of(cap), got = calls_of(mine);
-    std::printf("%s replay: recorded %llu VU1 programs, replayed %llu\n", native ? "native" : "translated", static_cast<unsigned long long>(want.size()), static_cast<unsigned long long>(got.size()));
+    const std::vector<Call> want_all = calls_of(cap), got_all = calls_of(mine);
+    // With the VU1 thread on, the capture starts while the thread still has queued work from before the snapshot, and the record order of
+    // thread-crossing events is only approximate: align the two program sequences (banded edit distance on the program counters) and
+    // compare only the programs that pair up. Unpaired ones are reported.
+    std::vector<Call> want, got;
+    std::uint64_t only_rec = 0, only_rep = 0;
+    {
+        const long n = static_cast<long>(want_all.size()), m = static_cast<long>(got_all.size()), band = 700;
+        const long width = 2 * band + 1;
+        std::vector<std::uint32_t> cost(static_cast<std::size_t>((n + 1) * width), 0xFFFFFFFFu);
+        std::vector<std::uint8_t> how(static_cast<std::size_t>((n + 1) * width), 0);  // 1 pair, 2 skip recorded, 3 skip replayed
+        auto at = [&](long i, long j) -> long { const long d = j - i + band; return d < 0 || d >= width ? -1 : i * width + d; };
+        cost[static_cast<std::size_t>(at(0, 0))] = 0;
+        for (long i = 0; i <= n; ++i)
+            for (long j = std::max(0L, i - band); j <= std::min(m, i + band); ++j) {
+                const long c = at(i, j);
+                if (c < 0 || (i == 0 && j == 0)) continue;
+                std::uint32_t best = 0xFFFFFFFFu;
+                std::uint8_t h = 0;
+                if (i > 0 && j > 0 && at(i - 1, j - 1) >= 0 && cost[static_cast<std::size_t>(at(i - 1, j - 1))] != 0xFFFFFFFFu) {
+                    const std::uint32_t v = cost[static_cast<std::size_t>(at(i - 1, j - 1))] + (want_all[static_cast<std::size_t>(i - 1)].pc == got_all[static_cast<std::size_t>(j - 1)].pc ? 0u : 3u);
+                    if (v < best) best = v, h = 1;
+                }
+                if (i > 0 && at(i - 1, j) >= 0 && cost[static_cast<std::size_t>(at(i - 1, j))] != 0xFFFFFFFFu && cost[static_cast<std::size_t>(at(i - 1, j))] + 1 < best) best = cost[static_cast<std::size_t>(at(i - 1, j))] + 1, h = 2;
+                if (j > 0 && at(i, j - 1) >= 0 && cost[static_cast<std::size_t>(at(i, j - 1))] != 0xFFFFFFFFu && cost[static_cast<std::size_t>(at(i, j - 1))] + 1 < best) best = cost[static_cast<std::size_t>(at(i, j - 1))] + 1, h = 3;
+                cost[static_cast<std::size_t>(c)] = best, how[static_cast<std::size_t>(c)] = h;
+            }
+        std::vector<std::pair<long, long>> pairs;
+        for (long i = n, j = m; i > 0 || j > 0;) {
+            const long c = at(i, j);
+            const std::uint8_t h = c >= 0 ? how[static_cast<std::size_t>(c)] : 0;
+            if (h == 1) { pairs.emplace_back(i - 1, j - 1); --i, --j; }
+            else if (h == 2) { ++only_rec; --i; }
+            else if (h == 3) { ++only_rep; --j; }
+            else break;
+        }
+        std::reverse(pairs.begin(), pairs.end());
+        for (const auto &[i, j] : pairs)
+            if (want_all[static_cast<std::size_t>(i)].pc == got_all[static_cast<std::size_t>(j)].pc) {
+                want.push_back(want_all[static_cast<std::size_t>(i)]);
+                got.push_back(got_all[static_cast<std::size_t>(j)]);
+            } else {
+                ++only_rec, ++only_rep;
+            }
+    }
+    std::printf("%s replay: recorded %llu VU1 programs, replayed %llu; %llu paired by program counter, %llu only recorded (backlog from before the snapshot / order differences), %llu only replayed\n",
+                native ? "native" : "translated", static_cast<unsigned long long>(want_all.size()), static_cast<unsigned long long>(got_all.size()), static_cast<unsigned long long>(want.size()),
+                static_cast<unsigned long long>(only_rec), static_cast<unsigned long long>(only_rep));
     std::map<std::uint32_t, std::uint64_t> shown, bad, total;
-    std::uint64_t mismatches = 0, bytes_ok = 0;
+    std::uint64_t mismatches = 0, bytes_ok = 0, near_calls = 0;
+    std::map<std::uint32_t, std::uint64_t> near_bad;
     for (std::size_t i = 0; i < want.size() && i < got.size(); ++i) {
         const Call &a = want[i], &b = got[i];
         ++total[a.pc];
@@ -335,6 +434,40 @@ int cmd_replay(const Cap &cap, bool native) {
         while (diff < n && a.out[diff] == b.out[diff]) ++diff;
         if (diff == n && a.out.size() == b.out.size() && a.pc == b.pc) {
             bytes_ok += n;
+            continue;
+        }
+        // Float rounding of the device's ARM code against this PC: every 32 bit word within 2 units (or 0.25%% as a float) of the recorded one, same size
+        bool near_ok = a.out.size() == b.out.size() && a.pc == b.pc;
+        std::uint64_t words_off = 0;
+        for (std::size_t k = 0; near_ok && k + 4 <= a.out.size(); k += 4) {
+            std::uint32_t x, y;
+            std::memcpy(&x, a.out.data() + k, 4);
+            std::memcpy(&y, b.out.data() + k, 4);
+            if (x != y) {
+                ++words_off;
+                float fx, fy;
+                std::memcpy(&fx, &x, 4);
+                std::memcpy(&fy, &y, 4);
+                const bool close_float = (x >> 23) != 0 && (x >> 23) < 0xFF && (y >> 23) != 0 && (y >> 23) < 0xFF && std::fabs(fx - fy) <= 2.5e-3f * std::fabs(fx);
+                if ((x > y ? x - y : y - x) > 2 && !close_float) near_ok = false;
+            }
+        }
+        if (std::getenv("CAPREPLAY_WORDS") && !near_ok && a.out.size() == b.out.size() && a.pc == b.pc) {
+            std::uint64_t off = 0;
+            std::uint32_t maxd = 0, first_big = 0xFFFFFFFFu;
+            for (std::size_t k = 0; k + 4 <= a.out.size(); k += 4) {
+                std::uint32_t x, y;
+                std::memcpy(&x, a.out.data() + k, 4);
+                std::memcpy(&y, b.out.data() + k, 4);
+                if (x != y) { ++off; const std::uint32_t d = x > y ? x - y : y - x; if (d > maxd) maxd = d; if (d > 2 && first_big == 0xFFFFFFFFu) first_big = static_cast<std::uint32_t>(k); }
+            }
+            std::printf("  call %llu pc %04X: %llu of %llu words differ, max diff %u, first big at byte %u (qword %u word %u) recorded %08X replayed %08X\n", static_cast<unsigned long long>(i), a.pc,
+                        static_cast<unsigned long long>(off), static_cast<unsigned long long>(a.out.size() / 4), maxd, first_big, first_big / 16, (first_big % 16) / 4,
+                        *reinterpret_cast<const std::uint32_t *>(a.out.data() + first_big), *reinterpret_cast<const std::uint32_t *>(b.out.data() + first_big));
+        }
+        if (near_ok && diff < n) {
+            ++near_calls;
+            ++near_bad[a.pc];
             continue;
         }
         ++mismatches;
@@ -347,12 +480,14 @@ int cmd_replay(const Cap &cap, bool native) {
         dump_qword("recorded", a.out.data() + q, a.out.size() > q ? a.out.size() - q : 0);
         dump_qword("replayed", b.out.data() + q, b.out.size() > q ? b.out.size() - q : 0);
     }
-    if (want.size() != got.size()) std::printf("program count differs (%llu recorded, %llu replayed)\n", static_cast<unsigned long long>(want.size()), static_cast<unsigned long long>(got.size()));
     std::printf("per program: ");
     for (const auto &[pc, n] : total) std::printf("%04X %llu/%llu bad  ", pc, static_cast<unsigned long long>(bad[pc]), static_cast<unsigned long long>(n));
-    std::printf("\ntotals: %llu calls, %llu mismatching, %llu PATH1 bytes identical\n", static_cast<unsigned long long>(want.size()), static_cast<unsigned long long>(mismatches),
-                static_cast<unsigned long long>(bytes_ok));
-    return mismatches || want.size() != got.size() ? 1 : 0;
+    std::printf("\nfloat-rounding only (every word within 2 units or 0.25%% as a float, same layout): ");
+    for (const auto &[pc, n] : near_bad) std::printf("%04X %llu  ", pc, static_cast<unsigned long long>(n));
+    std::printf("\ntotals: %llu calls paired, %llu exact, %llu differ only by float rounding, %llu really mismatching (%.2f%% of paired calls match), %llu PATH1 bytes identical\n",
+                static_cast<unsigned long long>(want.size()), static_cast<unsigned long long>(want.size() - mismatches - near_calls), static_cast<unsigned long long>(near_calls),
+                static_cast<unsigned long long>(mismatches), want.empty() ? 0.0 : 100.0 * static_cast<double>(want.size() - mismatches) / static_cast<double>(want.size()), static_cast<unsigned long long>(bytes_ok));
+    return mismatches ? 1 : 0;
 }
 
 bool write_file(const std::string &path, const void *p, std::size_t n) {
@@ -479,6 +614,202 @@ int cmd_synth(const std::string &dir) {
     return fc::on() ? 1 : 0;
 }
 
+// ---- modelcheck ----
+// The CPU model of the 27A8 draw stage (render/model.cpp, PS2_RENDER_SHADOW and PS2_RENDER_GPU_XFORM) against the kicks of every 27A8 call of a replay
+// (hand-written programs on): the same function the Vita calls on every 16th call, here on all of them, with its `[render-shadow]` / `[render-gpuxf]` lines.
+int cmd_modelcheck(const Cap &cap) {
+    setenv("PS2_GS", "none", 1);
+    setenv("PS2_RENDER_SHADOW", "1", 1);
+    setenv("PS2_RENDER_GPU_XFORM", "1", 1);
+    setenv("PS2_RENDER_GPUXF_MAX", "100000", 1);
+    g_inputs.clear();
+    g_input_regs.clear();
+    g_only_pc = 0x27A8;
+    Bytes out;
+    if (!replay(cap, true, true, out)) return 2;
+    Cap mine;
+    parse_mem(out, mine);
+    std::fprintf(stderr, "[modelcheck] the 1-in-16 sample the VU1 hook took during the replay (discarded):\n");
+    ps2::render::report();  // the counters start from zero for the full pass below
+    std::fprintf(stderr, "[modelcheck] all calls:\n");
+    // per call: the path-1 kicks between its VuStart and VuEnd, separately
+    std::vector<std::vector<std::vector<std::uint8_t>>> kicks;
+    std::vector<std::uint32_t> tops;
+    bool open = false, want = false;
+    for (const Rec &r : mine.recs) {
+        if (r.type == fc::kVuStart) {
+            const auto b = get<fc::VuStartBody>(r);
+            open = true, want = b.pc == 0x27A8;
+            if (want) kicks.emplace_back(), tops.push_back(b.top);
+        } else if (r.type == fc::kVuEnd) {
+            open = false;
+        } else if (r.type == fc::kGif && open && want) {
+            const auto g = get<fc::GifBody>(r);
+            if (g.path == 1) kicks.back().emplace_back(r.body + sizeof g, r.body + sizeof g + static_cast<std::size_t>(g.qwc) * 16);
+        }
+    }
+    std::printf("modelcheck: %llu calls of program 27A8 (inputs collected %llu)\n", static_cast<unsigned long long>(kicks.size()), static_cast<unsigned long long>(g_inputs.size()));
+    for (std::size_t i = 0; i < kicks.size() && i < g_inputs.size(); ++i) {
+        const auto *regs = reinterpret_cast<const ps2::Vu0Regs *>(g_input_regs[i].data());
+        ps2::render::model_shadow(g_inputs[i].data(), tops[i], kicks[i], reinterpret_cast<const std::uint8_t *>(&regs->vf[0]));
+    }
+    ps2::render::report();
+    return 0;
+}
+
+// ---- nativecheck ----
+// For every path-1 packet of the recording: cut it into tags like render::split_packet, run the native conversion (render::decode_tag +
+// plan_runs) on every geometry tag, feed the same tag to the real GS code (gif::render -> gs vertex kick, PS2_GS=cpu) and compare the
+// triangle list the GS would draw with the one the native runs expand to. Offline, needs no VU replay.
+const char *tag_shape(std::uint64_t d0, std::uint64_t d1, char *buf, std::size_t n) {
+    std::snprintf(buf, n, "flg %u nreg %u PRE %u PRIM %03X regs %03X", static_cast<unsigned>((d0 >> 58) & 3u), static_cast<unsigned>((d0 >> 60) & 15u), static_cast<unsigned>((d0 >> 46) & 1u),
+                  static_cast<unsigned>((d0 >> 47) & 0x7FFu), static_cast<unsigned>(d1 & 0xFFFu));
+    return buf;
+}
+
+bool same_vertex(const ps2::gs::Vertex &a, const ps2::gs::Vertex &b, bool xyzf) {
+    return a.x == b.x && a.y == b.y && a.z == b.z && (!xyzf || a.f == b.f) && a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a && std::memcmp(&a.s, &b.s, 4) == 0 && std::memcmp(&a.t, &b.t, 4) == 0 &&
+           std::memcmp(&a.q, &b.q, 4) == 0;
+}
+
+int cmd_nativecheck(const Cap &cap) {
+    setenv("PS2_GS", "cpu", 1);
+    register_generated_vu();
+    ps2::init_graphics();
+    for (const Rec &r : cap.recs)
+        if (r.type == fc::kMeta) ps2::g_options.pal = get<fc::Meta>(r).pal != 0;
+    for (const Rec &r : cap.recs)
+        if (r.type == fc::kSnapState) {
+            const Rec *meta = nullptr;
+            for (const Rec &m : cap.recs) if (m.type == fc::kMeta) meta = &m;
+            if (meta) {
+                const auto m = get<fc::Meta>(*meta);
+                try { ps2::restore_capture_state(r.body, r.size, m.state_version, m.vu_thread != 0); } catch (const std::exception &e) { std::fprintf(stderr, "snapshot: %s\n", e.what()); }
+            }
+        }
+    std::uint64_t packets = 0, tags = 0, geom = 0, converted = 0, plain = 0, with_adc = 0, mism = 0, tris_ref = 0, tris_nat = 0, ref_nontri = 0, verts_geom = 0, verts_conv = 0;
+    std::map<std::string, std::uint64_t> reasons, shapes_not;
+    std::uint64_t shown = 0;
+    static ps2::gs::Vertex verts[700], planned[3 * 700];
+    static std::uint8_t adc[700];
+    static ps2::render::Run runs[700];
+    static std::uint8_t piece[16 * (1 + 3 * 700) + 16];
+    for (const Rec &r : cap.recs) {
+        if (r.type != fc::kGif) continue;
+        const auto g = get<fc::GifBody>(r);
+        const std::uint8_t *data = r.body + sizeof g;
+        if (std::getenv("CAPREPLAY_PROGRESS")) std::fprintf(stderr, "gif seq %llu path %u qwc %u\n", static_cast<unsigned long long>(r.seq), g.path, g.qwc);
+        if (g.path != 1) continue;  // path 2/3 (texture uploads, the 2D layer) change nothing the path-1 vertex kick depends on, and uploads are slow to replay
+        ++packets;
+        for (std::uint32_t q = 0; q < g.qwc;) {
+            std::uint64_t d0, d1;
+            std::memcpy(&d0, data + 16 * static_cast<std::size_t>(q), 8);
+            std::memcpy(&d1, data + 16 * static_cast<std::size_t>(q) + 8, 8);
+            const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu), flg = static_cast<std::uint32_t>(d0 >> 58) & 3u;
+            std::uint32_t nreg = static_cast<std::uint32_t>(d0 >> 60) & 0xFu;
+            if (!nreg) nreg = 16;
+            const std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            if (flg == 3 || q + 1 + body > g.qwc || 1 + body > 1 + 3 * 700 + 8) break;
+            const std::uint32_t len = 1 + body;
+            ++tags;
+            // is it geometry: a register list with a vertex register (XYZF2 4... ids 0x4 XYZ2 0x5 XYZF? see GS: 0x4 XYZF2, 0x5 XYZ2, 0xC XYZF3, 0xD XYZ3)
+            bool geometry = false;
+            if (flg != 2)
+                for (std::uint32_t k = 0; k < nreg && k < 16; ++k) {
+                    const std::uint32_t id = static_cast<std::uint32_t>(d1 >> (4 * k)) & 0xFu;
+                    if (id == 4 || id == 5 || id == 0xC || id == 0xD) geometry = true;
+                }
+            else
+                geometry = true;
+            std::memcpy(piece, data + 16 * static_cast<std::size_t>(q), 16 * static_cast<std::size_t>(len));
+            d0 |= 1ull << 15;
+            std::memcpy(piece, &d0, 8);
+            g_ref.clear();
+            g_ref_on = true;
+            ps2::gif::render(1, piece, len);
+            g_ref_on = false;
+            if (geometry) {
+                ++geom;
+                std::uint32_t n = 0;
+                std::uint64_t prim = 0;
+                bool xyzf = false;
+                char buf[96];
+                const int why = ps2::render::decode_tag(piece, len, verts, adc, &n, &prim, &xyzf);
+                if (why && std::getenv("CAPREPLAY_REFSHAPE")) {
+                    std::string k = "ref draws:";
+                    for (const RefDraw &d : g_ref) k += " " + std::to_string(d.needed) + "/p" + std::to_string(d.prim_type);
+                    if (k.size() > 60) k.resize(60);
+                    std::printf("refshape %s\n", k.c_str());
+                }
+                if (why) {
+                    ++reasons[ps2::render::why_name(why)];
+                    ++shapes_not[(flg == 1 && std::getenv("CAPREPLAY_FULLREGS") ? (std::snprintf(buf, sizeof buf, "regs %016llX ", static_cast<unsigned long long>(d1)), std::string(buf)) : std::string()) + std::string(ps2::render::why_name(why)) + " | " + tag_shape(d0, d1, buf, sizeof buf) + " qwc " + std::to_string(len)];
+                    verts_geom += n ? n : nloop;
+                } else {
+                    verts_geom += n;
+                    const std::uint32_t type = static_cast<std::uint32_t>(prim) & 7u;
+                    bool any = false;
+                    for (std::uint32_t i = 0; i < n; ++i) any |= adc[i] != 0;
+                    std::uint32_t nv = 0;
+                    const std::uint32_t nr = ps2::render::plan_runs(type, verts, adc, n, planned, runs, &nv);
+                    if (type == 5 && !any) {
+                        ++reasons["fan without ADC (left to the GIF path)"];
+                        q += len;
+                        continue;
+                    }
+                    ++converted, verts_conv += n;
+                    with_adc += any, plain += !any;
+                    std::vector<std::array<ps2::gs::Vertex, 3>> nat;
+                    if (!any) {  // old path: whole tag as one strip / list
+                        if (type == 3) for (std::uint32_t i = 0; i + 3 <= n; i += 3) nat.push_back({verts[i], verts[i + 1], verts[i + 2]});
+                        else for (std::uint32_t i = 2; i < n; ++i) nat.push_back({verts[i - 2], verts[i - 1], verts[i]});
+                    } else {
+                        for (std::uint32_t k = 0; k < nr; ++k) {
+                            const auto &run = runs[k];
+                            if (run.type == 3) for (std::uint32_t i = 0; i + 3 <= run.count; i += 3) nat.push_back({planned[run.first + i], planned[run.first + i + 1], planned[run.first + i + 2]});
+                            else for (std::uint32_t i = 2; i < run.count; ++i) nat.push_back({planned[run.first + i - 2], planned[run.first + i - 1], planned[run.first + i]});
+                        }
+                    }
+                    std::vector<std::array<ps2::gs::Vertex, 3>> ref;
+                    for (const RefDraw &d : g_ref) {
+                        if (d.needed == 3) ref.push_back({d.v[0], d.v[1], d.v[2]});
+                        else ++ref_nontri;
+                    }
+                    tris_ref += ref.size(), tris_nat += nat.size();
+                    bool ok = ref.size() == nat.size();
+                    for (std::size_t i = 0; ok && i < ref.size(); ++i)
+                        for (int k = 0; k < 3; ++k) ok = ok && same_vertex(ref[i][static_cast<std::size_t>(k)], nat[i][static_cast<std::size_t>(k)], xyzf);
+                    if (!ok) {
+                        ++mism;
+                        if (shown++ < 5) std::printf("MISMATCH tag %llu (record seq %llu, frame %u, PRIM %03llX, %u vertices, ADC %d): GS drew %llu triangles, native %llu\n", static_cast<unsigned long long>(tags),
+                                                     static_cast<unsigned long long>(r.seq), r.frame, static_cast<unsigned long long>(prim), n, any ? 1 : 0, static_cast<unsigned long long>(ref.size()),
+                                                     static_cast<unsigned long long>(nat.size()));
+                    }
+                }
+            } else {
+                ++plain;  // state tag: not part of the geometry counts
+                --plain;
+            }
+            q += len;
+        }
+    }
+    std::printf("nativecheck: %llu path-1 packets, %llu tags, %llu geometry tags (%llu vertices)\n", static_cast<unsigned long long>(packets), static_cast<unsigned long long>(tags), static_cast<unsigned long long>(geom),
+                static_cast<unsigned long long>(verts_geom));
+    std::printf("  converted natively: %llu of %llu geometry tags (%.2f%%; %.2f%% of their vertices); %llu without ADC, %llu with ADC\n", static_cast<unsigned long long>(converted), static_cast<unsigned long long>(geom),
+                geom ? 100.0 * static_cast<double>(converted) / static_cast<double>(geom) : 0.0, verts_geom ? 100.0 * static_cast<double>(verts_conv) / static_cast<double>(verts_geom) : 0.0,
+                static_cast<unsigned long long>(plain), static_cast<unsigned long long>(with_adc));
+    std::printf("  triangles: GS vertex kick %llu, native %llu; tags whose triangle lists differ: %llu; non-triangle GS draws in those tags %llu\n", static_cast<unsigned long long>(tris_ref),
+                static_cast<unsigned long long>(tris_nat), static_cast<unsigned long long>(mism), static_cast<unsigned long long>(ref_nontri));
+    std::printf("  not converted, by reason:\n");
+    for (const auto &[k, n] : reasons) std::printf("    %8llu  %s\n", static_cast<unsigned long long>(n), k.c_str());
+    std::vector<std::pair<std::uint64_t, std::string>> top;
+    for (const auto &[k, n] : shapes_not) top.emplace_back(n, k);
+    std::sort(top.rbegin(), top.rend());
+    std::printf("  most common tag shapes that were not converted:\n");
+    for (std::size_t i = 0; i < top.size() && i < 12; ++i) std::printf("    %8llu  %s\n", static_cast<unsigned long long>(top[i].first), top[i].second.c_str());
+    return mism ? 1 : 0;
+}
+
 int usage() {
     std::fprintf(stderr, "usage: capreplay info|replay|native cap.bin\n       capreplay dump cap.bin --program <hex> --out dir [--native]\n       capreplay render cap.bin out.ppm|out.tga\n       capreplay synth out_dir\n");
     return 2;
@@ -495,6 +826,8 @@ int main(int argc, char **argv) {
     if (cmd == "info") return cmd_info(cap);
     if (cmd == "replay") return cmd_replay(cap, false);
     if (cmd == "native") return cmd_replay(cap, true);
+    if (cmd == "modelcheck") return cmd_modelcheck(cap);
+    if (cmd == "nativecheck") return cmd_nativecheck(cap);
     if (cmd == "dump") {
         std::uint32_t pc = ~0u;
         std::string dir;

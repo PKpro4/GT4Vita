@@ -1,5 +1,8 @@
 #include "render.hpp"
 
+#include "ps2/fpu.hpp"
+#include "ps2/vu_ops.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -112,27 +115,53 @@ std::uint64_t fnv(std::uint64_t h, const void *d, std::size_t n) {
     return h;
 }
 
-// transform one vertex exactly like the shadow model
-void gx_xf(const float *pos, const Q4 &M0, const Q4 &M1, const Q4 &M2, const Q4 &M3, const Q4 &S, const Q4 &O, const Q4 &C, float st_s, float st_t, std::int32_t xyzf[4], float ost[3]) {
-    Q4 c;
+// The draw stage arithmetic of 27A8 with the operations in the order the program uses them (vu1_natives.cpp 27A8: MULAx/MADDAy/MADDAz/MADDw with the translation LAST,
+// MINI against the clamp vector, DIV, MUL by Q, then viewport scale and offset on top of O) and the VU float semantics (denormals flushed, NaN/Inf clamped, fp::div
+// truncated to 23 bits). A different order of the matrix rows or a plain 1.0f / w differs in the low bits, which z (S.z = -8388095.5 against O.z = 8388096.5) turns into
+// hundreds of units. `adc_vertex`: the first two vertices of a strip add I (3072.0) to the fog lane, which sets the GS "no kick" bit.
+std::uint32_t bits(float f) { std::uint32_t u; std::memcpy(&u, &f, 4); return u; }
+float unbits(std::uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+
+struct XfOut {
+    std::uint32_t nd[4];     // after the divide: min(clip, C) * Q
+    std::int32_t xyzf[4];    // FTOI4 of the viewport result
+    float st[3];             // s*Q, t*Q, Q
+};
+struct Mat;
+void xf_core(const Mat &m, const float *pos, float s, float t, bool adc_vertex, XfOut &o);
+struct Mat {
+    Q4 M0, M1, M2, M3, S, O, C;
+};
+void xf_core(const Mat &mt, const float *pos, float s, float t, bool adc_vertex, XfOut &o) {
+    using namespace ps2::vuops;
+    constexpr std::uint32_t kOne = 0x3F800000u, kI = 0x45400000u;
+    const Q4 *row[4] = {&mt.M0, &mt.M1, &mt.M2, &mt.M3};
+    std::uint32_t c[4];
     for (int l = 0; l < 4; ++l) {
-        float a = M3.v[l];
-        a = a + pos[0] * M0.v[l];
-        a = a + pos[1] * M1.v[l];
-        a = a + pos[2] * M2.v[l];
-        c.v[l] = a;
+        std::uint32_t acc = mul(bits(row[0]->v[l]), bits(pos[0]));
+        acc = madd(acc, bits(row[1]->v[l]), bits(pos[1]));
+        acc = madd(acc, bits(row[2]->v[l]), bits(pos[2]));
+        c[l] = madd(acc, bits(row[3]->v[l]), kOne);
     }
-    const float q = 1.0f / c.v[3];
+    const std::uint32_t q = ps2::fp::div(kOne, c[3]).value;
     for (int l = 0; l < 4; ++l) {
-        const float cc = c.v[l] < C.v[l] ? c.v[l] : C.v[l];
-        xyzf[l] = ftoi4((cc * q) * S.v[l] + O.v[l]);
+        o.nd[l] = mul(ps2::fp::min(c[l], bits(mt.C.v[l])), q);
+        std::uint32_t base = bits(mt.O.v[l]);
+        if (l == 3 && adc_vertex) base = add(base, kI);
+        const std::uint32_t scr = madd(mul(base, kOne), o.nd[l], bits(mt.S.v[l]));
+        o.xyzf[l] = ftoi4(unbits(scr));
     }
-    ost[0] = st_s * q;
-    ost[1] = st_t * q;
-    ost[2] = q;
+    o.st[0] = unbits(mul(bits(s), q));
+    o.st[1] = unbits(mul(bits(t), q));
+    o.st[2] = unbits(q);
 }
 
-void gx_observe(const std::uint8_t *mem, std::uint32_t top, const std::vector<std::uint8_t> *geo) {
+Mat mat_from_vf(const std::uint8_t *vf) {  // VU1 register numbers of the matrix block (NATIVE_RENDERER_DESIGN.md 1.4): vf28-30 rows, vf31 translation, vf25 S, vf26 O, vf24 clamp
+    auto r = [&](int i) { Q4 q; std::memcpy(q.v, vf + 16 * i, 16); return q; };
+    return Mat{r(28), r(29), r(30), r(31), r(25), r(26), r(24)};
+}
+
+void gx_observe(const std::uint8_t *mem, std::uint32_t top, const std::vector<std::uint8_t> *geo, const std::uint8_t *vf) {
     ++gx.seen;
     if (!geo) { ++gx.fallback; return; }
     std::uint64_t d0;
@@ -154,9 +183,8 @@ void gx_observe(const std::uint8_t *mem, std::uint32_t top, const std::vector<st
     }
     { const std::uint8_t *b = mem + static_cast<std::size_t>((top + 0xC0) & 1023u) * 16; raw.insert(raw.end(), b, b + 16); }
     const std::uint64_t key = fnv(0xCBF29CE484222325ull, raw.data(), raw.size());
-    std::uint8_t matb[7 * 16];
-    for (int i = 0; i < 7; ++i) std::memcpy(matb + 16 * i, mem + static_cast<std::size_t>((top + 0xC1 + i) & 1023u) * 16, 16);
-    const std::uint64_t mh = fnv(0xCBF29CE484222325ull, matb, sizeof matb);
+    const Mat mt = mat_from_vf(vf);
+    const std::uint64_t mh = fnv(0xCBF29CE484222325ull, &mt, sizeof mt);
 
     auto it = g_gx.find(key);
     if (it != g_gx.end() && it->second.raw != raw) { ++gx.fallback; ++gx.mis_cache; ++g_gx_total_mis; it = g_gx.end(); std::fprintf(stderr, "[render-gpuxf] HASH COLLISION key %016llx (kept old entry, fell back)\n", static_cast<unsigned long long>(key)); }
@@ -186,18 +214,17 @@ void gx_observe(const std::uint8_t *mem, std::uint32_t top, const std::vector<st
     g_gx_last_mat_hash = mh;
     if (it == g_gx.end()) return;
     const GxEntry &e = it->second;
-    const Q4 M0 = qw(mem, top + 0xC1), M1 = qw(mem, top + 0xC2), M2 = qw(mem, top + 0xC3), M3 = qw(mem, top + 0xC4);
-    const Q4 S = qw(mem, top + 0xC5), O = qw(mem, top + 0xC6), C = qw(mem, top + 0xC7);
     const std::uint8_t *out = geo->data() + 16;
     bool bad_cache = false, bad_real = false;
     for (std::uint32_t k = 0; k < e.nloop; ++k) {
         const float *o = &e.vbo[9u * k];
-        std::int32_t a[4], b[4];
-        float sa[3], sb[3];
-        gx_xf(o, M0, M1, M2, M3, S, O, C, o[3], o[4], a, sa);                      // from the cached buffer
+        XfOut xa, xb;
+        xf_core(mt, o, o[3], o[4], false, xa);                                     // from the cached buffer
         const Q4 p = qw(mem, top + k), st = qw(mem, top + 0x40 + k);
-        gx_xf(p.v, M0, M1, M2, M3, S, O, C, st.v[0], st.v[1], b, sb);               // direct from live memory
-        if (std::memcmp(a, b, 16) || std::memcmp(sa, sb, 12)) bad_cache = true;
+        xf_core(mt, p.v, st.v[0], st.v[1], false, xb);                             // direct from live memory
+        const std::int32_t *a = xa.xyzf;
+        const float *sa = xa.st;
+        if (std::memcmp(xa.xyzf, xb.xyzf, 16) || std::memcmp(xa.st, xb.st, 12)) bad_cache = true;
         if (std::memcmp(o + 5, mem + static_cast<std::size_t>((top + 0x80 + k) & 1023u) * 16, 16)) bad_cache = true;
         const std::uint8_t *vo = out + 48u * k;
         std::uint32_t w[4];
@@ -243,7 +270,7 @@ void gx_report() {
 
 bool shadow_on() { return on() || gx_on(); }
 
-void model_shadow(const std::uint8_t *mem, std::uint32_t top, const std::vector<std::vector<std::uint8_t>> &kicks) {
+void model_shadow(const std::uint8_t *mem, std::uint32_t top, const std::vector<std::vector<std::uint8_t>> &kicks, const std::uint8_t *vf) {
     if (!on()) {  // only the GPU-xform self-check wants this call
         if (gx_on()) {
             const std::vector<std::uint8_t> *geo = nullptr;
@@ -253,7 +280,7 @@ void model_shadow(const std::uint8_t *mem, std::uint32_t top, const std::vector<
                     std::memcpy(&d0, k.data(), 8);
                     if (((d0 >> 58) & 3u) == 0 && ((d0 >> 60) & 0xFu) == 3) geo = &k;
                 }
-            gx_observe(mem, top, geo);
+            gx_observe(mem, top, geo, vf);
         }
         return;
     }
@@ -266,7 +293,7 @@ void model_shadow(const std::uint8_t *mem, std::uint32_t top, const std::vector<
             std::memcpy(&d0, k.data(), 8);
             if (((d0 >> 58) & 3u) == 0 && ((d0 >> 60) & 0xFu) == 3) geo = &k;
         }
-    if (gx_on()) gx_observe(mem, top, geo);
+    if (gx_on()) gx_observe(mem, top, geo, vf);
     if (!geo) { ++g.no_kick; return; }
     std::uint64_t d0;
     std::memcpy(&d0, geo->data(), 8);
@@ -278,38 +305,30 @@ void model_shadow(const std::uint8_t *mem, std::uint32_t top, const std::vector<
     std::uint32_t total = 0;
     for (std::uint32_t s = 0; s < nstrips; ++s) total += qw_w(mem, top + 0x41 + s, 3) / 3 + 2;
     if (total != nloop || nloop > 200 || (geo->size() / 16) != 1u + 3u * nloop) { ++g.count_differs; return; }  // clipped (extra vertices) or other shape
-    const Q4 M0 = qw(mem, top + 0xC1), M1 = qw(mem, top + 0xC2), M2 = qw(mem, top + 0xC3), M3 = qw(mem, top + 0xC4);
-    const Q4 S = qw(mem, top + 0xC5), O = qw(mem, top + 0xC6), C = qw(mem, top + 0xC7);
+    const Mat mt = mat_from_vf(vf);
     std::uint32_t k = 0;
     const std::uint8_t *out = geo->data() + 16;
-    std::vector<Q4> scr(nloop);
+    std::vector<Q4> scr(nloop), nd(nloop);
     std::vector<std::uint8_t> adc(nloop);
     std::uint32_t at = 0;
     for (std::uint32_t s = 0; s < nstrips; ++s) {
         const std::uint32_t len = qw_w(mem, top + 0x41 + s, 3) / 3 + 2;
         for (std::uint32_t v = 0; v < len; ++v, ++k, ++at) {
             const Q4 p = qw(mem, top + k), st = qw(mem, top + 0x40 + k), col = qw(mem, top + 0x80 + k);
-            Q4 c;
-            for (int l = 0; l < 4; ++l) {
-                float a = M3.v[l];
-                a = a + p.v[0] * M0.v[l];
-                a = a + p.v[1] * M1.v[l];
-                a = a + p.v[2] * M2.v[l];
-                c.v[l] = a;
-            }
-            const float q = 1.0f / c.v[3];
+            XfOut xo;
+            xf_core(mt, p.v, st.v[0], st.v[1], v < 2, xo);
             Q4 r;
-            for (int l = 0; l < 4; ++l) {
-                const float cc = c.v[l] < C.v[l] ? c.v[l] : C.v[l];
-                r.v[l] = (cc * q) * S.v[l] + O.v[l];
-            }
+            for (int l = 0; l < 4; ++l) r.v[l] = static_cast<float>(xo.xyzf[l]) / 16.0f;  // viewport coordinates (for the cull model)
+            Q4 ndq;
+            for (int l = 0; l < 4; ++l) ndq.v[l] = unbits(xo.nd[l]);
+            nd[at] = ndq;
             scr[at] = r;
             adc[at] = v < 2;
             // compare with the kicked vertex `at`: ST (s*q, t*q, q), RGBAQ, XYZF
             const std::uint8_t *vo = out + 48u * at;
             float ost[3];
             std::memcpy(ost, vo, 12);
-            const float mst[3] = {st.v[0] * q, st.v[1] * q, q};
+            const float mst[3] = {xo.st[0], xo.st[1], xo.st[2]};
             bool exact = true, close = true;
             for (int l = 0; l < 3; ++l) {
                 if (std::memcmp(&ost[l], &mst[l], 4) != 0) exact = false;
@@ -320,10 +339,8 @@ void model_shadow(const std::uint8_t *mem, std::uint32_t top, const std::vector<
             if (std::memcmp(vo + 16, col.v, 16) != 0) ++g.rgba_bad;
             std::uint32_t w[4];
             std::memcpy(w, vo + 32, 16);
-            const std::int32_t m[3] = {ftoi4(r.v[0]), ftoi4(r.v[1]), ftoi4(r.v[2])};
-            for (int l = 0; l < 3; ++l) bucket(l, static_cast<long long>(static_cast<std::int32_t>(w[l])) - m[l]);
-            const std::int32_t mf = ftoi4(r.v[3]);
-            bucket(3, static_cast<long long>(w[3] & 0x7FFFu) - (mf & 0x7FFF));
+            for (int l = 0; l < 3; ++l) bucket(l, static_cast<long long>(static_cast<std::int32_t>(w[l])) - xo.xyzf[l]);
+            bucket(3, static_cast<long long>(w[3] & 0xFFFu) - (xo.xyzf[3] & 0xFFF));  // the fog byte (bits 4..11); bit 15 is ADC, bits 12..14 and up are the I additions
             ++g.verts;
             if (v < 2 && !((w[3] >> 15) & 1u)) ++g.adc_first_bad;  // the first two vertices of a strip must carry ADC
         }
@@ -334,7 +351,7 @@ void model_shadow(const std::uint8_t *mem, std::uint32_t top, const std::vector<
         const std::uint32_t len = qw_w(mem, top + 0x41 + s, 3) / 3 + 2;
         for (std::uint32_t v = 2; v < len; ++v) {
             const std::uint32_t i = at + v;
-            const Q4 &a = scr[i - 2], &b = scr[i - 1], &c = scr[i];
+            const Q4 &a = nd[i - 2], &b = nd[i - 1], &c = nd[i];
             const float cross = (b.v[0] - a.v[0]) * (c.v[1] - a.v[1]) - (b.v[1] - a.v[1]) * (c.v[0] - a.v[0]);
             const float area = (v & 1u) ? -cross : cross;  // strip winding alternates
             std::uint32_t w3;

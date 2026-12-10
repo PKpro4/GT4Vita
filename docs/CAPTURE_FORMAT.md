@@ -56,10 +56,12 @@ Build: `native/tools/capreplay/build.sh` (needs `ninja` done in `engine/build/i3
 translated programs, hand-written natives, GIF and GS code are the ones the game uses).
 - `capreplay info cap.bin` record summary, per frame counts, VU1 programs (calls, modes, bytes in/out), GIF tag/PRIM counts.
 - `capreplay replay cap.bin` loads SnapState, feeds Vif1Data/Vif1Write/GsPriv and PATH3 packets, regenerates PATH1/PATH2 and compares the PATH1 bytes of every VU1 call
-  with the recording (first mismatch per program: byte offset and the qwords). Hand-written programs are off. Exit code 1 on a mismatch.
+  with the recording (first mismatch per program: byte offset and the qwords). Hand-written programs are off. Exit code 1 on a mismatch. The two program sequences are aligned first (VU thread backlog), calls that differ only by float rounding are counted separately; use `PS2_GS=none`.
 - `capreplay native cap.bin` the same with the hand-written programs on.
 - `capreplay dump cap.bin --program <hex pc> --out dir [--native]` per call: `_in.vumem` (VU1 data memory at the program start), `_in.regs`
   (Vu0Regs), `_out.gif` (replayed PATH1), `_recorded.gif` (device), `.txt`.
 - `capreplay render cap.bin out.ppm|out.tga` replays all, then writes the GS display picture (CPU rasteriser, `PS2_GS=cpu`).
+- `capreplay nativecheck cap.bin` native chunk conversion (render::decode_tag/plan_runs, ADC runs) against the GS vertex kick, per path-1 tag (needs the `--wrap` link in build.sh).
+- `capreplay modelcheck cap.bin` the 27A8 CPU model (render-shadow / gpuxf) on every 27A8 call of a replay.
 - `capreplay synth dir` writes a small synthetic capture through the real capture code (no game data); used to test the tool.
 Limits: the replay is single threaded, so a capture taken with the VU1 thread is replayed as if it had none (VIF1 state is adopted from the VU1 thread's side). The render replay is the CPU rasteriser, not the GL path the Vita uses.
