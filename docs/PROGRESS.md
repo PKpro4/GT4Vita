@@ -254,3 +254,5 @@ New `engine/host/stability.cpp/.hpp` (Vita build, started from `host/vita.cpp` a
 - **Caches:** the texture cache already had entry/texel caps and eviction; it now logs `[hw] texture cache capped` (first 5, then every 100th).
   No abort()/terminate paths in gs/vu/vif/disc; the only throws are savestate checks.
 - Not done: no thread-priority or memory-pressure (free MB) eviction; unverified on a device.
+
+Worker R link fix: vu::memo_report_impl was declared inside an anonymous namespace but defined outside it (Vita link error); fixed. Vita (GT4Vita.vpk) and Linux (ps2run) both link. GPU transform: blocked as written in RENDERER_REWRITE.md; PS2_RENDER_SHADOW gives the data to unblock it.
