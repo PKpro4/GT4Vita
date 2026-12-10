@@ -15,6 +15,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
+#include <ctime>
+#include <dlfcn.h>
+#include <sys/time.h>
+#include <ucontext.h>
 #include <map>
 #include <string>
 #include <vector>
@@ -294,6 +299,31 @@ void walk(u32 path, const std::uint8_t *d, u32 qwc, RecAcc &acc, std::vector<std
 }
 
 struct Sum { u64 v = 0; };
+// GSA_PROF=1: SIGPROF sampler (self time by program counter, resolved with dladdr/nm afterwards; perf is not installed here).
+std::vector<std::uintptr_t> g_pcs;
+void prof_handler(int, siginfo_t *, void *uc) {
+    if (g_pcs.size() < g_pcs.capacity()) g_pcs.push_back(static_cast<std::uintptr_t>(static_cast<ucontext_t *>(uc)->uc_mcontext.gregs[REG_EIP]));
+}
+void prof_start() {
+    g_pcs.reserve(4000000);
+    struct sigaction sa{};
+    sa.sa_sigaction = prof_handler, sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &sa, nullptr);
+    itimerval it{{0, 1000}, {0, 1000}};
+    setitimer(ITIMER_PROF, &it, nullptr);
+}
+void prof_dump(const char *path) {
+    itimerval it{};
+    setitimer(ITIMER_PROF, &it, nullptr);
+    std::FILE *f = std::fopen(path, "w");
+    if (!f) return;
+    for (std::uintptr_t pc : g_pcs) {
+        Dl_info di;
+        if (dladdr(reinterpret_cast<void *>(pc), &di) && di.dli_fname) std::fprintf(f, "%s %lx %s\n", di.dli_fname, static_cast<unsigned long>(pc - reinterpret_cast<std::uintptr_t>(di.dli_fbase)), di.dli_sname ? di.dli_sname : "-");
+        else std::fprintf(f, "? %lx -\n", static_cast<unsigned long>(pc));
+    }
+    std::fclose(f);
+}
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -315,6 +345,53 @@ int main(int argc, char **argv) {
         u64 p[19];
         std::memcpy(p, priv->body, sizeof p);
         std::printf("snapshot priv: PMODE %016llX DISPFB1 %016llX DISPLAY1 %016llX DISPFB2 %016llX DISPLAY2 %016llX\n", (unsigned long long)p[0], (unsigned long long)p[7], (unsigned long long)p[8], (unsigned long long)p[9], (unsigned long long)p[10]);
+    }
+    if (const char *bn = std::getenv("GSA_BENCH")) {
+        // Benchmark: replay the captured frames N times (snapshot restored each loop) through the real renderer (use PS2_GS=hw), role-1 PATH3 only.
+        // Prints thread CPU time per loop and per frame, and the oracle hashes (GS memory + displayed picture) after every loop.
+        const int loops = std::max(1, std::atoi(bn));
+        u32 nframes = 0;
+        for (const Rec &r : g_recs) nframes = std::max(nframes, r.frame + 1);  // frames 0..N-1 (the last one is cut off)
+        const bool norestore = std::getenv("GSA_NORESTORE") != nullptr;  // warm caches: replay again on the end state of the previous loop
+        std::vector<double> times;
+        const bool vt = m.vu_thread != 0;
+        auto cpu_ms = [] { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; };
+        auto hash_all = [](u64 &hm, u64 &hp) {
+            hm = hp = 1469598103934665603ull;
+            const std::uint8_t *mm = ps2::gs::memory();
+            for (u32 k = 0; k < ps2::gs::kMemorySize; ++k) hm = (hm ^ mm[k]) * 1099511628211ull;
+            std::vector<std::uint32_t> rgba;
+            u32 w = 0, hh = 0;
+            if (ps2::gs::display(rgba, w, hh)) for (std::uint32_t v : rgba) hp = (hp ^ v) * 1099511628211ull;
+        };
+        double best = 1e30, total = 0;
+        const bool prof = std::getenv("GSA_PROF") != nullptr;
+        for (int it = 0; it < loops; ++it) {
+            ps2::restore_capture_state(state->body, state->size, m.state_version, vt);
+            if (prof && it == 1) prof_start();
+            const double t0 = cpu_ms();
+            for (const Rec &r : g_recs) {
+                if (r.type == fc::kGsPriv) { const auto w = get<fc::GsPrivBody>(r); ps2::gs::write_privileged(w.address, w.value); continue; }
+                if (r.type != fc::kGif) continue;
+                const auto g = get<fc::GifBody>(r);
+                if (g.path < 1 || g.path > 3 || (g.path == 3 && vt && r.role == 0)) continue;
+                ps2::gif::render(g.path, r.body + sizeof g, g.qwc);
+            }
+            ps2::gs::flush_and_wait();
+            const double dt = cpu_ms() - t0;
+            u64 hm, hp;
+            hash_all(hm, hp);
+            if (it > 0) { best = std::min(best, dt); total += dt; times.push_back(dt); }
+            std::printf("loop %2d: %.2f ms CPU (%.2f ms/frame over %u frames) mem %016llX pic %016llX\n", it, dt, dt / std::max(1u, nframes), nframes, (unsigned long long)hm, (unsigned long long)hp);
+        }
+        if (std::getenv("GSA_STATS")) ps2::gs::stats();
+        if (prof) prof_dump(std::getenv("GSA_PROF"));
+        if (loops > 1) {
+            std::sort(times.begin(), times.end());
+            const double med = times[times.size() / 2], nf = std::max(1u, nframes);
+            std::printf("BENCH loops 1..%d (%u frames/loop%s): min %.2f ms/frame, median %.2f ms/frame, avg %.2f ms/frame\n", loops - 1, nframes, norestore ? ", warm" : "", best / nf, med / nf, total / (loops - 1) / nf);
+        }
+        return 0;
     }
     // where each GIF path stood inside a tag when the snapshot was taken
     for (int path = 1; path <= 3; ++path) {

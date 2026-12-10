@@ -112,6 +112,8 @@ struct Transfer {
 std::uint32_t g_off32[32][64], g_offz32[32][64];
 std::uint32_t g_off16[64][64], g_off16s[64][64], g_offz16[64][64], g_offz16s[64][64];
 std::uint32_t g_off8[64][128], g_off4[128][128];
+// 16-bit copies of the tables read_row walks (every offset is < 16384): a quarter of the cache for T4, half for the rest (filled by build_tables).
+std::uint16_t g_o32_16[32][64], g_o16_16[64][64], g_o8_16[64][128], g_o4_16[128][128];
 
 const int kBlock32[4][8] = {{0, 1, 4, 5, 16, 17, 20, 21}, {2, 3, 6, 7, 18, 19, 22, 23}, {8, 9, 12, 13, 24, 25, 28, 29}, {10, 11, 14, 15, 26, 27, 30, 31}};
 const int kBlockZ32[4][8] = {{24, 25, 28, 29, 8, 9, 12, 13}, {26, 27, 30, 31, 10, 11, 14, 15}, {16, 17, 20, 21, 0, 1, 4, 5}, {18, 19, 22, 23, 2, 3, 6, 7}};
@@ -162,6 +164,10 @@ void build_tables() {
             table ^= static_cast<std::uint32_t>(column & 1);
             g_off4[y][x] = static_cast<std::uint32_t>((column * 64 + block * 256 + kColumnWord[table][wy & 1][wx & 7] * 4) * 2) + nibble;
         }
+    for (int y = 0; y < 32; ++y) for (int x = 0; x < 64; ++x) g_o32_16[y][x] = static_cast<std::uint16_t>(g_off32[y][x]);
+    for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) g_o16_16[y][x] = static_cast<std::uint16_t>(g_off16[y][x]);
+    for (int y = 0; y < 64; ++y) for (int x = 0; x < 128; ++x) g_o8_16[y][x] = static_cast<std::uint16_t>(g_off8[y][x]);
+    for (int y = 0; y < 128; ++y) for (int x = 0; x < 128; ++x) g_o4_16[y][x] = static_cast<std::uint16_t>(g_off4[y][x]);
 }
 
 std::uint32_t wrap(std::uint32_t a) { return a & (kMemorySize - 1); }
@@ -1006,21 +1012,38 @@ void for_run(const std::uint32_t (&off)[PH][PW], std::uint32_t bp, std::uint32_t
 
 } // namespace
 
+// for_run over the 16-bit offset tables, for the formats read_row meets most. f(page, o): page points at the page's 8192 bytes in GS memory (no wrap
+// check per pixel; a page that wraps past the end of GS memory is copied through a wrapped temp first), o is the table offset: the same bytes get<>() reads.
+template <std::uint32_t PW, std::uint32_t PH, typename F>
+inline void for_run16(const std::uint16_t (&off)[PH][PW], std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, F f) {
+    const std::uint16_t *line = off[y & (PH - 1)];
+    for (const std::uint32_t end = x + n; x < end;) {
+        const std::uint32_t base = page_address(bp, bw, x, y, PW, PH) & (kMemorySize - 1);
+        const std::uint32_t stop = std::min(end, (x | (PW - 1)) + 1);
+        const std::uint8_t *pg = g_memory + base;
+        std::uint8_t tmp[8192];
+        if (base + 8192u > kMemorySize) {
+            for (std::uint32_t i = 0; i < 8192; ++i) tmp[i] = g_memory[(base + i) & (kMemorySize - 1)];
+            pg = tmp;
+        }
+        for (; x < stop; ++x) f(pg, static_cast<std::uint32_t>(line[x & (PW - 1)]));
+    }
+}
+
 void read_row(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t n, std::uint32_t *out) {
     switch (psm) {
-    case PSMCT32: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o); }); break;
-    case PSMCT24: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o) & 0xFFFFFFu; }); break;
+    case PSMCT32: for_run16(g_o32_16, bp, bw, x, y, n, [&](const std::uint8_t *pg, std::uint32_t o) { std::uint32_t v; std::memcpy(&v, pg + o, 4); *out++ = v; }); break;
+    case PSMCT24: for_run16(g_o32_16, bp, bw, x, y, n, [&](const std::uint8_t *pg, std::uint32_t o) { std::uint32_t v; std::memcpy(&v, pg + o, 4); *out++ = v & 0xFFFFFFu; }); break;
     case PSMZ32: for_run(g_offz32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o); }); break;
     case PSMZ24: for_run(g_offz32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o) & 0xFFFFFFu; }); break;
-    case PSMCT16: for_run(g_off16, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint16_t>(p + o); }); break;
+    case PSMCT16: for_run16(g_o16_16, bp, bw, x, y, n, [&](const std::uint8_t *pg, std::uint32_t o) { std::uint16_t v; std::memcpy(&v, pg + o, 2); *out++ = v; }); break;
     case PSMCT16S: for_run(g_off16s, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint16_t>(p + o); }); break;
     case PSMZ16: for_run(g_offz16, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint16_t>(p + o); }); break;
     case PSMZ16S: for_run(g_offz16s, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint16_t>(p + o); }); break;
-    case PSMT8: for_run(g_off8, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint8_t>(p + o); }); break;
+    case PSMT8: for_run16(g_o8_16, bp, bw, x, y, n, [&](const std::uint8_t *pg, std::uint32_t o) { *out++ = pg[o]; }); break;
     case PSMT4:
-        for_run(g_off4, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) {
-            const std::uint8_t b = get<std::uint8_t>(p + o / 2);
-            *out++ = (o & 1u) ? b >> 4 : b & 15u;
+        for_run16(g_o4_16, bp, bw, x, y, n, [&](const std::uint8_t *pg, std::uint32_t o) {
+            *out++ = (pg[o >> 1] >> ((o & 1u) << 2)) & 15u;
         });
         break;
     case PSMT8H: for_run(g_off32, bp, bw, x, y, n, [&](std::uint32_t p, std::uint32_t o) { *out++ = get<std::uint32_t>(p + o) >> 24; }); break;

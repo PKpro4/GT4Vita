@@ -162,19 +162,20 @@ inline void use_program(GLuint p) {
     g.prog = p;
     glUseProgram(p);
 }
-// ---- Worker P4 (all default off): PS2_P4_VIEWPORT skips glViewport/glScissor that set the value held; PS2_P4_UNIFORMS skips glUniform
+// ---- Worker P4 (default off, except LEAN_DRAW): PS2_P4_VIEWPORT skips glViewport/glScissor that set the value held; PS2_P4_UNIFORMS skips glUniform
 // calls of the draw pass whose value the program already holds; PS2_P4_PROGRAM_MEMO remembers the last program lookup; PS2_P4_LEAN_DRAW
 // stores the "last drawn" text of a target lazily (no snprintf per batch). Counters print in the [gsdbg] P4 line.
-inline bool p4_env(const char *name) {
+inline bool p4_env(const char *name, bool def = false) {
     const char *e = std::getenv(name);
-    const bool b = e && *e && *e != '0';
+    const bool b = e && *e ? *e != '0' : def;
     std::fprintf(stderr, "[hw] %s %s\n", name, b ? "on" : "off");
     return b;
 }
 inline bool p4_viewport() { static const bool v = p4_env("PS2_P4_VIEWPORT"); return v; }
 inline bool p4_uniforms() { static const bool v = p4_env("PS2_P4_UNIFORMS"); return v; }
 inline bool p4_memo() { static const bool v = p4_env("PS2_P4_PROGRAM_MEMO"); return v; }
-inline bool p4_lean() { static const bool v = p4_env("PS2_P4_LEAN_DRAW"); return v; }
+// PS2_P4_LEAN_DRAW is default on (0 = off): it only changes when a stats text is formatted.
+inline bool p4_lean() { static const bool v = p4_env("PS2_P4_LEAN_DRAW", true); return v; }
 struct P4Cnt {
     std::uint64_t vp_in = 0, vp_skipped = 0, uni_in = 0, uni_skipped = 0, memo_hits = 0, memo_lookups = 0, lean_skipped = 0, draws_in_prims = 0;
 } p4c;
