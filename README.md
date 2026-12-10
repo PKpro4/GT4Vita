@@ -55,6 +55,7 @@ Honest outlook: with the current design, 10 fps in races is unlikely; the native
 could get there.
 
 **No game data is included or will be.** You need your own disc image; the port reads it at runtime.
+How to build a VPK from your own disc: [docs/BUILD_YOUR_OWN.md](docs/BUILD_YOUR_OWN.md).
 Never commit the ISO, extracted files, translated/generated game code or dumps.
 
 ## Credits
