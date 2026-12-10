@@ -33,9 +33,9 @@ struct Counters {
 Counters g_c;
 
 // PS2_RENDER_DEBUG=1: why the native path was not taken, and a sampled compare against the oracle shape
-enum Why { kWhyPath, kWhyShort, kWhyRegs, kWhyNoPre, kWhyNloop, kWhyType, kWhyAdc, kWhyBatchOff, kWhyBusy, kWhyCpuDraw, kWhyDrawRefused, kWhyBadSize, kWhyCount };
+enum Why { kWhyPath, kWhyShort, kWhyRegs, kWhyNoPre, kWhyNloop, kWhyType, kWhyAdc, kWhyBatchOff, kWhyBusy, kWhyCpuDraw, kWhyDrawRefused, kWhyBadSize, kWhySplit, kWhyCount };
 const char *const kWhyName[kWhyCount] = {"not path 1", "packet too short", "register list is not ST/RGBAQ/XYZ(F)2", "no PRE in tag", "NLOOP out of range", "primitive is not triangles/strip",
-                                       "ADC vertex", "batch switch off", "half-built primitive in the GS queue", "draw goes to the CPU rasteriser", "hw::draw_strips refused", "bad batch size"};
+                                       "ADC vertex", "batch switch off", "half-built primitive in the GS queue", "draw goes to the CPU rasteriser", "hw::draw_strips refused", "bad batch size", "(info, not a failure) multi-tag packet cut into pieces"};
 std::atomic<std::uint64_t> g_why[kWhyCount];
 std::atomic<std::uint64_t> g_cmp_done{0}, g_cmp_bad{0}, g_cmp_qwords_bad{0}, g_tried{0}, g_ok{0};
 bool debug() {
@@ -43,6 +43,22 @@ bool debug() {
     return on;
 }
 void why(Why w) { if (debug()) g_why[w].fetch_add(1, std::memory_order_relaxed); }
+
+// Debug: what the packets that did not match look like (VU thread only; the report reads it racily, which is fine for a log).
+std::atomic<std::uint64_t> g_path_other[4];
+struct Sig { std::uint32_t key; std::uint64_t n; };
+Sig g_sig[24];
+void note_sig(std::uint64_t d0, std::uint64_t d1, std::uint32_t qwc) {
+    if (!debug()) return;
+    const std::uint32_t key = (static_cast<std::uint32_t>(d0 >> 58) & 3u) << 28 | (static_cast<std::uint32_t>(d0 >> 60) & 0xFu) << 24 | (static_cast<std::uint32_t>(d0 >> 15) & 1u) << 20 |
+                              (static_cast<std::uint32_t>(d0 >> 46) & 1u) << 21 | static_cast<std::uint32_t>(d1 & 0xFFFFu) | (qwc > 255 ? 0xFFu : qwc) << 16;
+    Sig *free_slot = nullptr;
+    for (Sig &g : g_sig) {
+        if (g.n && g.key == key) { ++g.n; return; }
+        if (!g.n && !free_slot) free_slot = &g;
+    }
+    if (free_slot) { free_slot->key = key; free_slot->n = 1; }
+}
 
 // ---- the state shadow (VU thread only): the last value of each A+D register the render thread has been given
 struct Shadow {
@@ -236,10 +252,64 @@ bool native() {
     return on;
 }
 
+// ---- multi-tag packets (what the VU1 programs really kick: state tags and geometry tags in one XGKICK, EOP only on the last).
+// Each tag is a complete unit for the GS, so the packet is cut at tag borders and every piece goes the way a single-tag packet would:
+// state pieces drop identical writes, geometry pieces become batches, anything else is forwarded as it was (the shadow is forgotten).
+// EOP is set on every piece: PATH1 has no arbitration, so it only marks the end of a piece for the GIF walker.
+static bool split_packet(const std::uint8_t *data, std::uint32_t qwc) {
+    struct Seg { std::uint32_t at, len; };
+    Seg seg[64];
+    std::uint32_t n = 0;
+    for (std::uint32_t q = 0; q < qwc;) {
+        if (n == 64) return false;
+        std::uint64_t d0;
+        std::memcpy(&d0, data + 16 * static_cast<std::size_t>(q), 8);
+        const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu), flg = static_cast<std::uint32_t>(d0 >> 58) & 3u;
+        std::uint32_t nreg = static_cast<std::uint32_t>(d0 >> 60) & 0xFu;
+        if (!nreg) nreg = 16;
+        const std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        if (flg == 3 || q + 1 + body > qwc) return false;  // reserved format or a tag that runs past the packet: the GIF walker decides
+        seg[n++] = {q, 1 + body};
+        q += 1 + body;
+    }
+    if (n < 2) return false;
+    static std::uint8_t piece[16 * (1 + 3 * kMaxVertices) + 16];
+    for (std::uint32_t i = 0; i < n; ++i) {
+        if (seg[i].len > 1 + 3 * kMaxVertices) {  // too big for the piece buffer: forward from the original, tag untouched
+            gs::queue::post(gs::queue::kGif, 1, seg[i].len, data + 16 * static_cast<std::size_t>(seg[i].at), seg[i].len * 16);
+            invalidate();
+            continue;
+        }
+        std::memcpy(piece, data + 16 * static_cast<std::size_t>(seg[i].at), 16 * static_cast<std::size_t>(seg[i].len));
+        std::uint64_t d0, d1;
+        std::memcpy(&d0, piece, 8);
+        std::memcpy(&d1, piece + 8, 8);
+        d0 |= 1ull << 15;
+        std::memcpy(piece, &d0, 8);
+        const std::uint32_t nloop = static_cast<std::uint32_t>(d0 & 0x7FFFu), flg = static_cast<std::uint32_t>(d0 >> 58) & 3u, nreg = static_cast<std::uint32_t>(d0 >> 60) & 0xFu;
+        bool done = false;
+        if (flg == 0 && nreg == 1 && (d1 & 0xFu) == 0xEu && nloop >= 1 && nloop <= kMaxStateWrites && !((d0 >> 46) & 1u))
+            done = state_packet(piece, d0);
+        else if (flg == 0 && nreg == 3 && (d1 == 0x512ull || d1 == 0x412ull)) {
+            done = geometry_packet(piece, seg[i].len, d0, d1 == 0x412ull);
+            if (!done) g_c.geom_forwarded.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            note_sig(d0, d1, seg[i].len);
+            why(kWhyRegs);
+            g_c.other_packets.fetch_add(1, std::memory_order_relaxed);
+            invalidate();
+        }
+        if (!done) gs::queue::post(gs::queue::kGif, 1, seg[i].len, piece, seg[i].len * 16);
+    }
+    if (debug()) g_why[kWhySplit].fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 bool vu_packet(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (!native() || gs::queue::role() != gs::queue::Role::Vu) return false;
     if (path != 1 || qwc < 2) {
         why(path != 1 ? kWhyPath : kWhyShort);
+        if (debug() && path >= 0 && path < 4) g_path_other[path].fetch_add(1, std::memory_order_relaxed);
         g_c.other_packets.fetch_add(1, std::memory_order_relaxed);
         invalidate();
         return false;
@@ -256,6 +326,8 @@ bool vu_packet(int path, const std::uint8_t *data, std::uint32_t qwc) {
         g_c.geom_forwarded.fetch_add(1, std::memory_order_relaxed);
         return false;  // only ST/RGBAQ/XYZ2 writes: no context register changes, the shadow stays valid
     }
+    if (split_packet(data, qwc)) return true;
+    note_sig(d0, d1, qwc);
     why(kWhyRegs);
     g_c.other_packets.fetch_add(1, std::memory_order_relaxed);
     invalidate();
@@ -327,6 +399,24 @@ void report() {
             if (const unsigned long long n = t(g_why[i])) { std::snprintf(part, sizeof part, "%s%s %llu", line.empty() ? "" : "; ", kWhyName[i], n); line += part; }
         std::fprintf(stderr, "[render-debug] native draw: tried %llu, succeeded %llu; oracle compare (batch rebuilt vs original packet): %llu sampled, %llu differ (%llu qwords); fell back / not converted because: %s\n",
                      t(g_tried), t(g_ok), t(g_cmp_done), t(g_cmp_bad), t(g_cmp_qwords_bad), line.empty() ? "nothing" : line.c_str());
+    }
+    if (debug()) {
+        std::string line;
+        char part[96];
+        for (int i = 0; i < 4; ++i)
+            if (const unsigned long long n = g_path_other[i].exchange(0, std::memory_order_relaxed)) { std::snprintf(part, sizeof part, "%spath %d: %llu", line.empty() ? "" : ", ", i, n); line += part; }
+        std::string sigs;
+        for (int k = 0; k < 6; ++k) {  // the six most common first-tag signatures, then cleared
+            Sig *best = nullptr;
+            for (Sig &g : g_sig) if (g.n && (!best || g.n > best->n)) best = &g;
+            if (!best) break;
+            std::snprintf(part, sizeof part, "%s[flg %u nreg %u eop %u pre %u regs %04X qwc %u] x%llu", sigs.empty() ? "" : " ", (best->key >> 28) & 3u, (best->key >> 24) & 0xFu, (best->key >> 20) & 1u,
+                          (best->key >> 21) & 1u, best->key & 0xFFFFu, (best->key >> 16) & 0xFFu, static_cast<unsigned long long>(best->n));
+            sigs += part;
+            best->n = 0;
+        }
+        for (Sig &g : g_sig) g.n = 0;
+        std::fprintf(stderr, "[render-debug] packets that were not path 1: %s; first-tag signatures of path-1 packets that were not converted: %s\n", line.empty() ? "none" : line.c_str(), sigs.empty() ? "none" : sigs.c_str());
     }
     auto take = [](std::atomic<std::uint64_t> &c) { return static_cast<unsigned long long>(c.exchange(0, std::memory_order_relaxed)); };
     const unsigned long long batches = take(g_c.batches), verts = take(g_c.batch_vertices), fb = take(g_c.batch_fallbacks), fwd = take(g_c.geom_forwarded);

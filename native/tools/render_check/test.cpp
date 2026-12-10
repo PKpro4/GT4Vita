@@ -138,6 +138,31 @@ int main() {
     { auto p = geometry(6, 4 | 0x10, true, 9); g_posts.clear(); CHECK(!render::vu_packet(1, p.data(), 19) && g_posts.empty()); }
     { auto p = geometry(6, 4 | 0x10, false, 9); CHECK(!render::vu_packet(3, p.data(), 19)); }
     { auto p = geometry(6, 4 | 0x10, false, 9); p[8] = 0x13; CHECK(!render::vu_packet(1, p.data(), 19)); }
+    // multi-tag packets (state tag without EOP + geometry tag): cut at tag borders, every piece goes its own way
+    {
+        auto st = state_packet({{0x1111, 0x47}, {0x2222, 0x48}});
+        std::uint64_t t0; std::memcpy(&t0, st.data(), 8); t0 &= ~(1ull << 15); std::memcpy(st.data(), &t0, 8);  // EOP off on the first tag
+        auto g = geometry(6, 4 | 0x10, false, 21);
+        std::vector<std::uint8_t> two(st);
+        two.insert(two.end(), g.begin(), g.end());
+        g_posts.clear();
+        CHECK(render::vu_packet(1, two.data(), 3 + 19));
+        CHECK(g_posts.size() == 2 && g_posts[0].type == gs::queue::kGif && g_posts[1].type == gs::queue::kNativeBatch);
+        if (g_posts.size() == 2) {  // the state piece keeps both writes (shadow was forgotten above) and has EOP set
+            std::uint64_t d0; std::memcpy(&d0, g_posts[0].data.data(), 8);
+            CHECK(((d0 >> 15) & 1u) && (d0 & 0x7FFF) == 2 && g_posts[0].data.size() == 48);
+        }
+        // the same state again plus an ADC geometry piece: state dropped whole, geometry forwarded as a GIF packet (EOP set)
+        auto gadc = geometry(6, 4 | 0x10, true, 22);
+        std::vector<std::uint8_t> three(st);
+        three.insert(three.end(), gadc.begin(), gadc.end());
+        g_posts.clear();
+        CHECK(render::vu_packet(1, three.data(), 3 + 19));
+        CHECK(g_posts.size() == 1 && g_posts[0].type == gs::queue::kGif && g_posts[0].data.size() == 19 * 16);
+        // a tag that runs past the end of the packet: left to the GIF walker
+        g_posts.clear();
+        CHECK(!render::vu_packet(1, two.data(), 3 + 18) && g_posts.empty());
+    }
     g_role = gs::queue::Role::Emulation;
     { auto p = geometry(6, 4 | 0x10, false, 9); CHECK(!render::vu_packet(1, p.data(), 19)); }
     render::report();

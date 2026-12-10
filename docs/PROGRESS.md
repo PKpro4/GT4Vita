@@ -291,3 +291,32 @@ Nothing run; compile/link checked only.
 - `PS2_VU_MEMO`: stays default OFF, removed from options_all_on.txt (test 67: 0.2% hits, 16 s replay cost per 30 s); now switches itself off
   after 20000 calls if under 5% hit.
 - crash.txt works (it was written; it just had not synced when first listed). The log is flushed every second, so the last lines are in log.txt.
+
+## Worker W (showroom 1-2 fps), test 67 log
+Findings (log_test67.txt, showroom windows): EE thread waits on the render thread to present 80-81% of the time; render thread
+sampled: draw setup 20-28%, "between jobs" 34-43%, GPU wait 10%, GIF packets 4-7%. Loading windows: 6,645 CLUT loads per 30 s
+(1.5 s in before_clut_load/before_read, 3.5-4 s "deciding keep-on-GPU" incl. flushes), 143 MB of image transfers in 109,473
+pieces (avg 1.3 KB, 3.4 s), one 5.4 s on-the-fly shader build in a slow frame. Ring waits: 511,507 slept vs 9,049 ended in the spin.
+Changes (both compile; nothing run):
+- `PS2_DRAW_STATS_EVERY` (default 8, 1 = old): the per-draw report maps (`g_fetch_why`, `g_partial_masks`, and a
+  snprintf'd string key per partial-mask draw in `g_partial_draws`) are fed by every 8th draw. Picture unchanged. `[speed3]` line with PS2_SPEED_DEBUG.
+- `PS2_RING_SPIN_LONG=6000` (default off; in options_all_on): spin ~150 us before the 100 us sleep.
+Not done (needs a run): fewer CLUT-load flushes (CLUT_CACHE suspected of stripes), coalescing 1.3 KB image pieces, shader prebuild/cache.
+Note: add PS2_RING_SPIN_LONG to kDefaultOn/kExperimental in engine/host/stability.cpp (another worker has uncommitted edits there).
+
+## Worker N (native batches, from the test 67 log)
+Test 67 log: `native draw: tried 0 ... not path 1 N; register list is not ST/RGBAQ/XYZ(F)2 M`.
+- **"not path 1"** is correct bookkeeping, not a bug in the path flag: XGKICK output does arrive as path 1 (`vu::xgkick` -> `gif::transfer(1,...)`).
+  Those counts are packets from VIF1 DIRECT (path 2) and DMA ch2 (path 3): texture/image streams and 2D, not model geometry.
+  The debug line now splits them per path.
+- **Why nothing was converted:** the VU1 programs kick packets with several tags (state tag with EOP=0, then geometry tag(s), EOP only on
+  the last). `vu_packet` only looked at the first tag and required EOP, so every real kick fell into "register list".
+  Fix (`render.cpp` `split_packet`): the packet is cut at tag borders; each piece goes the single-tag way (state: identical writes dropped,
+  geometry: batch, anything else forwarded unchanged and the shadow forgotten). EOP is set on every piece (PATH1 has no arbitration).
+  A tag running past the packet end or a reserved FLG leaves the whole packet to the GIF walker. New info reason "multi-tag packet cut into pieces".
+- **Debug:** `[render-debug] packets that were not path 1: path 2: n, path 3: n; first-tag signatures ...` lists the 6 most common first-tag shapes of
+  packets still not converted (FLG, NREG, EOP, PRE, REGS, qwc) so the next log shows exactly what is left.
+- **[tracka] "0 kicks"** was a misreading: the log line was cut at 300 chars and only listed programs that never kick (setup programs).
+  Programs that draw show kicks (27A8: 9411 kicks, 1,001,303 qwords per 30 s in test 67). No counter fix needed.
+- **PC check** (`bash native/tools/render_check/build.sh`): added multi-tag cases (state+geometry -> 2 posts, state dropped + ADC geometry -> 1 GIF post,
+  overrunning tag -> untouched). All checks pass. Vita and Linux builds compiled; nothing run.
