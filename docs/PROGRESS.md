@@ -320,3 +320,7 @@ Test 67 log: `native draw: tried 0 ... not path 1 N; register list is not ST/RGB
   Programs that draw show kicks (27A8: 9411 kicks, 1,001,303 qwords per 30 s in test 67). No counter fix needed.
 - **PC check** (`bash native/tools/render_check/build.sh`): added multi-tag cases (state+geometry -> 2 posts, state dropped + ADC geometry -> 1 GIF post,
   overrunning tag -> untouched). All checks pass. Vita and Linux builds compiled; nothing run.
+
+## Worker P3 (GPU transform / model buffer cache), 2026-12-10
+- `render/model.cpp`: PS2_RENDER_GPU_XFORM=1 (default off). Model buffer cache keyed by content hash of the static chunk input, matrix separate; sampled 27A8 calls (every 16th, shared hook with PS2_RENDER_SHADOW) are transformed from the cached buffer and directly, compared with each other and with the real kick; `[render-gpuxf]` lines (hit/miss/fallback/bytes/MISMATCH), auto-off after PS2_RENDER_GPUXF_MAX (8) mismatches, fallback on any odd layout/clipped chunk.
+- Not done: VU1 skip (vu_micro.cpp hook, other worker's file) and GL model-space vertex shader (hw.cpp). Nothing measured on the Vita; only a synthetic PC check. Read `[render-gpuxf]` hit% and "hits with a new matrix" first: low hit% means a VBO cache gains nothing.

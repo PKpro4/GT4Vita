@@ -74,3 +74,11 @@ Next Vita test: `PS2_RENDERER=native PS2_RENDER_DEBUG=1 PS2_VU_MEMO=1`; read `[r
   Everything it needs on the CPU side (extraction, model math, compare) exists now in model.cpp.
 
 Honest completion: about 80%. The remaining item is blocked on the two log lines above, not on more code reading.
+
+### Update (Worker P3): PS2_RENDER_GPU_XFORM=1 (default off), data path only
+
+`render/model.cpp`: on the sampled 27A8 calls (same hook as PS2_RENDER_SHADOW, every 16th call, `shadow_on()` is now true for either switch) the static chunk input (positions, ST+strip table,
+colours, GIF tag; matrix block excluded) is hashed (FNV-1a 64) into a model buffer cache (packed VBO-style vertices, raw copy kept so a hash collision is caught, 4 MB budget, cleared when full).
+Each sampled call is computed twice on the CPU, from the cached buffer + live matrix and directly from live memory (must be bit identical), and the cached result is compared with the real kick.
+`[render-gpuxf]` lines: hit/miss/fallback, hits with a new matrix (the case a GPU matrix uniform gains), MB uploaded, MISMATCH cache/real; auto-off after 8 mismatches. Compile-checked (Linux, Vita) and run on a synthetic chunk only.
+**Not built:** skipping the VU1 program (needs a hook in vu_micro.cpp and the live-out replay) and the model-space GL vertex shader in hw.cpp. So this measures whether a cache would hit and proves the buffer+matrix data path; nothing is faster yet. Nothing measured on device.

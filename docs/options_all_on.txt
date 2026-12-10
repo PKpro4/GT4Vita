@@ -60,6 +60,8 @@ PS2_RENDER_DEBUG=1
 # if the Vita log shows entry 10A8 slower than before (114 us each), turn the hand-written one off: PS2_VU_NATIVE_OFF=6CD954479A2A5D0E
 # Worker R: CPU model of the 27A8 draw stage compared with the real VU1 output (changes nothing; [render-shadow] line)
 PS2_RENDER_SHADOW=1
+# Worker P3: static model buffer cache + matrix-transform self-check on sampled 27A8 calls ([render-gpuxf] lines; hit rate, MISMATCH, auto-off after PS2_RENDER_GPUXF_MAX=8; cache PS2_RENDER_GPUXF_MB=4). CPU only, VU1 not skipped, changes nothing
+PS2_RENDER_GPU_XFORM=1
 # Worker G: PS2_GPU_EPOCH_WAIT is now ON by default (a CPU read/write of a target waits for the GPU only if GL work touched that target since the last glFinish).
 # Reason: the stripes of tests 65/66 also appeared with it OFF (test 66), so it is not their cause. PS2_GPU_EPOCH_WAIT=0 turns it off.
 # With PS2_GS_DEBUG=1 every 32nd avoided download wait is checked (glFinish + re-hash of the target texels): "[gsdbg] GPU_EPOCH_WAIT: N avoided, M checks, K STALE" and a "STALE DOWNLOAD" line.
