@@ -162,9 +162,48 @@ inline void use_program(GLuint p) {
     g.prog = p;
     glUseProgram(p);
 }
+// ---- Worker P4 (all default off): PS2_P4_VIEWPORT skips glViewport/glScissor that set the value held; PS2_P4_UNIFORMS skips glUniform
+// calls of the draw pass whose value the program already holds; PS2_P4_PROGRAM_MEMO remembers the last program lookup; PS2_P4_LEAN_DRAW
+// stores the "last drawn" text of a target lazily (no snprintf per batch). Counters print in the [gsdbg] P4 line.
+inline bool p4_env(const char *name) {
+    const char *e = std::getenv(name);
+    const bool b = e && *e && *e != '0';
+    std::fprintf(stderr, "[hw] %s %s\n", name, b ? "on" : "off");
+    return b;
+}
+inline bool p4_viewport() { static const bool v = p4_env("PS2_P4_VIEWPORT"); return v; }
+inline bool p4_uniforms() { static const bool v = p4_env("PS2_P4_UNIFORMS"); return v; }
+inline bool p4_memo() { static const bool v = p4_env("PS2_P4_PROGRAM_MEMO"); return v; }
+inline bool p4_lean() { static const bool v = p4_env("PS2_P4_LEAN_DRAW"); return v; }
+struct P4Cnt {
+    std::uint64_t vp_in = 0, vp_skipped = 0, uni_in = 0, uni_skipped = 0, memo_hits = 0, memo_lookups = 0, lean_skipped = 0, draws_in_prims = 0;
+} p4c;
+int vp_box[4] = {-1, -1, -1, -1}, sc_box[4] = {-1, -1, -1, -1};
+inline void viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
+    if (p4_viewport()) {
+        ++p4c.vp_in;
+        if (vp_box[0] == x && vp_box[1] == y && vp_box[2] == w && vp_box[3] == h) {
+            ++p4c.vp_skipped;
+            return;
+        }
+        vp_box[0] = x, vp_box[1] = y, vp_box[2] = w, vp_box[3] = h;
+    }
+    glViewport(x, y, w, h);
+}
+inline void scissor(GLint x, GLint y, GLsizei w, GLsizei h) {
+    if (p4_viewport()) {
+        ++p4c.vp_in;
+        if (sc_box[0] == x && sc_box[1] == y && sc_box[2] == w && sc_box[3] == h) {
+            ++p4c.vp_skipped;
+            return;
+        }
+        sc_box[0] = x, sc_box[1] = y, sc_box[2] = w, sc_box[3] = h;
+    }
+    glScissor(x, y, w, h);
+}
 inline void bind_framebuffer(GLenum target, GLuint f) {
     if (on()) report();
-    if (g.fbo != f) forget_draw_state();
+    if (g.fbo != f) forget_draw_state(), vp_box[0] = vp_box[1] = vp_box[2] = vp_box[3] = sc_box[0] = sc_box[1] = sc_box[2] = sc_box[3] = -1;
     g.fbo = f;
     glBindFramebuffer(target, f);
 }
@@ -246,6 +285,8 @@ inline void tex_param(GLenum filter, GLenum ws, GLenum wt) {
 #define glDeleteTextures(n, p) glcache::delete_textures(n, p)
 #define glUseProgram(p) glcache::use_program(p)
 #define glBindFramebuffer(t, f) glcache::bind_framebuffer(t, f)
+#define glViewport(x, y, w, h) glcache::viewport(x, y, w, h)
+#define glScissor(x, y, w, h) glcache::scissor(x, y, w, h)
 #define glEnable(c) glcache::enable_cap(c, true)
 #define glDisable(c) glcache::enable_cap(c, false)
 #define glColorMask(r, g, b, a) glcache::color_mask(r, g, b, a)
@@ -595,7 +636,9 @@ struct Target {
     std::uint64_t need = 0;  // rows of pages holding a page RAM changed since GL had it (sent before GL uses the target)
     std::uint64_t need_cols[64] = {};
     bool stale = false;      // new: filled from RAM by find_target
-    char drew[96] = {};      // the last draw into it, for the CLUT stats line
+    char drew[96] = {};      // the last draw into it, for the CLUT stats line (PS2_P4_LEAN_DRAW: drew_raw until a log line asks)
+    int drew_raw[8] = {};
+    bool drew_lazy = false;
     std::uint32_t zbp = ~0u; // Z buffer last drawn with (depth lives with the target, as in vitaGL)
     std::uint64_t used = 0;
     std::uint64_t gpu_read_epoch = 0, gpu_write_epoch = 0;  // g_gpu_epoch when GL work last sampled / drew into tex (PS2_GPU_EPOCH_WAIT)
@@ -605,6 +648,15 @@ struct Target {
     int sk = 8;
     std::uint32_t gw = 0, gh = 0;
 };
+// PS2_P4_LEAN_DRAW: the "last drawn" text is only formatted when a log line asks for it.
+inline const char *drew_text(Target &t) {
+    if (t.drew_lazy) {
+        t.drew_lazy = false;
+        std::snprintf(t.drew, sizeof t.drew, "%dx%d at %d,%d tme %d tbp %d psm %02X abe %d", t.drew_raw[0], t.drew_raw[1], t.drew_raw[2], t.drew_raw[3], t.drew_raw[4], t.drew_raw[5],
+                      static_cast<unsigned>(t.drew_raw[6]), t.drew_raw[7]);
+    }
+    return t.drew;
+}
 std::uint32_t g_target_uids = 0;
 
 // PS2_GPU_EPOCH_WAIT=1 (default off, timing-related): a CPU read or write of a target's texture memory
@@ -1757,6 +1809,8 @@ void main() {
 struct Program {
     GLuint id = 0;
     GLint xform, st, off, wrap, fog, ref, dstn, sa, sb, sd, sc, mask, palrow, rp, pc;
+    mutable float uv[16][4] = {};  // PS2_P4_UNIFORMS: the last value sent per uniform slot
+    mutable std::uint32_t uv_set = 0;
 };
 std::unordered_map<std::uint32_t, Program> g_programs;
 GLuint g_blit = 0, g_copy = 0;
@@ -1836,8 +1890,21 @@ std::string with_entry(std::string fs, const std::string &entry, const std::stri
 }
 
 const Program *program(std::uint32_t bits) {
+    static std::uint32_t memo_bits = 0;
+    static const Program *memo_prog = nullptr;  // g_programs is node based and never erased: the pointer stays good
+    const bool memo = glcache::p4_memo();
+    if (memo) {
+        ++glcache::p4c.memo_lookups;
+        if (memo_prog && memo_bits == bits) {
+            ++glcache::p4c.memo_hits;
+            return memo_prog;
+        }
+    }
     const auto it = g_programs.find(bits);
-    if (it != g_programs.end()) return it->second.id ? &it->second : nullptr;
+    if (it != g_programs.end()) {
+        if (it->second.id && memo) memo_bits = bits, memo_prog = &it->second;
+        return it->second.id ? &it->second : nullptr;
+    }
     const bool fb_fetch = g_fetch.on && ((bits & kFetch) || (g_fetch.blend && ((bits >> kDateShift) & 3u)));
     std::string defs = (fb_fetch ? g_fetch.head : std::string()) + kPrecision;
     if (fb_fetch) defs += "#define FBFETCH 1\n#define FB_READ (" + g_fetch.read + ")\n";
@@ -2588,13 +2655,13 @@ void download(Target &t, int why, Pages want = kAllPages) {
         ++gsdbg::c.ew_checks;
         if (texel_hash() != ew_before) {
             ++gsdbg::c.ew_bad;
-            std::fprintf(stderr, "[gsdbg] STALE DOWNLOAD: target bp %u bw %u psm %02X (%s) changed while the GPU wait was skipped; last drawn: %s\n", t.bp, t.bw, t.psm, kWhyName[why], t.drew);
+            std::fprintf(stderr, "[gsdbg] STALE DOWNLOAD: target bp %u bw %u psm %02X (%s) changed while the GPU wait was skipped; last drawn: %s\n", t.bp, t.bw, t.psm, kWhyName[why], drew_text(t));
         }
     }
 #endif
     ++g_why[why].n;
     ++g_count.downloads;
-    trace("  download from bp %u bw %u psm %02X pages %u-%u (%s), last drawn: %s", t.bp, t.bw, t.psm, want.lo, std::min(want.hi, 9999u), kWhyName[why], t.drew);
+    trace("  download from bp %u bw %u psm %02X pages %u-%u (%s), last drawn: %s", t.bp, t.bw, t.psm, want.lo, std::min(want.hi, 9999u), kWhyName[why], drew_text(t));
     if (why == kWhyClut && g_why[kWhyClut].n >= kTraceAfter) start_trace("CLUT download", g_why[kWhyClut].n);
 }
 
@@ -2913,7 +2980,7 @@ void move_pages(Target &o, Target &t, Pages shared) {
     ++g_count.moved_batches;
     {
         char key[256];
-        std::snprintf(key, sizeof key, "bp %u bw %u psm %02X h %u (last %s) into bp %u bw %u psm %02X h %u", o.bp, o.bw, o.psm, o.h, o.drew, t.bp, t.bw, t.psm, t.h);
+        std::snprintf(key, sizeof key, "bp %u bw %u psm %02X h %u (last %s) into bp %u bw %u psm %02X h %u", o.bp, o.bw, o.psm, o.h, drew_text(o), t.bp, t.bw, t.psm, t.h);
         g_move_from[key] += moved;
     }
     trace("  %u pages of bp %u bw %u psm %02X copied on the GPU into bp %u bw %u (pages %u-%u)", moved, o.bp, o.bw, o.psm, t.bp, t.bw, shared.lo,
@@ -3504,7 +3571,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         {
             char key[256];
             std::snprintf(key, sizeof key, "tex tbp %u tbw %u psm %02X %ux%u%s (%s) from bp %u bw %u psm %02X h %u, last %s", s.tbp, s.tbw, s.tpsm, tw, th,
-                          s.bilinear ? " filtered" : "", kWhyNotShort[why], t.bp, t.bw, t.psm, t.h, t.drew);
+                          s.bilinear ? " filtered" : "", kWhyNotShort[why], t.bp, t.bw, t.psm, t.h, drew_text(t));
             keys.push_back(key);
         }
     }
@@ -4054,6 +4121,23 @@ void run(Batch &b) {
 
     const std::uint64_t gl_start = platform::clock_us();
     const char *const doing_before = g_render_doing.exchange("GL draw calls", std::memory_order_relaxed);
+    // PS2_P4_UNIFORMS: a uniform the program already holds is not sent again (the Vita pays per GL call).
+    const bool p4u = glcache::p4_uniforms();
+    const auto u4 = [&](const Program &pr, int slot, GLint loc, float x, float y, float z, float w, bool one = false) {
+        if (p4u) {
+            ++glcache::p4c.uni_in;
+            float *c = pr.uv[slot];
+            const std::uint32_t bit = 1u << slot;
+            if ((pr.uv_set & bit) && c[0] == x && c[1] == y && c[2] == z && c[3] == w) {
+                ++glcache::p4c.uni_skipped;
+                return;
+            }
+            pr.uv_set |= bit;
+            c[0] = x, c[1] = y, c[2] = z, c[3] = w;
+        }
+        if (one) glUniform1f(loc, x);
+        else glUniform4f(loc, x, y, z, w);
+    };
     for (const Pass &p : passes) {
         const Program *prog = program(p.bits);
         if (!prog) {
@@ -4061,30 +4145,30 @@ void run(Batch &b) {
             continue;
         }
         glUseProgram(prog->id);
-        glUniform4f(prog->xform, 2.0f / static_cast<float>(t->w), 2.0f / static_cast<float>(t->ah), 0, 0);
+        u4(*prog, 0, prog->xform, 2.0f / static_cast<float>(t->w), 2.0f / static_cast<float>(t->ah), 0, 0);
         if (s.tme) {
-            if (tex.pal_tex) glUniform4f(prog->pc, 0, 0, tex.pc[2], tex.pc[3]);
-            else if (tex.palette) glUniform1f(prog->palrow, tex.palette_row);
-            if (s.lut) glUniform1f(prog->palrow, lut_row);
-            if (tex.remap) glUniform4f(prog->rp, tex.rp[0], tex.rp[1], tex.rp[2], tex.rp[3]);
-            glUniform4f(prog->st, st_x, st_y, tex.norm_w, tex.norm_h);
-            glUniform4f(prog->off, tex.off_x, tex.off_y, tw, th);
-            glUniform4f(prog->wrap, lo_s, lo_t, hi_s, hi_t);
+            if (tex.pal_tex) u4(*prog, 1, prog->pc, 0, 0, tex.pc[2], tex.pc[3]);
+            else if (tex.palette) u4(*prog, 2, prog->palrow, tex.palette_row, 0, 0, 0, true);
+            if (s.lut) u4(*prog, 2, prog->palrow, lut_row, 0, 0, 0, true);
+            if (tex.remap) u4(*prog, 3, prog->rp, tex.rp[0], tex.rp[1], tex.rp[2], tex.rp[3]);
+            u4(*prog, 4, prog->st, st_x, st_y, tex.norm_w, tex.norm_h);
+            u4(*prog, 5, prog->off, tex.off_x, tex.off_y, tw, th);
+            u4(*prog, 6, prog->wrap, lo_s, lo_t, hi_s, hi_t);
         }
-        glUniform4f(prog->fog, static_cast<float>(s.fogcol & 0xFFu), static_cast<float>((s.fogcol >> 8) & 0xFFu), static_cast<float>((s.fogcol >> 16) & 0xFFu), 0);
-        glUniform4f(prog->ref, static_cast<float>(s.aref), static_cast<float>(blend.fix), static_cast<float>(s.ta0), s.aem ? 1.0f : 0.0f);
-        glUniform4f(prog->dstn, 1.0f / static_cast<float>(g_scratch_w[0] ? g_scratch_w[0] : 1), 1.0f / static_cast<float>(g_scratch_h[0] ? g_scratch_h[0] : 1),
+        u4(*prog, 7, prog->fog, static_cast<float>(s.fogcol & 0xFFu), static_cast<float>((s.fogcol >> 8) & 0xFFu), static_cast<float>((s.fogcol >> 16) & 0xFFu), 0);
+        u4(*prog, 8, prog->ref, static_cast<float>(s.aref), static_cast<float>(blend.fix), static_cast<float>(s.ta0), s.aem ? 1.0f : 0.0f);
+        u4(*prog, 9, prog->dstn, 1.0f / static_cast<float>(g_scratch_w[0] ? g_scratch_w[0] : 1), 1.0f / static_cast<float>(g_scratch_h[0] ? g_scratch_h[0] : 1),
                     ct24 ? 1.0f : 0.0f, s.pabe ? 1.0f : 0.0f);
         if (p.bits & kFetch) {
-            const auto sel = [](std::uint32_t x, GLint loc) { glUniform4f(loc, x == 0 ? 1.0f : 0.0f, x == 1 ? 1.0f : 0.0f, 0, 0); };
-            sel(s.abe ? s.a : 0, prog->sa);
-            sel(s.abe ? s.b : 0, prog->sb);
-            sel(s.abe ? s.d : 0, prog->sd);
-            glUniform4f(prog->sc, s.abe && s.c == 0 ? 1.0f : 0.0f, s.abe && s.c == 1 ? 1.0f : 0.0f, s.abe && s.c == 2 ? 1.0f : 0.0f, s.colclamp ? 1.0f : 0.0f);
+            const auto sel = [&](std::uint32_t x, int slot, GLint loc) { u4(*prog, slot, loc, x == 0 ? 1.0f : 0.0f, x == 1 ? 1.0f : 0.0f, 0, 0); };
+            sel(s.abe ? s.a : 0, 10, prog->sa);
+            sel(s.abe ? s.b : 0, 11, prog->sb);
+            sel(s.abe ? s.d : 0, 12, prog->sd);
+            u4(*prog, 13, prog->sc, s.abe && s.c == 0 ? 1.0f : 0.0f, s.abe && s.c == 1 ? 1.0f : 0.0f, s.abe && s.c == 2 ? 1.0f : 0.0f, s.colclamp ? 1.0f : 0.0f);
             // Channels the pass does not write are masked whole in the shader as well: a
             // __nativecolor shader on the Vita may not go through glColorMask.
             const auto byte = [&](int i) { return static_cast<float>(p.mask[i] ? (fbmsk >> (8 * i)) & 0xFFu : 0xFFu); };
-            glUniform4f(prog->mask, byte(0), byte(1), byte(2), byte(3));
+            u4(*prog, 14, prog->mask, byte(0), byte(1), byte(2), byte(3));
         }
         glColorMask(p.mask[0], p.mask[1], p.mask[2], p.mask[3]);
         if (p.depth_test) {
@@ -4122,8 +4206,16 @@ void run(Batch &b) {
                 g_rs_stats.logical_px += px;
                 g_rs_stats.shaded_px += px * static_cast<std::uint64_t>(t->sk) * static_cast<std::uint64_t>(t->sk) / 64u;
             }
-            std::snprintf(t->drew, sizeof t->drew, "%dx%d at %d,%d tme %u tbp %u psm %02X abe %u", x1 - x0 + 1, y1 - y0 + 1, x0, y0, s.tme, s.tme ? s.tbp : 0u,
-                          s.tme ? s.tpsm : 0u, s.abe);
+            if (glcache::p4_lean()) {
+                ++glcache::p4c.lean_skipped;
+                t->drew_raw[0] = x1 - x0 + 1, t->drew_raw[1] = y1 - y0 + 1, t->drew_raw[2] = x0, t->drew_raw[3] = y0, t->drew_raw[4] = static_cast<int>(s.tme);
+                t->drew_raw[5] = static_cast<int>(s.tme ? s.tbp : 0u), t->drew_raw[6] = static_cast<int>(s.tme ? s.tpsm : 0u), t->drew_raw[7] = static_cast<int>(s.abe);
+                t->drew_lazy = true;
+            } else {
+                t->drew_lazy = false;
+                std::snprintf(t->drew, sizeof t->drew, "%dx%d at %d,%d tme %u tbp %u psm %02X abe %u", x1 - x0 + 1, y1 - y0 + 1, x0, y0, s.tme, s.tme ? s.tbp : 0u,
+                              s.tme ? s.tpsm : 0u, s.abe);
+            }
         }
     }
     ++g_count.batches;
@@ -4810,7 +4902,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
         if (t->dirty && t->span.hits(first, end)) {
             if (why == kWhyClut && dirty_in(*t, pages_in(*t, first, end))) {
                 char key[192];
-                std::snprintf(key, sizeof key, "clut page %u in bp %u bw %u psm %02X h %u, last %s", first / kPage, t->bp, t->bw, t->psm, t->h, t->drew);
+                std::snprintf(key, sizeof key, "clut page %u in bp %u bw %u psm %02X h %u, last %s", first / kPage, t->bp, t->bw, t->psm, t->h, drew_text(*t));
                 ++g_clut_from[key];
                 if (kCpuDraws) cpu_mark(first, end, true);  // draws there go to the CPU from now on
             }
@@ -4820,7 +4912,7 @@ void before_read(std::uint32_t first, std::uint32_t end, int why) {
             }
             if (why == kWhyWrite && dirty_in(*t, pages_in(*t, first, end))) {
                 char key[256];
-                std::snprintf(key, sizeof key, "%s over bp %u bw %u psm %02X h %u, last %s", g_write_desc, t->bp, t->bw, t->psm, t->h, t->drew);
+                std::snprintf(key, sizeof key, "%s over bp %u bw %u psm %02X h %u, last %s", g_write_desc, t->bp, t->bw, t->psm, t->h, drew_text(*t));
                 ++g_write_from[key];
             }
             download(*t, why, pages_in(*t, first, end));
@@ -5538,6 +5630,13 @@ void stats() {
             std::fprintf(stderr, "[gsdbg] GPU_FENCE: %llu download waits ended at one scene (%.1f ms waiting), %llu already done, %llu fell back to glFinish\n", d(n.fn_scene, shown.fn_scene),
                          static_cast<double>(d(n.fn_us, shown.fn_us)) / 1e3, d(n.fn_done, shown.fn_done), d(n.fn_fallback, shown.fn_fallback));
         shown = n;
+    }
+    if (glcache::p4_viewport() || glcache::p4_uniforms() || glcache::p4_memo() || glcache::p4_lean()) {
+        const glcache::P4Cnt &c = glcache::p4c;
+        const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        std::fprintf(stderr,
+                     "[gsdbg] P4 (totals): prims in %llu, batches out %llu, GL passes %llu; viewport/scissor %llu in, %llu skipped; uniforms %llu in, %llu skipped; program memo %llu/%llu hits; drew text formats avoided %llu\n",
+                     u(g_count.prims), u(g_count.batches), u(g_count.passes), u(c.vp_in), u(c.vp_skipped), u(c.uni_in), u(c.uni_skipped), u(c.memo_hits), u(c.memo_lookups), u(c.lean_skipped));
     }
     if (clut_cache_on()) {
         std::fprintf(stderr, "[hw] PS2_CLUT_CACHE since last: %llu CLUT loads left the open batch open (palette copied), instead of a flush each\n",
