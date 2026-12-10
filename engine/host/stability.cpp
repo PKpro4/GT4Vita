@@ -172,3 +172,9 @@ void stability_start(const char *dir) {
         }
     }).detach();
 }
+
+// Layout pad: vita-elf-create needs a few KB free at the end of the code segment
+// (before the next 64 KB boundary). The recompiled code size drifts with every
+// change, so this keeps a little slack. Safe to resize if the link ever fails with
+// "Cannot allocate ... bytes for SCE data at end of segment 0".
+extern "C" const unsigned char g_ps2_layout_pad[12288] __attribute__((used)) = {1};
