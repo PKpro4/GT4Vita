@@ -21,6 +21,9 @@
 # and tools/vitagl-scene-hook.patch: vgl_scene_hook is told when each scene begins (with its
 # framebuffer) and is submitted, so hw.cpp can time every scene on the GPU from query_fence.
 # and tools/vitagl-fence.patch: vglSceneFlush() ends the open scene without sceGxmFinish and returns the fence value the GPU writes to query_fence (PS2_GPU_FENCE waits for one scene, not the queue).
+# and tools/vitagl-fastpath.patch: glDrawArrays/Elements keep up to 8 patched fragment programs per program (blend state key)
+# instead of calling the shader patcher on each blend change, and vglReadTexRect() reads a render-target rectangle through a
+# GPU transfer into an uncached-RAM bounce buffer (CDRAM reads by the CPU run at ~20 MB/s). See docs/VITAGL_STUDY.md.
 # VITAGL_SRC=<git url or local clone> overrides where it is cloned from.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,6 +38,7 @@ git -C "$dir" apply "$here/tools/vitagl-finish.patch"
 git -C "$dir" apply "$here/tools/vitagl-depth-off.patch"
 git -C "$dir" apply "$here/tools/vitagl-scene-hook.patch"
 git -C "$dir" apply "$here/tools/vitagl-fence.patch"
+git -C "$dir" apply "$here/tools/vitagl-fastpath.patch"
 export VITASDK=/usr/local/vitasdk-hardfp  # the hardfp SDK, whatever the shell has set (as tools/build.sh)
 export PATH=$VITASDK/bin:$PATH
 make -C "$dir" clean > /dev/null
