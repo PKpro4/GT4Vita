@@ -8,9 +8,13 @@
 #include "framecap.hpp"
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
+#include "gs/queue.hpp"
+#include "render/render.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -365,25 +369,72 @@ int main(int argc, char **argv) {
             if (ps2::gs::display(rgba, w, hh)) for (std::uint32_t v : rgba) hp = (hp ^ v) * 1099511628211ull;
         };
         double best = 1e30, total = 0;
+        const bool native_mode = std::getenv("GSA_NATIVE") != nullptr;  // PS2_RENDERER=native PS2_NATIVE_BATCH=1 as on the device
+        if (native_mode) {
+            setenv("PS2_RENDERER", "native", 1);
+            setenv("PS2_NATIVE_BATCH", "1", 1);
+            ps2::gs::queue::render().start(ps2::gs::queue::kRingBytes);
+        }
         const bool prof = std::getenv("GSA_PROF") != nullptr;
         for (int it = 0; it < loops; ++it) {
-            ps2::restore_capture_state(state->body, state->size, m.state_version, vt);
+            if (native_mode) {
+                // with the render ring on, the state load is a message to the render thread (this thread): run the load on a helper and serve the ring here
+                std::atomic<bool> done{false};
+                std::thread th([&] { ps2::restore_capture_state(state->body, state->size, m.state_version, vt); done = true; });
+                while (!done) ps2::gs::render_pending([](const ps2::gs::DisplayRegs &) {}, 1e9);
+                th.join();
+            } else {
+                ps2::restore_capture_state(state->body, state->size, m.state_version, vt);
+            }
             if (prof && it == 1) prof_start();
             const double t0 = cpu_ms();
+            double vu_ms = 0;
+            bool pending = false;
+            u32 nposted = 0;
+            auto drain = [&] {  // render thread work: serve the ring
+                if (!pending) return;
+                ps2::gs::render_pending([](const ps2::gs::DisplayRegs &) {}, 1e9);
+                pending = false;
+            };
             for (const Rec &r : g_recs) {
-                if (r.type == fc::kGsPriv) { const auto w = get<fc::GsPrivBody>(r); ps2::gs::write_privileged(w.address, w.value); continue; }
+                if (r.type == fc::kGsPriv) { drain(); const auto w = get<fc::GsPrivBody>(r); ps2::gs::write_privileged(w.address, w.value); continue; }
                 if (r.type != fc::kGif) continue;
                 const auto g = get<fc::GifBody>(r);
                 if (g.path < 1 || g.path > 3 || (g.path == 3 && vt && r.role == 0)) continue;
+                if (native_mode && g.path == 1) {
+                    // As on the device: the VU thread (role Vu) offers the packet to render::vu_packet; what it consumes becomes batches on the render ring,
+                    // what it refuses goes down the ring as a plain GIF packet. The ring is drained after every packet, so the order is the VU thread's order.
+                    // The time of vu_packet (VU thread work) is counted apart from the drain (render thread work).
+                    const double a = cpu_ms();
+                    ps2::gs::queue::role() = ps2::gs::queue::Role::Vu;
+                    if (!ps2::render::vu_packet(1, r.body + sizeof g, g.qwc)) ps2::gs::queue::post(ps2::gs::queue::kGif, 1, g.qwc, r.body + sizeof g, g.qwc * 16);
+                    vu_ms += cpu_ms() - a;
+                    pending = true;
+                    if (++nposted % 32 == 0) drain();  // the ring is a FIFO: anything not on it waits for a drain first (below)
+                    continue;
+                }
+                drain();
                 ps2::gif::render(g.path, r.body + sizeof g, g.qwc);
             }
+            drain();
             ps2::gs::flush_and_wait();
-            const double dt = cpu_ms() - t0;
+            const double dt_all = cpu_ms() - t0, dt = dt_all - vu_ms;
             u64 hm, hp;
             hash_all(hm, hp);
             if (it > 0) { best = std::min(best, dt); total += dt; times.push_back(dt); }
+            if (native_mode) std::printf("  (VU-thread decode %.2f ms/frame, not counted)\n", vu_ms / std::max(1u, nframes));
             std::printf("loop %2d: %.2f ms CPU (%.2f ms/frame over %u frames) mem %016llX pic %016llX\n", it, dt, dt / std::max(1u, nframes), nframes, (unsigned long long)hm, (unsigned long long)hp);
         }
+        if (const char *pp = std::getenv("GSA_PPM")) {  // the displayed picture of the last loop as PPM
+            std::vector<std::uint32_t> rgba;
+            u32 w = 0, hh = 0;
+            if (ps2::gs::display(rgba, w, hh)) if (std::FILE *f = std::fopen(pp, "wb")) {
+                std::fprintf(f, "P6\n%u %u\n255\n", w, hh);
+                for (std::uint32_t v : rgba) { const unsigned char px[3] = {(unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16)}; std::fwrite(px, 1, 3, f); }
+                std::fclose(f);
+            }
+        }
+        if (native_mode) ps2::render::report();
         if (std::getenv("GSA_STATS")) ps2::gs::stats();
         if (prof) prof_dump(std::getenv("GSA_PROF"));
         if (loops > 1) {
