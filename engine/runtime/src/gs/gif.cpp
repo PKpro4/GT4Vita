@@ -135,13 +135,14 @@ void walk_fast(Path &p, const std::uint8_t *data, std::uint32_t qwc, Sink &sink)
 struct GsSink {
     int path;
     void tag(const Path &p, const Reg128 &q) {
+        gs::flush_image_stage();
         ++g_tags[path][p.flg];
         gs::g_state.q = 1.0f;
         if (((q.d[0] >> 46) & 1u) && p.flg == 0) gs::write(0x00, (q.d[0] >> 47) & 0x7FFu);
     }
-    void packed(std::uint32_t reg, const Reg128 &q) { gs::write_packed(reg, q); }
-    void reglist(std::uint32_t reg, std::uint64_t value) { gs::write(reg, value); }
-    void image(const std::uint8_t *data, std::uint32_t qwords) { gs::write_image(data, qwords); }
+    void packed(std::uint32_t reg, const Reg128 &q) { gs::flush_image_stage(); gs::write_packed(reg, q); }
+    void reglist(std::uint32_t reg, std::uint64_t value) { gs::flush_image_stage(); gs::write(reg, value); }
+    void image(const std::uint8_t *data, std::uint32_t qwords) { gs::stage_image(data, qwords); }
 };
 
 void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc) {
@@ -301,6 +302,8 @@ void render_reset() {
 
 void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
     GsSink sink{path};
+    // PS2_IMG_MERGE: a staged image run may only wait for more of its own tag; anything else flushes it first.
+    if (!(g_paths[path].active && g_paths[path].flg == 2)) gs::flush_image_stage();
     if (!g_paths[path].active && gs::native_packet(data, qwc)) {
         ++g_tags[path][0];
         return;

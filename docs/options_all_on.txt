@@ -72,3 +72,8 @@ PS2_GPU_FENCE=1
 # Worker W (showroom): longer ring spin before the 100 us sleep (6000 = about 150 us; 0 = off); per-draw statistics maps fed by every 8th draw only (PS2_DRAW_STATS_EVERY=1 = old, on by default)
 PS2_RING_SPIN_LONG=6000
 PS2_DRAW_STATS_EVERY=8
+
+# Worker P1 (GS emulation, all default off; PS2_SHADER_WARM needs bits from a "[hw] shader warm candidate" log line, so it is not set here)
+PS2_IMG_MERGE=1
+PS2_CLUT_SAME=1
+PS2_CLUT_SAME_CHECK=1

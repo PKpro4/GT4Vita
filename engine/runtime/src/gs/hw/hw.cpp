@@ -1873,6 +1873,7 @@ const Program *program(std::uint32_t bits) {
     p.id = link(kPrecision + kVertexShader, with_entry(defs + (flat ? "varying vec4 v_color;\nvoid main() { gl_FragColor = v_color / 255.0; }\n" : kFragmentShader), fb_fetch ? g_fetch.entry : std::string(), fb_fetch ? g_fetch.conv : std::string()), {"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
+    if (took > 1000.0) std::fprintf(stderr, "[hw] shader warm candidate: PS2_SHADER_WARM=%08X (took %.0f ms)\n", bits, took);
     std::fprintf(stderr, "[hw] shader %llu built in %.0f ms%s (bits %08X: tex %u tfx %u palette %u remap %u CLUT in target %u fetch %u date %u atst %u wrap %u %u lut %u zswap %u alpha index %u)\n",
                  static_cast<unsigned long long>(g_programs.size() + 1), took,
                  p.id ? "" : " FAILED", bits, bits & kTex ? 1u : 0u, (bits >> kTfxShift) & 3u, bits & kPalette ? 1u : 0u, bits & kRemap ? 1u : 0u,
@@ -1910,6 +1911,31 @@ const Program *program(std::uint32_t bits) {
 // of the raw read is found and undone), and two draws that each add 10 must add 20 (the
 // second reads what the first wrote). The first variant that passes is used.
 void texture_params(GLenum filter, GLenum wrap_s, GLenum wrap_t);
+
+// PS2_SHADER_WARM=bits[,bits...] (hex, default off): builds those programs while the renderer starts (the loading phase) instead of on
+// the first draw that needs them. The bits are the "bits XXXXXXXX" of a "[hw] shader N built in ... ms" line (every slow build also prints
+// "[hw] shader warm candidate"). Building a program only compiles and caches it; draws still pick it by the same bits, so the picture is
+// unchanged. Failed or unknown entries are skipped.
+void warm_shaders() {
+    const char *e = std::getenv("PS2_SHADER_WARM");
+    if (!e || !*e) return;
+    unsigned n = 0, ok = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const char *c = e; *c;) {
+        char *endp = nullptr;
+        const unsigned long v = std::strtoul(c, &endp, 16);
+        if (endp == c) {
+            ++c;
+            continue;
+        }
+        c = endp;
+        ++n;
+        if (program(static_cast<std::uint32_t>(v))) ++ok;
+    }
+    glUseProgram(0);
+    std::fprintf(stderr, "[hw] PS2_SHADER_WARM: %u programs requested, %u built, %.0f ms in all\n", n, ok,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
 
 void fetch_probe() {
     if (std::getenv("PS2_NO_FB_FETCH")) {
@@ -2093,6 +2119,7 @@ bool ensure() {
     std::fprintf(stderr, "[hw] GLES2 renderer: %s / %s\n", reinterpret_cast<const char *>(glGetString(GL_RENDERER)),
                  reinterpret_cast<const char *>(glGetString(GL_VERSION)));
     fetch_probe();
+    warm_shaders();
     g_ready = true;
     return true;
 }

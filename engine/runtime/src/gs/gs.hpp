@@ -67,6 +67,9 @@ void signal(std::uint32_t reg, std::uint64_t value);
 void note_transfer(std::uint32_t reg, std::uint64_t value);
 void write_packed(std::uint32_t reg, const Reg128 &q);
 void write_image(const std::uint8_t *data, std::uint32_t qwords);
+// PS2_IMG_MERGE: render-thread GIF walker only. stage_image collects pieces, flush_image_stage feeds them (call before anything else touches the GS).
+void stage_image(const std::uint8_t *data, std::uint32_t qwords);
+void flush_image_stage();
 void read_image(std::uint8_t *data, std::uint32_t qwords);
 void render_read_image(std::uint8_t *data, std::uint32_t qwords);
 void render_reset();

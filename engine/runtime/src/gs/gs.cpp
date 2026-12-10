@@ -643,6 +643,28 @@ void load_clut(std::uint64_t tex0) {
             std::uint32_t fresh[256];
             for (std::uint32_t i = 0; i < 256; ++i) fresh[i] = get<std::uint32_t>(base + kAt[i]) & mask;
             ++loads;
+            // PS2_CLUT_SAME_CHECK=1 (default off, only with PS2_CLUT_SAME=1): every 64th load, the 256 colours are also read the slow way
+            // (read_pixel, CSM1 order) and compared with the fast table read; a difference is logged as [gsdbg] CLUT_SAME MISMATCH.
+            static const bool check_on = [] {
+                const char *e = std::getenv("PS2_CLUT_SAME_CHECK");
+                return e && *e && *e != '0';
+            }();
+            if (check_on && !(loads & 63u)) {
+                static std::uint64_t checked = 0, bad = 0;
+                ++checked;
+                bool ok = true;
+                for (std::uint32_t i = 0; i < 256 && ok; ++i) {
+                    const std::uint32_t j = (i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
+                    ok = (read_pixel(cpsm == 0 ? PSMCT32 : cpsm, cbp, 1, j & 15u, j >> 4) & mask) == fresh[i];
+                }
+                if (!ok) {
+                    ++bad;
+                    std::fprintf(stderr, "[gsdbg] CLUT_SAME MISMATCH cbp %u cpsm %u (fast read differs from read_pixel), %llu of %llu checks\n", cbp, cpsm,
+                                 static_cast<unsigned long long>(bad), static_cast<unsigned long long>(checked));
+                }
+                if (!(checked & 255u))
+                    std::fprintf(stderr, "[gsdbg] CLUT_SAME check: %llu loads checked, %llu mismatches\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(bad));
+            }
             if (std::memcmp(fresh, g_state.clut, sizeof fresh) == 0) {
                 --g_clut_stamp;  // undo the bump above: nothing read the stamp since
                 ++same;
@@ -1817,6 +1839,56 @@ std::uint32_t write_packed_run(const std::uint8_t *data, std::uint32_t count, st
 
 void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(data, static_cast<std::size_t>(qwords) * 16); }
 
+// PS2_IMG_MERGE=1 (default off): consecutive pieces of one GIF image tag that arrive as separate posts (DMA chain pieces, avg 1.3 KB)
+// are collected on the render thread and fed to feed_image in one go. feed_image is an incremental state machine (g_transfer, g_carry), so
+// one big feed gives the same VRAM as many small ones; the only change is WHEN the writes land, hence the stage is flushed before anything
+// else runs (any GIF tag/register write, any non-GIF queue item, any other path's packet, the end of render_pending).
+namespace {
+std::vector<std::uint8_t> g_stage;
+std::uint64_t g_stage_pieces = 0, g_stage_feeds = 0, g_stage_bytes = 0, g_stage_fed_pieces = 0;
+std::uint32_t g_stage_n = 0;  // pieces in the stage now
+constexpr std::size_t kStageMax = 256u << 10;
+bool img_merge_on() {
+    static const bool b = [] {
+        const char *e = std::getenv("PS2_IMG_MERGE");
+        const bool on = e && *e && *e != '0';
+        std::fprintf(stderr, "[gs] PS2_IMG_MERGE %s (image pieces of one tag are fed together, stage <= %u KB)\n", on ? "on" : "off", static_cast<unsigned>(kStageMax >> 10));
+        return on;
+    }();
+    return b;
+}
+}  // namespace
+
+void flush_image_stage() {
+    if (g_stage.empty()) return;
+    ++g_stage_feeds;
+    g_stage_fed_pieces += g_stage_n;
+    g_stage_bytes += g_stage.size();
+    if (!(g_stage_feeds & 0x3FFFu))
+        std::fprintf(stderr, "[gsdbg] IMG_MERGE: %llu pieces staged into %llu feeds (%.1f per feed), %.1f MB\n", static_cast<unsigned long long>(g_stage_fed_pieces),
+                     static_cast<unsigned long long>(g_stage_feeds), static_cast<double>(g_stage_fed_pieces) / static_cast<double>(g_stage_feeds), static_cast<double>(g_stage_bytes) / 1e6);
+    feed_image(g_stage.data(), g_stage.size());
+    g_stage.clear();
+    g_stage_n = 0;
+}
+
+// For the render thread's GIF walker only (the stage is not thread safe).
+void stage_image(const std::uint8_t *data, std::uint32_t qwords) {
+    if (!img_merge_on() || queue::role() != queue::Role::Render) {
+        write_image(data, qwords);
+        return;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
+    if (g_stage.size() + bytes > kStageMax) flush_image_stage();
+    if (bytes >= kStageMax) {  // too big to stage: straight through
+        feed_image(data, bytes);
+        return;
+    }
+    g_stage.insert(g_stage.end(), data, data + bytes);
+    ++g_stage_n;
+    ++g_stage_pieces;
+}
+
 std::atomic<std::uint32_t> g_downloads{0};
 
 void read_image(std::uint8_t *data, std::uint32_t qwords) {
@@ -2182,8 +2254,10 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
     queue::Header h;
     const std::uint8_t *payload = nullptr;
     const std::uint64_t start = platform::clock_us();
+    struct StageGuard { ~StageGuard() { flush_image_stage(); } } stage_guard;  // PS2_IMG_MERGE: nothing stays staged past this call
     for (std::uint32_t n = 1; queue::render().peek(h, payload); ++n) {
         if (!(n & 7u) && static_cast<double>(platform::clock_us() - start) / 1000.0 > budget_ms) return Rendered::busy;
+        if (h.type != queue::kGif) flush_image_stage();
         bool presented = false, skipped = false;
         const std::uint64_t began = platform::clock_us();
         const RenderDoing doing(h.type == queue::kGif ? "GIF packets" : h.type == queue::kPresent ? "present" :
