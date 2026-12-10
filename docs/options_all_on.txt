@@ -82,6 +82,8 @@ PS2_P4_VIEWPORT=1
 PS2_P4_UNIFORMS=1
 PS2_P4_PROGRAM_MEMO=1
 PS2_P4_LEAN_DRAW=1
+PS2_GPU_BOUNCE=1
+PS2_TEX_SUBIMAGE=1
 
 # Low effects (default ON; =0 restores the old picture): the 128x256 map is redrawn every 4th frame, full-screen blended render-target post passes dropped (races only).
 PS2_LOW_FX=1

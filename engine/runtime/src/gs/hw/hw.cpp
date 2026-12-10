@@ -299,6 +299,23 @@ inline void tex_param(GLenum filter, GLenum ws, GLenum wt) {
 #define glBlendEquation(e) glcache::blend_equation1(e)
 #define glTexImage2D(...) (glcache::forget_texture_params(), glTexImage2D(__VA_ARGS__))
 
+// PS2_TEX_SUBIMAGE=1 (default off): a texture that already has this size is refilled with glTexSubImage2D instead of glTexImage2D
+// (vitaGL's glTexImage2D frees and reallocates the CDRAM block and copies; glTexSubImage2D keeps the block, but copies the whole
+// texture to a new block first when it was sampled in the last frames, so it only wins for textures idle for a while).
+// cw/ch: the size the bound texture was last given by this function (0 = none yet).
+static std::uint64_t g_subimage_saved = 0;
+static void tex_image_rgba(GLsizei w, GLsizei h, const void *px, std::uint16_t &cw, std::uint16_t &ch) {
+    static const bool on = std::getenv("PS2_TEX_SUBIMAGE") != nullptr && std::getenv("PS2_TEX_SUBIMAGE")[0] == '1';
+    if (on && cw == w && ch == h) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        ++g_subimage_saved;
+        return;
+    }
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    cw = w <= 65535 ? static_cast<std::uint16_t>(w) : 0;
+    ch = h <= 65535 ? static_cast<std::uint16_t>(h) : 0;
+}
+
 
 namespace ps2::gs::hw {
 
@@ -1072,6 +1089,7 @@ struct Texture {
     GLuint tex = 0;
     Span span;
     std::uint32_t stamp = 0, texels = 0;
+    std::uint16_t iw = 0, ih = 0;  // size given to the GL texture (PS2_TEX_SUBIMAGE)
     bool fingerprinted = false;
     std::uint64_t fingerprint = 0;  // of the span's bytes when decoded
     std::uint64_t dbg_hash = 0;     // PS2_GS_DEBUG: hash of the pixels uploaded
@@ -2287,7 +2305,8 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
         }
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, staging);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+        static std::uint16_t stg_w = 0, stg_h = 0;
+        tex_image_rgba(static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), g_pixels.data(), stg_w, stg_h);
         texture_params(t.scaled ? GL_LINEAR : GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);  // scaled: a (box) filter down to the target
         const GLuint fbo = g_slots[t.slot].fbo;
         gpu_drew(t);
@@ -2514,6 +2533,18 @@ void upload_needed(Target &t) {
 }
 
 // Hands the dirty pages among `want` to RAM (all of them by default).
+#ifdef __vita__
+// vitaGL fastpath patch (tools/vitagl-fastpath.patch): weak so an older libvitaGL still links.
+extern "C" GLboolean vglReadTexRect(GLint, GLint, GLsizei, GLsizei, void *, uint32_t) __attribute__((weak));
+extern "C" void vglReadTexRectStats(uint64_t *, uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
+// PS2_GPU_BOUNCE=1 (default off): a download reads the target through a GPU transfer into uncached RAM instead of reading CDRAM by CPU.
+const bool g_gpu_bounce = [] {
+    const char *e = std::getenv("PS2_GPU_BOUNCE");
+    return e && e[0] == '1';
+}();
+std::vector<std::uint32_t> g_bounce;
+#endif
+
 void download(Target &t, int why, Pages want = kAllPages) {
     if (!dirty_in(t, want)) return;
     // A CLUT or a CPU read of a scaled target needs its exact pixels, which GL no longer has: full size from now on.
@@ -2596,6 +2627,15 @@ void download(Target &t, int why, Pages want = kAllPages) {
 #ifdef __vita__
             const std::uint32_t *in = texels + static_cast<std::size_t>(y0) * t.gw + x0;
             std::uint32_t stride = t.gw;
+            bool bounced = false;
+            if (g_gpu_bounce && !t.scaled && vglReadTexRect) {
+                g_bounce.resize(static_cast<std::size_t>(w) * (y1 - y0));
+                if (vglReadTexRect(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), g_bounce.data(), w * 4)) {
+                    in = g_bounce.data();
+                    stride = w;
+                    bounced = true;
+                }
+            }
 #else
             const std::uint32_t *in;
             std::uint32_t stride = w;
@@ -2607,6 +2647,9 @@ void download(Target &t, int why, Pages want = kAllPages) {
             }
 #endif
             bool in_ram = false;  // rows already in cached memory (resampled)
+#ifdef __vita__
+            in_ram = bounced;
+#endif
             (void)in_ram;
             if (t.scaled) {
 #ifdef __vita__
@@ -3711,7 +3754,7 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             glBindTexture(GL_TEXTURE_2D, e.tex);
             {
                 const Timed timed_gl(g_us.teximage, "glTexImage2D");
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), 0, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels.data());
+                tex_image_rgba(static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), g_pixels.data(), e.iw, e.ih);
             }
             if (kw * kh <= 1024) ++g_count.decode_small;
             e.span = span;
@@ -5582,6 +5625,19 @@ void stats() {
                  (a.draw - b.draw) / 1e3, (a.decode - b.decode) / 1e3, (a.teximage - b.teximage) / 1e3, (a.copy - b.copy) / 1e3, (a.gl - b.gl) / 1e3, (a.fbo - b.fbo) / 1e3,
                  (a.upload - b.upload) / 1e3, (a.download - b.download) / 1e3, (a.wait - b.wait) / 1e3, (a.present - b.present) / 1e3);
     g_us_shown = g_us;
+    if (g_subimage_saved) std::fprintf(stderr, "[hw] texture reallocs avoided by PS2_TEX_SUBIMAGE: %llu\n", static_cast<unsigned long long>(g_subimage_saved));
+#ifdef __vita__
+    if (g_gpu_bounce && vglReadTexRectStats) {
+        static std::uint64_t pc = 0, pb = 0, px = 0, pcp = 0;
+        std::uint64_t c = 0, b = 0, x = 0, cp = 0;
+        vglReadTexRectStats(&c, &b, &x, &cp);
+        const std::uint64_t dc = c - pc, db = b - pb, dx = x - px, dcp = cp - pcp;
+        pc = c, pb = b, px = x, pcp = cp;
+        const double us = static_cast<double>(dx + dcp);
+        std::fprintf(stderr, "[hw] gpu bounce: %llu reads, %.2f MB, xfer %.1f ms, copy %.1f ms, %.1f MB/s\n", static_cast<unsigned long long>(dc), db / 1048576.0, dx / 1e3,
+                     dcp / 1e3, us > 0 ? db / 1048576.0 / (us / 1e6) : 0.0);
+    }
+#endif
     std::string why;
     for (int i = 0; i < kWhyCount; ++i) {
         const WhyCount &n = g_why[i], &o = g_why_shown[i];
