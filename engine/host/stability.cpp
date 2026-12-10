@@ -30,7 +30,7 @@ const char *const kKnown[] = {
 // Experimental switches: PS2_SAFE=1 removes them (they are off when absent).
 const char *const kExperimental[] = {"PS2_RENDERER",      "PS2_NATIVE_BATCH",  "PS2_STATE_CACHE",     "PS2_CLUT_CACHE",  "PS2_CLUT_SAME",
                                      "PS2_STATIC_MODELS", "PS2_GPU_EPOCH_WAIT", "PS2_GPU_FRESH_MERGE", "PS2_RENDER_SCALE", "PS2_CLUT_NOFLUSH",
-                                     "PS2_AUDIO_RT",      "PS2_HOT_CHECKHIT",   "PS2_HOT_SYMNAME",     "PS2_VU_MEMO",      "PS2_VU_CHECK_THROTTLE"};
+                                     "PS2_AUDIO_RT",      "PS2_HOT_CHECKHIT",   "PS2_HOT_SYMNAME",     "PS2_VU_MEMO",      "PS2_VU_CHECK_THROTTLE", "PS2_RING_SPIN_LONG", "PS2_GPU_FENCE"};
 // Switches that are on by default in the code: PS2_SAFE=1 sets them to 0.
 const char *const kDefaultOn[] = {"PS2_GL_CACHE", "PS2_ADAPTIVE_VSYNC", "PS2_DISC_CACHE", "PS2_RING_SPIN"};
 
