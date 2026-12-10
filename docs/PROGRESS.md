@@ -256,3 +256,10 @@ New `engine/host/stability.cpp/.hpp` (Vita build, started from `host/vita.cpp` a
 - Not done: no thread-priority or memory-pressure (free MB) eviction; unverified on a device.
 
 Worker R link fix: vu::memo_report_impl was declared inside an anonymous namespace but defined outside it (Vita link error); fixed. Vita (GT4Vita.vpk) and Linux (ps2run) both link. GPU transform: blocked as written in RENDERER_REWRITE.md; PS2_RENDER_SHADOW gives the data to unblock it.
+
+## Worker G (GPU waits before CPU reads)
+- Test 66 race window: 215 waits before download reads = 18.2 s of 30 s (85 ms each = the GPU's own queue, not a stall of its own), upload writes 69-122 waits 1.0-3.2 s. vitaGL has no fence (only sceGxmFinish), so the wait itself cannot be made async without patching vitaGL; the only cut that is safe from here is not waiting when the GPU holds no work on that target.
+- PS2_GPU_EPOCH_WAIT (already written in Test 65) is now default ON. The stripes (bottom-left gauge area) appear in test 66 with it off, so the "epoch wait causes stripes" suspicion is not supported. Off: PS2_GPU_EPOCH_WAIT=0.
+- New check (PS2_GS_DEBUG=1): every 32nd avoided download wait does glFinish afterwards and re-hashes the target's texels; a change logs "[gsdbg] STALE DOWNLOAD ..." and counts in "[gsdbg] GPU_EPOCH_WAIT: avoided / checks / STALE". If STALE > 0 a gpu_sampled/gpu_drew call is missing: fix that site or set PS2_GPU_EPOCH_WAIT=0.
+- Not done (needs a run or a vitaGL patch): async read-back with fence, CPU shadow copy per dirty rect, batching several reads into one wait. Biggest remaining downloads in test 66: CLUT downloads (pages 496-507, ~120 per 30 s) and "texture downloads (below)" of the 640x224 effect target at bp 4480.
+- Vita and Linux (ps2run) builds link. Edit: gs/hw/hw.cpp only (counters ew_*, g_wait_skipped, download()).

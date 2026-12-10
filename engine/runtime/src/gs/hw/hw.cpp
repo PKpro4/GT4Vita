@@ -67,6 +67,7 @@ struct Cnt {
     std::uint64_t sc_hits = 0, sc_misses = 0, sc_bad = 0;        // STATE_CACHE (CLUT hash memo)
     std::uint64_t su_hits = 0, su_misses = 0, su_bad = 0;        // STATE_CACHE (Setup per register combination)
     std::uint64_t tx_checks = 0, tx_bad = 0;                     // texture "unchanged" verdicts re-decoded and compared
+    std::uint64_t ew_skipped = 0, ew_checks = 0, ew_bad = 0;     // GPU_EPOCH_WAIT: waits avoided before downloads, sampled (glFinish + re-read), texels that differed
 } c;
 }  // namespace gsdbg
 
@@ -616,17 +617,21 @@ struct GpuNotes {
 } g_gpu_notes{}, g_gpu_notes_shown{};
 bool gpu_epoch_wait() {
     static const bool on = [] {
+        // Default ON since test 67: the stripes of tests 65/66 also showed with it OFF (test 66), so it is not their cause.
+        // PS2_GPU_EPOCH_WAIT=0 turns it off; PS2_GS_DEBUG=1 samples every 32nd avoided download wait and checks it.
         const char *e = std::getenv("PS2_GPU_EPOCH_WAIT");
-        return e && *e && *e != '0';
+        return !(e && *e == '0');
     }();
     return on;
 }
 void gpu_sampled(Target &t) { t.gpu_read_epoch = g_gpu_epoch; }
 void gpu_drew(Target &t) { t.gpu_write_epoch = g_gpu_epoch; }
 // The wait before the CPU reads (for_write false: GL writes must be done) or writes (GL reads and writes must be done) t.
+bool g_wait_skipped = false;  // the last gpu_wait_for returned without waiting although the GPU was busy
 void gpu_wait_for(const Target &t, bool cpu_writes, int who) {
+    g_wait_skipped = false;
     if (gpu_epoch_wait() && t.gpu_write_epoch != g_gpu_epoch && (!cpu_writes || t.gpu_read_epoch != g_gpu_epoch)) {
-        if (g_gpu_busy) ++g_gpu_notes.skipped[who];
+        if (g_gpu_busy) ++g_gpu_notes.skipped[who], g_wait_skipped = true;
         return;
     }
     const std::uint64_t before = g_us.wait;
@@ -2384,6 +2389,8 @@ void download(Target &t, int why, Pages want = kAllPages) {
     const Timed timed(g_us.download, "downloads from GL", true);
     const Timed timed_why(g_why[why].us, "downloads from GL");
     gpu_wait_for(t, false, 1);
+    // PS2_GS_DEBUG: every 32nd download whose GPU wait was avoided is checked: hash the rows, glFinish, hash again.
+    const bool ew_check = g_wait_skipped && (++gsdbg::c.ew_skipped % 32 == 0) && gsdbg::on();
     std::uint32_t pw, ph;
     page_dims(t.psm, pw, ph);
     const std::uint32_t per_row = pages_per_row(t), base = t.bp * 256;
@@ -2392,6 +2399,15 @@ void download(Target &t, int why, Pages want = kAllPages) {
     // buffer as large as the target.
     glBindTexture(GL_TEXTURE_2D, t.tex);
     const std::uint32_t *texels = static_cast<const std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D));
+    auto texel_hash = [&] {
+        std::uint64_t h = 1469598103934665603ull;
+        for (std::uint32_t y = 0; y < std::min<std::uint32_t>(t.h, t.gh); ++y) {
+            const std::uint32_t *row = texels + static_cast<std::size_t>(y) * t.gw;
+            for (std::uint32_t x = 0; x < std::min<std::uint32_t>(t.w, t.gw); x += 7) h = (h ^ row[x]) * 1099511628211ull;
+        }
+        return h;
+    };
+    const std::uint64_t ew_before = ew_check ? texel_hash() : 0;
 #else
     if (!g_read_fbo) glGenFramebuffers(1, &g_read_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, g_read_fbo);
@@ -2471,6 +2487,16 @@ void download(Target &t, int why, Pages want = kAllPages) {
         t.cols[r] &= ~cols;
         if (!t.cols[r]) t.dirty &= ~(1ull << r);
     }
+#ifdef __vita__
+    if (ew_check) {  // the wait was avoided: really wait now and see whether the texels moved under the copy
+        gpu_wait();
+        ++gsdbg::c.ew_checks;
+        if (texel_hash() != ew_before) {
+            ++gsdbg::c.ew_bad;
+            std::fprintf(stderr, "[gsdbg] STALE DOWNLOAD: target bp %u bw %u psm %02X (%s) changed while the GPU wait was skipped; last drawn: %s\n", t.bp, t.bw, t.psm, kWhyName[why], t.drew);
+        }
+    }
+#endif
     ++g_why[why].n;
     ++g_count.downloads;
     trace("  download from bp %u bw %u psm %02X pages %u-%u (%s), last drawn: %s", t.bp, t.bw, t.psm, want.lo, std::min(want.hi, 9999u), kWhyName[why], t.drew);
@@ -5396,6 +5422,7 @@ void stats() {
         std::fprintf(stderr, "[gsdbg] CLUT_SAME: %llu CPU CLUT loads so far, %llu with unchanged colours (stamp kept), CLUT stamp now %u\n", static_cast<unsigned long long>(g_clut_same_loads),
                      static_cast<unsigned long long>(g_clut_same_same), g_clut_stamp);
         std::fprintf(stderr, "[gsdbg] texture 'unchanged' verdicts re-decoded: %llu checked, %llu STALE\n", d(n.tx_checks, shown.tx_checks), d(n.tx_bad, shown.tx_bad));
+        std::fprintf(stderr, "[gsdbg] GPU_EPOCH_WAIT: %llu download waits avoided, %llu sampled checks (glFinish + re-hash), %llu STALE\n", d(n.ew_skipped, shown.ew_skipped), d(n.ew_checks, shown.ew_checks), d(n.ew_bad, shown.ew_bad));
         shown = n;
     }
     if (clut_cache_on()) {
