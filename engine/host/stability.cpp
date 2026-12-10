@@ -33,7 +33,7 @@ const char *const kExperimental[] = {"PS2_RENDERER",      "PS2_NATIVE_BATCH",  "
                                      "PS2_AUDIO_RT",      "PS2_HOT_CHECKHIT",   "PS2_HOT_SYMNAME",     "PS2_VU_MEMO",      "PS2_VU_CHECK_THROTTLE", "PS2_RING_SPIN_LONG", "PS2_GPU_FENCE",
                                      "PS2_IMG_MERGE",     "PS2_SHADER_WARM",   "PS2_RENDER_GPU_XFORM", "PS2_P4_VIEWPORT", "PS2_P4_UNIFORMS", "PS2_P4_PROGRAM_MEMO", "PS2_P4_LEAN_DRAW", "PS2_CAPTURE"};
 // Switches that are on by default in the code: PS2_SAFE=1 sets them to 0.
-const char *const kDefaultOn[] = {"PS2_GL_CACHE", "PS2_ADAPTIVE_VSYNC", "PS2_DISC_CACHE", "PS2_RING_SPIN"};
+const char *const kDefaultOn[] = {"PS2_GL_CACHE", "PS2_ADAPTIVE_VSYNC", "PS2_DISC_CACHE", "PS2_RING_SPIN", "PS2_LOW_FX"};
 
 int edit_distance(const std::string &a, const std::string &b) {
     std::vector<int> row(b.size() + 1);
