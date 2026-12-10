@@ -68,6 +68,7 @@ struct Cnt {
     std::uint64_t su_hits = 0, su_misses = 0, su_bad = 0;        // STATE_CACHE (Setup per register combination)
     std::uint64_t tx_checks = 0, tx_bad = 0;                     // texture "unchanged" verdicts re-decoded and compared
     std::uint64_t ew_skipped = 0, ew_checks = 0, ew_bad = 0;     // GPU_EPOCH_WAIT: waits avoided before downloads, sampled (glFinish + re-read), texels that differed
+    std::uint64_t fn_scene = 0, fn_done = 0, fn_fallback = 0, fn_us = 0;  // GPU_FENCE: waited for one scene, scene already done (no wait), fell back to glFinish, microseconds spent waiting for scenes
 } c;
 }  // namespace gsdbg
 
@@ -626,6 +627,48 @@ bool gpu_epoch_wait() {
 }
 void gpu_sampled(Target &t) { t.gpu_read_epoch = g_gpu_epoch; }
 void gpu_drew(Target &t) { t.gpu_write_epoch = g_gpu_epoch; }
+// PS2_GPU_FENCE=1 (default off, needs tools/vitagl-fence.patch in libvitaGL and PS2_GPU_EPOCH_WAIT on): a CPU READ of a target
+// waits for the one GXM scene that last drew into it (vitaGL's query_fence, written by the GPU when a scene's pixels are done)
+// instead of for the whole queue (glFinish). The scene hook (vitaGL, kind 0) tells which framebuffer each scene draws into;
+// the slot owner of that framebuffer gets the scene's fence value. A target with no known scene, or a wait over 2 s, falls
+// back to glFinish. PS2_GS_DEBUG=1 re-checks every 32nd avoided wait (the caller of gpu_wait_for) with a real glFinish + re-hash.
+namespace gpufence {
+#ifdef __vita__
+extern "C" uint32_t vglSceneFlush(void) __attribute__((weak));
+std::unordered_map<std::uint32_t, std::uint32_t> g_scene;  // target uid -> fence value of the last scene that drew into it
+bool on() {
+    static const bool v = [] {
+        const char *e = std::getenv("PS2_GPU_FENCE");
+        return e && *e == '1' && vglSceneFlush;
+    }();
+    return v;
+}
+// true: the GPU is done with every scene that drew into t, without a glFinish
+bool wait_scene(const Target &t) {
+    const auto it = g_scene.find(t.uid);
+    if (it == g_scene.end()) return false;
+    const std::uint32_t v = it->second;
+    volatile std::uint32_t *done = query_fence.address;
+    if (static_cast<std::int32_t>(*done - v) >= 0) {
+        ++gsdbg::c.fn_done;
+        return true;
+    }
+    const std::uint32_t cur = vglSceneFlush();  // ends the open scene (does not wait)
+    if (static_cast<std::int32_t>(v - cur) > 0) return false;
+    const std::uint64_t t0 = platform::clock_us();
+    while (static_cast<std::int32_t>(*done - v) < 0) {
+        if (platform::clock_us() - t0 > 2000000) return false;
+        sceKernelDelayThread(20);
+    }
+    ++gsdbg::c.fn_scene;
+    gsdbg::c.fn_us += platform::clock_us() - t0;
+    return true;
+}
+#else
+bool on() { return false; }
+bool wait_scene(const Target &) { return false; }
+#endif
+}  // namespace gpufence
 // The wait before the CPU reads (for_write false: GL writes must be done) or writes (GL reads and writes must be done) t.
 bool g_wait_skipped = false;  // the last gpu_wait_for returned without waiting although the GPU was busy
 void gpu_wait_for(const Target &t, bool cpu_writes, int who) {
@@ -633,6 +676,13 @@ void gpu_wait_for(const Target &t, bool cpu_writes, int who) {
     if (gpu_epoch_wait() && t.gpu_write_epoch != g_gpu_epoch && (!cpu_writes || t.gpu_read_epoch != g_gpu_epoch)) {
         if (g_gpu_busy) ++g_gpu_notes.skipped[who], g_wait_skipped = true;
         return;
+    }
+    if (!cpu_writes && g_gpu_busy && gpufence::on()) {
+        if (gpufence::wait_scene(t)) {
+            g_wait_skipped = true;  // the check in the caller then does a real glFinish and compares
+            return;
+        }
+        ++gsdbg::c.fn_fallback;
     }
     const std::uint64_t before = g_us.wait;
     const bool busy = g_gpu_busy;
@@ -1023,6 +1073,9 @@ GLuint g_last_fbo = 0;  // the framebuffer the last draw or page move went to (f
 // is its completion minus the later of the previous completion and its own submission, so idle
 // gaps are not counted. It answers what tests 41-48 could not: which targets the GPU spends its
 // time on. Only logging; PS2_NO_GPU_TIMES=1 turns it off.
+#ifdef __vita__
+void fence_scene_began(std::uint32_t fb, std::uint32_t value);  // PS2_GPU_FENCE, defined after g_slots
+#endif
 namespace gpu_time {
 #ifdef __vita__
 constexpr std::uint32_t kRing = 8192;
@@ -1050,6 +1103,7 @@ void hook(int kind, std::uint32_t value, std::uint32_t fb) {
         const auto it = fb ? g_fb_key.find(fb) : g_fb_key.end();
         s.value = value, s.sent = 0;
         s.key = !fb ? kDisplay : it == g_fb_key.end() ? kOther : it->second;
+        if (fb && gpufence::on()) fence_scene_began(fb, value);
     } else if (s.value == value) {
         s.sent = platform::clock_us();
     }
@@ -1071,7 +1125,10 @@ int poll(SceSize, void *) {
     return 0;
 }
 void start() {
-    if (std::getenv("PS2_NO_GPU_TIMES")) return;
+    if (std::getenv("PS2_NO_GPU_TIMES")) {
+        if (gpufence::on()) vgl_scene_hook = hook;  // the fence only needs the scene-begin notices
+        return;
+    }
     const SceUID th = sceKernelCreateThread("gt4_gpu_times", poll, 191, 0x2000, 0, 0, nullptr);
     if (th < 0 || sceKernelStartThread(th, 0, nullptr) < 0) {
         std::fprintf(stderr, "[hw] GPU times: no poll thread (0x%08X)\n", static_cast<unsigned>(th));
@@ -1143,6 +1200,16 @@ void report() {
 }
 }  // namespace gpu_time
 std::vector<Slot> g_slots;
+#ifdef __vita__
+// A scene begins on framebuffer fb and ends with fence value `value`: the slot's owner target is drawn into by it.
+void fence_scene_began(std::uint32_t fb, std::uint32_t value) {
+    for (const Slot &l : g_slots)
+        if (l.fbo == fb) {
+            if (l.owner) gpufence::g_scene[l.owner->uid] = value;
+            return;
+        }
+}
+#endif
 constexpr std::size_t kRenderTargets = 40, kSlots = 32;
 // Framebuffers deleted or resized during each of the last presented frames.
 constexpr int kDeletedFrames = 6;
@@ -5423,6 +5490,9 @@ void stats() {
                      static_cast<unsigned long long>(g_clut_same_same), g_clut_stamp);
         std::fprintf(stderr, "[gsdbg] texture 'unchanged' verdicts re-decoded: %llu checked, %llu STALE\n", d(n.tx_checks, shown.tx_checks), d(n.tx_bad, shown.tx_bad));
         std::fprintf(stderr, "[gsdbg] GPU_EPOCH_WAIT: %llu download waits avoided, %llu sampled checks (glFinish + re-hash), %llu STALE\n", d(n.ew_skipped, shown.ew_skipped), d(n.ew_checks, shown.ew_checks), d(n.ew_bad, shown.ew_bad));
+        if (gpufence::on())
+            std::fprintf(stderr, "[gsdbg] GPU_FENCE: %llu download waits ended at one scene (%.1f ms waiting), %llu already done, %llu fell back to glFinish\n", d(n.fn_scene, shown.fn_scene),
+                         static_cast<double>(d(n.fn_us, shown.fn_us)) / 1e3, d(n.fn_done, shown.fn_done), d(n.fn_fallback, shown.fn_fallback));
         shown = n;
     }
     if (clut_cache_on()) {

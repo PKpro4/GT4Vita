@@ -20,6 +20,7 @@
 # use depth stop loading and storing it on every scene;
 # and tools/vitagl-scene-hook.patch: vgl_scene_hook is told when each scene begins (with its
 # framebuffer) and is submitted, so hw.cpp can time every scene on the GPU from query_fence.
+# and tools/vitagl-fence.patch: vglSceneFlush() ends the open scene without sceGxmFinish and returns the fence value the GPU writes to query_fence (PS2_GPU_FENCE waits for one scene, not the queue).
 # VITAGL_SRC=<git url or local clone> overrides where it is cloned from.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -33,6 +34,7 @@ git -C "$dir" apply "$here/tools/vitagl-native-color.patch"
 git -C "$dir" apply "$here/tools/vitagl-finish.patch"
 git -C "$dir" apply "$here/tools/vitagl-depth-off.patch"
 git -C "$dir" apply "$here/tools/vitagl-scene-hook.patch"
+git -C "$dir" apply "$here/tools/vitagl-fence.patch"
 export VITASDK=/usr/local/vitasdk-hardfp  # the hardfp SDK, whatever the shell has set (as tools/build.sh)
 export PATH=$VITASDK/bin:$PATH
 make -C "$dir" clean > /dev/null

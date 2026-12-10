@@ -1,0 +1,24 @@
+diff --git a/source/gxm.c b/source/gxm.c
+index 5ee2edc..440394a 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -1030,6 +1030,19 @@ void glFinish(void) {
+ 	sceGxmFinish(gxm_context);
+ }
+ 
++// GT4Vita (PS2_GPU_FENCE): ends the open scene like glFinish does but does not wait. Returns the value the GPU
++// will have written to query_fence once everything issued so far is done; the caller polls
++// *query_fence.address (signed difference) for that value and so waits for one scene, not for the whole queue.
++uint32_t vglSceneFlush(void) {
++	if (needs_end_scene) {
++		scene_end();
++		needs_end_scene = GL_FALSE;
++		needs_scene_reset = GL_TRUE;
++	}
++	scene_not_flushed = GL_FALSE;
++	return query_fence.value;
++}
++
+ void glReleaseShaderCompiler(void) {
+ 	THREAD_SAFE()
+ 
