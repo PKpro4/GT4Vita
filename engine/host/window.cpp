@@ -10,6 +10,7 @@
 #if defined(__vita__) && defined(PS2_HW)
 #include <psp2/io/stat.h>
 #include <vitaGL.h>
+#include <psp2/display.h>
 #endif
 #ifdef __vita__
 #include <psp2/kernel/cpu.h>
@@ -110,11 +111,18 @@ void swap_adaptive() {
 #if defined(__vita__) && defined(PS2_HW)
 // PS2_CAPTURE=1: what the Vita is about to show (the back buffer, just before the swap), for comparing with capreplay's render.
 void capture_screenshot() {
-    constexpr int kW = 960, kH = 544;
-    static std::vector<std::uint8_t> pixels(static_cast<std::size_t>(kW) * kH * 4);
-    glFinish();
-    glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-    ps2::framecap::screenshot_submit(pixels.data(), kW, kH, true);
+    // The frame on screen now, straight from the display buffer: a plain memory copy. glFinish + glReadPixels
+    // here froze the game for ~6 s a shot in test 70 (vitaGL reads back slowly).
+    SceDisplayFrameBuf fb{};
+    fb.size = sizeof fb;
+    if (sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 || !fb.base || fb.width <= 0 || fb.height <= 0) return;
+    const int w = fb.width, h = fb.height, pitch = fb.pitch;
+    static std::vector<std::uint8_t> pixels;
+    pixels.resize(static_cast<std::size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y)
+        std::memcpy(pixels.data() + static_cast<std::size_t>(y) * w * 4, static_cast<const std::uint8_t *>(fb.base) + static_cast<std::size_t>(y) * pitch * 4,
+                    static_cast<std::size_t>(w) * 4);
+    ps2::framecap::screenshot_submit(pixels.data(), w, h, false);
 }
 
 // PS2_GS=hw on the Vita: vitaGL draws the frames, so no SDL renderer (it would claim GXM).

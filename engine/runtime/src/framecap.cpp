@@ -12,6 +12,9 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <vector>
+#include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -336,37 +339,52 @@ void write_tga(const char *path, const std::uint8_t *rgba, std::uint32_t w, std:
     head[14] = static_cast<std::uint8_t>(h), head[15] = static_cast<std::uint8_t>(h >> 8);
     head[16] = 24;
     head[17] = 0;
-    std::fwrite(head, 1, sizeof head, f);
-    std::vector<std::uint8_t> row(static_cast<std::size_t>(w) * 3);
+    // One buffer, one fwrite: a write per row was hundreds of slow card writes.
+    std::vector<std::uint8_t> out(sizeof head + static_cast<std::size_t>(w) * h * 3);
+    std::memcpy(out.data(), head, sizeof head);
+    std::uint8_t *o = out.data() + sizeof head;
     for (std::uint32_t y = 0; y < h; ++y) {
         const std::uint32_t src_y = bottom_up ? y : h - 1 - y;
         const std::uint8_t *p = rgba + static_cast<std::size_t>(src_y) * w * 4;
-        for (std::uint32_t x = 0; x < w; ++x) {
-            row[x * 3 + 0] = p[x * 4 + 2];
-            row[x * 3 + 1] = p[x * 4 + 1];
-            row[x * 3 + 2] = p[x * 4];
+        for (std::uint32_t x = 0; x < w; ++x, o += 3) {
+            o[0] = p[x * 4 + 2];
+            o[1] = p[x * 4 + 1];
+            o[2] = p[x * 4];
         }
-        std::fwrite(row.data(), 1, row.size(), f);
     }
+    std::fwrite(out.data(), 1, out.size(), f);
     std::fclose(f);
 }
 }  // namespace
 
+std::atomic<bool> g_shot_busy{false};
+
+// Encoding and writing run on a short-lived thread so the render thread only pays for one copy of the pixels.
+void write_tga_async(const char *path, const std::uint8_t *rgba, std::uint32_t w, std::uint32_t h, bool bottom_up) {
+    std::vector<std::uint8_t> copy(rgba, rgba + static_cast<std::size_t>(w) * h * 4);
+    std::string p = path;
+    g_shot_busy.store(true);
+    std::thread([copy = std::move(copy), p = std::move(p), w, h, bottom_up]() {
+        write_tga(p.c_str(), copy.data(), w, h, bottom_up);
+        std::fprintf(stderr, "[capture] shot %s %ux%u\n", p.c_str(), w, h);
+        g_shot_busy.store(false);
+    }).detach();
+}
+
 void screenshot_submit(const std::uint8_t *rgba, std::uint32_t width, std::uint32_t height, bool bottom_up) {
+    if (g_shot_busy.load()) return;  // previous shot still writing: skip this one rather than stall
     make_dir();
     char path[512];
     if (g_shots_left.load() > 0) {
         std::snprintf(path, sizeof path, "%s/cap_%03u_f%u.tga", dir(), g_shot_cap, g_shot_frame++);
         g_shots_left.fetch_sub(1);
-        write_tga(path, rgba, width, height, bottom_up);
-        std::fprintf(stderr, "[capture] shot %s %ux%u\n", path, width, height);
+        write_tga_async(path, rgba, width, height, bottom_up);
         return;
     }
     if (g_periodic.exchange(false)) {
         if (g_periodic_n >= kMaxShots) return;
         std::snprintf(path, sizeof path, "%s/shot_%04u.tga", dir(), g_periodic_n++);
-        write_tga(path, rgba, width, height, bottom_up);
-        std::fprintf(stderr, "[capture] shot %s %ux%u\n", path, width, height);
+        write_tga_async(path, rgba, width, height, bottom_up);
     }
 }
 
