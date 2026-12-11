@@ -1090,7 +1090,7 @@ void set_skip_fb(const char *e) {
         q = end + 1;
     }
 }
-std::unordered_map<std::string, std::uint64_t> g_write_from, g_move_from, g_texdown_from;  // ... and why textures download
+std::unordered_map<std::string, std::uint64_t> g_write_from, g_move_from, g_texdown_from, g_texcombo;  // ... and why textures download
 const char *const kWhyNotShort[13] = {"format", "16-bit", "width", "below", "mid-row", "past end", "?", "T8 region repeat", "zswap filtered", "T8 below",
                                       "T8 mid-page", "T8 past target", "T8 second target"};  // why CPU writes download; which targets hand pages over
 char g_write_desc[96];  // the image transfer before_write is handling
@@ -4081,7 +4081,14 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
         }
     }
     if (direct || remap) g_count.texdown_skipped += others.size();
-    else
+    for (std::size_t i = 0; i < others.size(); ++i) {  // which (target psm/bw -> texture psm/bw) pairs reach here, and what became of them
+        const bool fresh = !(direct || remap) && fresh_covers(*others[i].first, s.tbp, s.tbw, s.tpsm, x0, y0, kw, kh);
+        char key[160];
+        std::snprintf(key, sizeof key, "target psm %02X bw %u -> texture psm %02X bw %u: %s", others[i].first->psm, others[i].first->bw, s.tpsm, s.tbw,
+                      direct || remap ? "skipped, another target sampled in place" : fresh ? "fresh in RAM" : "DOWNLOAD");
+        ++g_texcombo[key];
+    }
+    if (!(direct || remap))
         for (std::size_t i = 0; i < others.size(); ++i) {
             const auto &o = others[i];
             if (fresh_covers(*o.first, s.tbp, s.tbw, s.tpsm, x0, y0, kw, kh)) {
@@ -6548,13 +6555,13 @@ void stats() {
         std::fprintf(stderr, "[hw] partial-mask batches since last: %s\n", line.c_str());
         g_partial_draws.clear();
     }
-    for (auto *m : {&g_write_from, &g_move_from, &g_texdown_from}) {
+    for (auto *m : {&g_write_from, &g_move_from, &g_texdown_from, &g_texcombo}) {
         if (m->empty()) continue;
         std::vector<std::pair<std::string, std::uint64_t>> v(m->begin(), m->end());
         std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
         std::string line;
         for (std::size_t i = 0; i < v.size() && i < 8; ++i) line += (line.empty() ? "" : "; ") + std::to_string(v[i].second) + " x " + v[i].first;
-        std::fprintf(stderr, "[hw] %s since last: %s\n", m == &g_write_from ? "CPU writes that read a target back" : m == &g_move_from ? "pages handed between targets" : "texture downloads by texture", line.c_str());
+        std::fprintf(stderr, "[hw] %s since last: %s\n", m == &g_write_from ? "CPU writes that read a target back" : m == &g_move_from ? "pages handed between targets" : m == &g_texcombo ? "texture-from-target reinterpretations by format pair" : "texture downloads by texture", line.c_str());
         m->clear();
     }
     if (!g_clut_from.empty()) {
