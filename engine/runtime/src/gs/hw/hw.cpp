@@ -1342,12 +1342,16 @@ struct Setup {
     std::uint32_t palv;
     // Not 0 (a fingerprint of Batch::lut, low bit set): the race colour filter's lookup, see filter_draw.
     std::uint32_t lut;
+    // PS2_TEX_ATLAS: not 0 = the texture is a slot of atlas page (atlas - 1); tbp/tbw/tw/th/wms/wmt/min/max are zeroed so that draws of different textures share a batch
+    // (every vertex carries its texel position in the page). See atlas_try.
+    std::uint32_t atlas;
 };
 
 struct GLVertex {
     float x, y, z;
     std::uint8_t r, g, b, a;
     float s, t, q, f;
+    float atl_a = 0, atl_b = 0, atl_c = 0, atl_d = 0;  // PS2_TEX_ATLAS (attribute 3): slot origin ax + 1024 * ay; region size kw + 512 * kh + 262144 * (wms + 2 * wmt); region origin x0 + 1024 * y0; s, t scale tw + 2048 * th
 };
 
 struct Batch {
@@ -1370,18 +1374,28 @@ struct BrkStats {
     std::uint64_t verts[kBrkCount] = {};
     std::map<std::uint32_t, std::uint64_t> diff;  // for kBrkSetup: set of differing groups
     std::uint64_t mp_atst = 0, mp_twice = 0, mp_alpha = 0, mp_depth = 0, mp_fetch = 0;
+    std::uint64_t seq_same = 0, seq_aba = 0, seq_recent8 = 0, seq_new = 0;  // texture key of the draw that broke the batch vs the batches before
+    std::uint64_t atl_pair[4] = {};  // state-change breaks by (old batch atlas, new draw atlas)
+    std::map<std::uint32_t, std::uint64_t> plain_kind;  // breaks to a draw that is not an atlas draw, by its texture kind
+    std::uint64_t atlas_only = 0;  // breaks whose only differences are tex addr/size and CLUT (an atlas alone would remove them)
 } g_brk;
 int g_brk_next = kBrkOther;
 std::uint32_t g_brk_diff = 0;
-enum { kDfTexAddr = 1, kDfClut = 2, kDfTexParam = 4, kDfBlend = 8, kDfAlphaTest = 16, kDfDepth = 32, kDfFrame = 64, kDfScissor = 128, kDfPrim = 256, kDfFilter = 512 };
-const char *const kDfName[10] = {"tex addr/size", "CLUT", "tex params", "blend", "alpha test/DATE", "depth", "frame", "scissor", "prim attrs", "filter lut"};
+enum { kDfTexAddr = 1, kDfClut = 2, kDfTexParam = 4, kDfBlend = 8, kDfAlphaTest = 16, kDfDepth = 32, kDfFrame = 64, kDfScissor = 128, kDfPrim = 256, kDfFilter = 512,
+       kDfTfx = 1024, kDfBilinear = 2048, kDfWrap = 4096, kDfTexA = 8192 };
+const char *const kDfName[14] = {"tex addr/size", "CLUT", "tex params(fog col)", "blend", "alpha test/DATE", "depth", "frame", "scissor", "prim attrs", "filter lut",
+                                 "tfx/tcc", "bilinear", "wrap/clamp", "TEXA/AEM"};
 std::uint32_t setup_diff(const Setup &a, const Setup &b) {
     std::uint32_t m = 0;
 #define NE(f) (a.f != b.f)
-    if (NE(tbp) || NE(tbw) || NE(tpsm) || NE(tw) || NE(th)) m |= kDfTexAddr;
+    if (NE(tbp) || NE(tbw) || NE(tpsm) || NE(tw) || NE(th) || NE(atlas)) m |= kDfTexAddr;
     if (NE(csa) || NE(clut) || NE(cpsm) || NE(gpu_clut)) m |= kDfClut;
     if (NE(lut)) m |= kDfFilter;
-    if (NE(tcc) || NE(tfx) || NE(bilinear) || NE(wms) || NE(wmt) || NE(minu) || NE(maxu) || NE(minv) || NE(maxv) || NE(ta0) || NE(ta1) || NE(aem) || NE(fogcol)) m |= kDfTexParam;
+    if (NE(tcc) || NE(tfx)) m |= kDfTfx;
+    if (NE(bilinear)) m |= kDfBilinear;
+    if (NE(wms) || NE(wmt) || NE(minu) || NE(maxu) || NE(minv) || NE(maxv)) m |= kDfWrap;
+    if (NE(ta0) || NE(ta1) || NE(aem)) m |= kDfTexA;
+    if (NE(fogcol)) m |= kDfTexParam;
     if (NE(abe) || NE(a) || NE(b) || NE(c) || NE(d) || NE(fix) || NE(pabe) || NE(colclamp) || NE(fba)) m |= kDfBlend;
     if (NE(ate) || NE(atst) || NE(aref) || NE(afail) || NE(date) || NE(datm)) m |= kDfAlphaTest;
     if (NE(zbp) || NE(zpsm) || NE(zmsk) || NE(zte) || NE(ztst)) m |= kDfDepth;
@@ -1391,9 +1405,24 @@ std::uint32_t setup_diff(const Setup &a, const Setup &b) {
 #undef NE
     return m;
 }
+inline std::uint64_t tex_key(const Setup &s) { return s.tme ? (std::uint64_t{s.tbp} << 32 | s.tpsm << 16 | s.tw << 8 | s.th) + 1 : 0; }
 inline void brk_setup(const Setup &a, const Setup &b) {
     g_brk_next = kBrkSetup;
     g_brk_diff = setup_diff(a, b);
+    static std::uint64_t ring[8] = {};
+    static unsigned rn = 0;
+    const std::uint64_t ka = tex_key(a), kb = tex_key(b);
+    if (!rn || ring[(rn - 1) & 7] != ka) ring[rn++ & 7] = ka;
+    if (kb == ka) ++g_brk.seq_same;
+    else if (rn >= 2 && ring[(rn - 2) & 7] == kb) ++g_brk.seq_aba;
+    else {
+        bool r = false;
+        for (unsigned i = 0; i < 8 && i < rn; ++i) r = r || ring[(rn - 1 - i) & 7] == kb;
+        ++(r ? g_brk.seq_recent8 : g_brk.seq_new);
+    }
+    if (g_brk_diff && !(g_brk_diff & ~(kDfTexAddr | kDfClut))) ++g_brk.atlas_only;
+    ++g_brk.atl_pair[(a.atlas ? 2 : 0) + (b.atlas ? 1 : 0)];
+    if (!b.atlas) ++g_brk.plain_kind[b.tme | b.tpsm << 1 | (b.tw > 8 || b.th > 8 ? 1u : 0u) << 9 | b.palv << 10 | b.bilinear << 11 | std::min(b.wms, 3u) << 12 | std::min(b.wmt, 3u) << 14 | (b.gpu_clut ? 1u : 0u) << 16 | (b.lut ? 1u : 0u) << 17 | b.fst << 18];
 }
 void note_program_pixels(std::uint32_t bits, const Batch &b, GLenum mode);
 
@@ -1414,6 +1443,17 @@ std::uint32_t z_max(std::uint32_t zpsm) {
     case PSMZ16: case PSMZ16S: return 0xFFFFu;
     default: return 0xFFFFFFFFu;
     }
+}
+
+// PS2_TEX_ATLAS=1 (default off): small indexed textures live in shared atlas pages, see atlas_try.
+bool atlas_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_TEX_ATLAS");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_TEX_ATLAS %s (small indexed textures share atlas pages: texture changes do not end batches; needs PS2_PAL_VTX)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
 }
 
 // PS2_PAL_VTX=1 (default off): see Setup::palv.
@@ -1591,7 +1631,8 @@ enum : std::uint32_t {
     kTex = 1u << 0, kTfxShift = 1, kTcc = 1u << 3, kFog = 1u << 4,
     kAtstShift = 5,                 // 0 none, 1 less, 2 lequal, 3 equal, 4 gequal, 5 greater, 6 notequal
     kWrapSShift = 8, kWrapTShift = 10, // 0 GL wrap, 1 repeat in the shader, 2 clamp to [lo, hi], 3 region repeat
-    kRgb24 = 1u << 12,              // alpha comes from TEXA (CT24 sampled from a CT32 target)
+    kRgb24 = 1u << 12,              // alpha comes from TEXA (CT24 sampled from a CT32 target); with kPalette (never otherwise): kAtlas
+    kAtlas = kRgb24,                // with kPalette: the texture is a slot of an atlas page (PS2_TEX_ATLAS): its place and size come per vertex (a_atl), wraps are per tap
     kCsrcShift = 13,                // factor c: 0 none, 1 As, 2 FIX
     kRgbOutShift = 15,              // 0 Cs, 1 Cs*c, 2 c, 3 Cs*(1-c)
     kAlphaC = 1u << 17,             // output alpha is c (the blend factor), not As
@@ -1609,6 +1650,35 @@ enum : std::uint32_t {
     kPalVtx = 1u << 31,             // with kPalette: the palette row comes per vertex (fog slot), Setup::palv
     kMaskBits = 1u << 30,           // with kFetch: FBMSK keeps single bits (band); without, each byte is kept whole or not (mix)
 };
+
+// The atlas variant: also carries the slot (x, y, width, height of the texture in its page) to the fragment shader.
+const char *kVertexShaderAtlas = R"(
+attribute vec3 a_pos;
+attribute vec4 a_color;
+attribute vec4 a_tex;
+attribute vec4 a_atl;
+uniform vec4 u_xform;
+varying vec4 v_color;
+varying vec4 v_tex;
+varying vec4 v_atl;
+varying vec3 v_atl2;
+varying vec2 v_atl3;
+void main() {
+    v_color = a_color;
+    v_tex = a_tex;
+    float ay = floor(a_atl.x / 1024.0);
+    float md = floor(a_atl.y / 262144.0);
+    float kb = a_atl.y - md * 262144.0;
+    float kh = floor(kb / 512.0);
+    float y0 = floor(a_atl.z / 1024.0);
+    v_atl = vec4(a_atl.x - ay * 1024.0, ay, kb - kh * 512.0, kh);
+    v_atl2 = vec3(md, a_atl.z - y0 * 1024.0, y0);
+    float sh = floor(a_atl.w / 2048.0);
+    v_atl3 = vec2(a_atl.w - sh * 2048.0, sh);
+    gl_Position = vec4(a_pos.x * u_xform.x - 1.0, a_pos.y * u_xform.y - 1.0, a_pos.z * 2.0 - 1.0, 1.0);
+    gl_PointSize = 1.0;
+}
+)";
 
 const char *kVertexShader = R"(
 attribute vec3 a_pos;
@@ -1628,6 +1698,11 @@ void main() {
 const char *kFragmentShader = R"(
 varying vec4 v_color;
 varying vec4 v_tex;
+#if ATLAS
+varying vec4 v_atl;
+varying vec3 v_atl2;
+varying vec2 v_atl3;
+#endif
 uniform sampler2D u_tex;
 uniform sampler2D u_dst;
 uniform sampler2D u_pal;    // palettes, one per row of 256 texels
@@ -1714,7 +1789,18 @@ vec2 pal_tap(vec2 p) {
 }
 #elif PALETTE
 float pal_index(vec2 texel) { return floor(texture2D(u_tex, texel * u_st.zw).r * 255.0 + 0.5); }
+#if ATLAS
+// An atlas texture: the tap (a texel centre of the texture) is wrapped or clamped to the texture's region, then moved to its slot.
+float atl_axis(float x, float size, float clamped) { return clamped > 0.5 ? clamp(x, 0.5, size - 0.5) : pmod(x, size); }
+vec2 pal_tap(vec2 p) {
+    vec4 a = floor(v_atl + 0.5);
+    vec3 e = floor(v_atl2 + 0.5);  // wms + 2 * wmt (0 REPEAT, 1 CLAMP, clamps within the region), then the region's origin in the texture
+    float mt = floor(e.x / 2.0);
+    return vec2(atl_axis(p.x - e.y, a.z, e.x - 2.0 * mt), atl_axis(p.y - e.z, a.w, mt)) + a.xy;
+}
+#else
 vec2 pal_tap(vec2 p) { return p; }
+#endif
 #endif
 #if PALETTE && PALTARGET
 // u_pal is the target holding the CLUT: 16 x 16 pixels from u_pc.xy, entries 8-15 and 16-23
@@ -1737,18 +1823,26 @@ vec4 pal_colour(float i) { return texture2D(u_pal, vec2((i + 0.5) / 256.0, u_pal
 void main() {
     vec4 c = floor(v_color * 255.0 + 0.01);
 #if TEX
+#if ATLAS
+    vec2 uv = v_tex.xy / v_tex.z * floor(v_atl3 + 0.5);  // the texture's size (ST), 1 (UV): as the plain path's u_st
+#else
     vec2 uv = v_tex.xy / v_tex.z * u_st.xy;
+#endif
 #if NEAREST
     uv = floor(uv + 0.001) + 0.5;
 #endif
+#if !ATLAS
     uv.x = wrap(uv.x, u_wrap.x, u_wrap.z, u_off.z, WRAPS);
     uv.y = wrap(uv.y, u_wrap.y, u_wrap.w, u_off.w, WRAPT);
+#endif
 #if ZSWAP
     // Within each 64 x 32 page the GS keeps Z-format block (x, y) where the colour formats keep
     // block (x ^ 32, y ^ 16): texel u, v of the one is pixel u ^ 32, v ^ 16 of the other.
     uv += vec2(pmod(floor(uv.x / 32.0), 2.0) < 0.5 ? 32.0 : -32.0, pmod(floor(uv.y / 16.0), 2.0) < 0.5 ? 16.0 : -16.0);
 #endif
-#if PALETTE && NEAREST
+#if PALETTE && NEAREST && ATLAS
+    vec4 tx = floor(pal_colour(pal_index(pal_tap(uv))) * 255.0 + 0.5);
+#elif PALETTE && NEAREST
     vec4 tx = floor(pal_colour(pal_index(uv + u_off.xy)) * 255.0 + 0.5);
 #elif PALETTE
     // Filtering indices would blend indices: look up the four texels' colours, then blend.
@@ -2001,7 +2095,8 @@ const Program *program(std::uint32_t bits) {
     def("ATST", (bits >> kAtstShift) & 7u);
     def("WRAPS", (bits >> kWrapSShift) & 3u);
     def("WRAPT", (bits >> kWrapTShift) & 3u);
-    def("RGB24", bits & kRgb24 ? 1 : 0);
+    def("RGB24", (bits & kRgb24) && !(bits & kPalette) ? 1 : 0);
+    def("ATLAS", (bits & kAtlas) && (bits & kPalette) ? 1 : 0);
     def("CSRC", (bits >> kCsrcShift) & 3u);
     def("RGBOUT", (bits >> kRgbOutShift) & 3u);
     def("ALPHAC", bits & kAlphaC ? 1 : 0);
@@ -2022,7 +2117,9 @@ const Program *program(std::uint32_t bits) {
     // PS2_GL_FLAT=1: every draw uses a flat vertex-colour shader (no texture, blend or CLUT work), to
     // separate shading cost from scene/sync cost when measuring. The picture is wrong on purpose.
     const bool flat = (bits & kFlat) != 0;
-    p.id = link(kPrecision + kVertexShader, with_entry(defs + (flat ? "varying vec4 v_color;\nvoid main() { gl_FragColor = v_color / 255.0; }\n" : kFragmentShader), fb_fetch ? g_fetch.entry : std::string(), fb_fetch ? g_fetch.conv : std::string()), {"a_pos", "a_color", "a_tex"});
+    const bool atlas_prog = (bits & kAtlas) && (bits & kPalette);
+    p.id = link(kPrecision + (atlas_prog ? kVertexShaderAtlas : kVertexShader), with_entry(defs + (flat ? "varying vec4 v_color;\nvoid main() { gl_FragColor = v_color / 255.0; }\n" : kFragmentShader), fb_fetch ? g_fetch.entry : std::string(), fb_fetch ? g_fetch.conv : std::string()),
+                atlas_prog ? std::vector<const char *>{"a_pos", "a_color", "a_tex", "a_atl"} : std::vector<const char *>{"a_pos", "a_color", "a_tex"});
     const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     g_compile_ms += took;
     if (took > 1000.0) std::fprintf(stderr, "[hw] shader warm candidate: PS2_SHADER_WARM=%08X (took %.0f ms)\n", bits, took);
@@ -3870,6 +3967,162 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
     return true;
 }
 
+
+// ---------------------------------------------------------------- texture atlas (PS2_TEX_ATLAS)
+// A draw of a small indexed texture (PSMT8/PSMT4, at most 256 x 256, from RAM, palette per vertex) does not bind its own GL texture: the
+// indices are decoded at draw time into a slot of a shared page and every vertex names its slot (attribute 3: place and size), so draws of different
+// textures share a batch and one GL bind. The shader wraps (REPEAT) or clamps (CLAMP) each tap to the texture's own size before moving it to the slot,
+// so nothing bleeds between slots and no border is needed; region clamp/repeat and anything sampled from a target take the old path.
+// A slot is never rewritten while it may be read: changed content takes a new slot.
+bool batch_hits_span(std::uint32_t first, std::uint32_t end);
+constexpr std::uint32_t kAtlasSize = 1024;
+struct AtlasPage {
+    GLuint tex = 0;
+    std::uint32_t gen = 1;           // moves on when the page is handed out again
+    std::uint32_t sx = 0, sy = 0, shelf = 0;  // next free spot, height of the current shelf
+};
+struct AtlasSlot {
+    int page = -1;
+    std::uint32_t gen = 0, ax = 0, ay = 0;  // texel (x0, y0) of the texture (its region) in the page
+    std::uint32_t x0 = 0, y0 = 0, kw = 0, kh = 0;  // the region kept
+    Span span;
+    std::uint32_t stamp = 0;
+    bool fingerprinted = false;
+    std::uint64_t fingerprint = 0;
+};
+std::vector<AtlasPage> g_atlas_pages;
+std::unordered_map<TexKey, AtlasSlot, TexHash> g_atlas_slots;
+unsigned g_atlas_next = 0;  // the page slots are made in
+struct AtlasStats {
+    std::uint64_t draws = 0, fb_target = 0, fb_other = 0, slots = 0, resets = 0, same = 0, texels = 0;
+} g_atl;
+
+unsigned atlas_pages_max() {
+    static const unsigned n = [] {
+        const char *e = std::getenv("PS2_TEX_ATLAS_PAGES");
+        const long v = e && *e ? std::strtol(e, nullptr, 10) : 6;
+        return v < 1 ? 1u : v > 8 ? 8u : static_cast<unsigned>(v);
+    }();
+    return n;
+}
+
+// A w x h block (borders included) in some page: the page, x, y. May draw the open batch and wait for the GPU when it hands a page out again.
+bool atlas_alloc(std::uint32_t w, std::uint32_t h, int &page, std::uint32_t &x, std::uint32_t &y) {
+    const auto fit = [&](AtlasPage &pg) {
+        if (pg.sx + w > kAtlasSize) pg.sx = 0, pg.sy += pg.shelf, pg.shelf = 0;
+        if (pg.sy + h > kAtlasSize) return false;
+        x = pg.sx, y = pg.sy;
+        pg.sx += w;
+        pg.shelf = std::max(pg.shelf, h);
+        return true;
+    };
+    if (!g_atlas_pages.empty() && fit(g_atlas_pages[g_atlas_next])) {
+        page = static_cast<int>(g_atlas_next);
+        return true;
+    }
+    if (g_atlas_pages.size() < atlas_pages_max()) {
+        AtlasPage pg;
+        glGenTextures(1, &pg.tex);
+        glBindTexture(GL_TEXTURE_2D, pg.tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kAtlasSize, kAtlasSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+        g_atlas_pages.push_back(pg);
+        g_atlas_next = static_cast<unsigned>(g_atlas_pages.size() - 1);
+    } else {
+        // All pages are full: the one after the current (the oldest) is handed out again.
+        flush();  // the open batch may name its slots
+        gpu_wait();
+        AtlasPage &pg = g_atlas_pages[(g_atlas_next + 1) % g_atlas_pages.size()];
+        ++pg.gen;
+        pg.sx = pg.sy = pg.shelf = 0;
+        g_atlas_next = (g_atlas_next + 1) % static_cast<unsigned>(g_atlas_pages.size());
+        ++g_atl.resets;
+    }
+    page = static_cast<int>(g_atlas_next);
+    return fit(g_atlas_pages[g_atlas_next]);
+}
+
+// The slot of the texture `s` reads (decoded now when it is new or its RAM changed), or null when it cannot be an atlas texture now.
+AtlasSlot *atlas_slot(const Setup &s) {
+    const std::uint32_t tw = 1u << s.tw, th = 1u << s.th;
+    // A region clamp keeps only MINU..MAXU, MINV..MAXV (as bind_texture does).
+    std::uint32_t x0 = 0, y0 = 0, x1 = tw, y1 = th;
+    if (s.wms == 2) x0 = s.minu, x1 = s.maxu + 1;
+    if (s.wmt == 2) y0 = s.minv, y1 = s.maxv + 1;
+    if (x1 > tw || y1 > th || x0 >= x1 || y0 >= y1) return ++g_atl.fb_other, nullptr;
+    const std::uint32_t kw = x1 - x0, kh = y1 - y0;
+    if (kw > 256 || kh > 256) return ++g_atl.fb_other, nullptr;
+    apply_written();
+    const Span span = span_of(s.tbp, s.tbw, s.tpsm, x0, y0, kw, kh);
+    // Pending draws of the open batch (not yet in any target's dirty pages) may have drawn over the texture: the old path ends the batch first.
+    if (batch_hits_span(span.first, span.end)) return ++g_atl.fb_target, nullptr;
+    // A texture over the pages this draw draws into must be sampled from GL after the draws before it (the old path ends the batch between them): not here.
+    if (span_of(s.fbp, s.fbw, s.fpsm, 0, 0, std::max<std::uint32_t>(s.fbw, 1) * 64, s.scay1 + 1).hits(span.first, span.end)) return ++g_atl.fb_target, nullptr;
+    for (auto &tp : g_targets)
+        if (tp->dirty && tp->span.hits(span.first, span.end) && dirty_in(*tp, pages_in(*tp, span.first, span.end))) return ++g_atl.fb_target, nullptr;  // GL holds newer pixels there: the old path samples them in place
+    const TexKey key{s.tbp, s.tbw, s.tpsm, s.tw, s.th, 0, 0, 0, 0, 0, 0, x0, y0, x1, y1, 1};
+    AtlasSlot &e = g_atlas_slots[key];
+    const bool valid = e.page >= 0 && g_atlas_pages[static_cast<std::size_t>(e.page)].gen == e.gen;
+    if (valid && unchanged(e.span, e.stamp)) return &e;
+    const std::uint32_t bits = s.tpsm == PSMT4 ? 4 : 8;
+    const bool cheap = span.end > span.first && span.end - span.first <= static_cast<std::uint64_t>(kw) * kh * bits / 8 * 2 + kPage;
+    const std::uint64_t print = cheap ? fingerprint(span) : 0;
+    if (valid && cheap && e.fingerprinted && print == e.fingerprint) {
+        e.stamp = g_clock;
+        ++g_atl.same;
+        return &e;
+    }
+    const Timed timed(g_us.decode, "texture decodes");
+    std::vector<std::uint32_t> &blk = g_pixels;
+    blk.resize(static_cast<std::size_t>(kw) * kh);
+    const std::uint32_t mask = s.tpsm == PSMT8 ? 255u : 15u;
+    for (std::uint32_t y = 0; y < kh; ++y) {
+        std::uint32_t *row = &blk[static_cast<std::size_t>(y) * kw];
+        read_row(s.tpsm, s.tbp, s.tbw, x0, y0 + y, kw, row);
+        for (std::uint32_t i = 0; i < kw; ++i) row[i] &= mask;
+    }
+    int page = 0;
+    std::uint32_t x = 0, y = 0;
+    if (!atlas_alloc(kw, kh, page, x, y)) return ++g_atl.fb_other, nullptr;
+    glBindTexture(GL_TEXTURE_2D, g_atlas_pages[static_cast<std::size_t>(page)].tex);
+#ifdef __vita__
+    {
+        std::uint32_t *out = static_cast<std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D)) + static_cast<std::size_t>(y) * kAtlasSize + x;
+        for (std::uint32_t r = 0; r < kh; ++r) std::memcpy(out + static_cast<std::size_t>(r) * kAtlasSize, &blk[static_cast<std::size_t>(r) * kw], kw * sizeof(std::uint32_t));
+    }
+#else
+    glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(x), static_cast<GLint>(y), static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), GL_RGBA, GL_UNSIGNED_BYTE, blk.data());
+#endif
+    e.page = page;
+    e.gen = g_atlas_pages[static_cast<std::size_t>(page)].gen;
+    e.ax = x, e.ay = y;
+    e.x0 = x0, e.y0 = y0, e.kw = kw, e.kh = kh;
+    e.span = span;
+    e.stamp = g_clock;
+    e.fingerprinted = cheap;
+    e.fingerprint = print;
+    ++g_atl.slots;
+    g_atl.texels += static_cast<std::uint64_t>(kw) * kh;
+    ++g_count.decodes;
+    g_count.decode_px += static_cast<std::uint64_t>(kw) * kh;
+    return &e;
+}
+
+// For a draw with setup `s`: true when it joins the atlas; `out` is then the Setup to batch it under and `slot` where its texture is.
+bool atlas_try(const Setup &s, std::uint32_t prim, int count, Setup &out, AtlasSlot *&slot) {
+    if (!s.tme || !s.palv || s.lut || s.gpu_clut || s.kind != 2 || prim < 3 || (prim < 6 && count < 3)) return false;
+    if ((s.tpsm != PSMT8 && s.tpsm != PSMT4) || s.wms > 2 || s.wmt > 2) return false;
+
+    slot = atlas_slot(s);
+    if (!slot) return false;
+    out = s;
+    out.tbp = out.tbw = out.tw = out.th = out.wms = out.wmt = out.minu = out.maxu = out.minv = out.maxv = 0;
+    out.csa = out.cpsm = 0;  // the palette row is per vertex (palv): which CLUT part and format only matter to palv_index
+    out.atlas = static_cast<std::uint32_t>(slot->page) + 1;
+    ++g_atl.draws;
+    return true;
+}
+
 // ---------------------------------------------------------------- blending
 
 struct Blend {
@@ -4017,7 +4270,13 @@ void run(Batch &b) {
     Target *t = find_target(s.fbp, s.fbw, cls, static_cast<std::uint32_t>(bottom) + 1);
     if (!t) return;
     Bound tex;
-    if (s.tme && !bind_texture(s, *t, tex)) return;
+    if (s.tme && s.atlas) {
+        tex.tex = g_atlas_pages[s.atlas - 1].tex;
+        tex.norm_w = tex.norm_h = 1.0f / static_cast<float>(kAtlasSize);
+        tex.palette = true;
+    } else if (s.tme && !bind_texture(s, *t, tex)) {
+        return;
+    }
     const float lut_row = s.lut ? palette_row(b.lut) : 0.0f;
     if (s.zte && !s.zmsk) {
         const Span z = span_of(s.zbp, s.fbw, s.zpsm, 0, 0, t->w, t->h);
@@ -4079,8 +4338,9 @@ void run(Batch &b) {
         common |= kTex | (s.tfx << kTfxShift) | (s.tcc ? kTcc : 0u) | (tex.rgb24 ? kRgb24 : 0u) | (s.bilinear ? 0u : kNearest) | (tex.palette ? kPalette : 0u) |
                   (tex.remap ? kRemap : 0u) | (tex.pal_tex ? kPalTarget : 0u) | (s.lut ? kLut : 0u) | (tex.zswap ? kZSwap : 0u) |
                   (tex.alpha_index ? kAlphaIdx : 0u) | (s.palv && tex.palette && !tex.pal_tex ? kPalVtx : 0u);
-        common |= static_cast<std::uint32_t>(wrap_mode(s.wms, tex.direct || tex.remap)) << kWrapSShift;
+        common |= static_cast<std::uint32_t>(wrap_mode(s.wms, tex.direct || tex.remap)) << kWrapSShift;  // atlas: wms = wmt = 0 here, the modes are per vertex
         common |= static_cast<std::uint32_t>(wrap_mode(s.wmt, tex.direct || tex.remap)) << kWrapTShift;
+        if (s.atlas) common |= kAtlas;
     }
     if (s.fge) common |= kFog;
     if (s.fba) common |= kFba;
@@ -4229,7 +4489,7 @@ void run(Batch &b) {
         }
         glBindTexture(GL_TEXTURE_2D, tex.tex);
         const GLenum filter = (s.bilinear && !tex.palette) || tex.scaled_src ? GL_LINEAR : GL_NEAREST;
-        const auto gl_wrap = [&](std::uint32_t wm) { return !tex.direct && !tex.remap && wm == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE; };
+        const auto gl_wrap = [&](std::uint32_t wm) { return !tex.direct && !tex.remap && !s.atlas && wm == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE; };
         texture_params(filter, gl_wrap(s.wms), gl_wrap(s.wmt));
     }
 
@@ -4240,6 +4500,10 @@ void run(Batch &b) {
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
+    if (s.atlas) {
+        glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(GLVertex), &v->atl_a);
+        glEnableVertexAttribArray(3);
+    }
     const GLenum mode = s.kind == 0 ? GL_POINTS : s.kind == 1 ? GL_LINES : GL_TRIANGLES;
 
     const float tw = static_cast<float>(1u << s.tw), th = static_cast<float>(1u << s.th);
@@ -4258,7 +4522,7 @@ void run(Batch &b) {
         bounds(s.wms, s.minu, s.maxu, tw, lo_s, hi_s);
         bounds(s.wmt, s.minv, s.maxv, th, lo_t, hi_t);
     }
-    const float st_x = s.fst ? 1.0f : tw, st_y = s.fst ? 1.0f : th;
+    const float st_x = s.fst || s.atlas ? 1.0f : tw, st_y = s.fst || s.atlas ? 1.0f : th;  // atlas: the vertices hold texels
 
     const std::uint64_t gl_start = platform::clock_us();
     const char *const doing_before = g_render_doing.exchange("GL draw calls", std::memory_order_relaxed);
@@ -4331,6 +4595,7 @@ void run(Batch &b) {
         ++g_count.passes;
         note_program_pixels(p.bits, b, mode);
     }
+    if (s.atlas) glDisableVertexAttribArray(3);
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     g_us.gl += platform::clock_us() - gl_start;
@@ -4910,7 +5175,7 @@ void update_setup(const State &st) {
     g_generation = g_setup_generation;
     const Setup s = make_setup_cached(st);
     // The race colour filter's draws do not end a batch (filter_draw takes them, or draw() ends it).
-    if (g_batch.open && std::memcmp(&s, &g_batch.s, sizeof s) != 0 && !filter_shaped(st, s)) brk_setup(g_batch.s, s), flush();
+    if (g_batch.open && !g_batch.s.atlas && std::memcmp(&s, &g_batch.s, sizeof s) != 0 && !filter_shaped(st, s)) brk_setup(g_batch.s, s), flush();  // an atlas batch is judged per draw (it holds a Setup no state ever is)
     g_setup = s;
     if (!++g_setup_serial) ++g_setup_serial;
 }
@@ -5069,17 +5334,22 @@ void draw(const State &st, const Vertex *v, int count) {
     const std::uint32_t palv_row = g_setup.palv ? palv_index(g_setup) : 0u;
     const std::uint32_t palv_base = palv_row / kPalvGroup * kPalvGroup;
     Batch &b = g_batch;
+    // PS2_TEX_ATLAS: a draw of a small indexed texture is batched under a Setup without the texture's address (its slot is in the vertices).
+    Setup atl_setup;
+    AtlasSlot *atl_slot = nullptr;
+    const bool atl = atlas_on() && atlas_try(g_setup, static_cast<std::uint32_t>(st.prim) & 7u, count, atl_setup, atl_slot);
+    const Setup &gsu = atl ? atl_setup : g_setup;
     if (b.open && b.s.palv && g_setup.palv && b.palbase != palv_base) g_brk_next = kBrkPalGroup, flush();
     if (b.open) {
-        if (!fast || g_batch_serial != g_setup_serial) {
-            if (std::memcmp(&b.s, &g_setup, sizeof g_setup) != 0) brk_setup(b.s, g_setup), flush();
-            else g_batch_serial = g_setup_serial;  // equal: the batch holds this Setup (a no-op for the old path, which never reads it)
+        if (atl || !fast || g_batch_serial != g_setup_serial) {
+            if (std::memcmp(&b.s, &gsu, sizeof gsu) != 0) brk_setup(b.s, gsu), flush();
+            else if (!atl) g_batch_serial = g_setup_serial;  // equal: the batch holds this Setup (a no-op for the old path, which never reads it)
         }
     }
     if (!b.open) {
         b.open = true;
-        g_batch_serial = g_setup_serial;
-        b.s = g_setup;
+        g_batch_serial = atl ? 0u : g_setup_serial;  // 0: no Setup serial matches (an atlas batch holds a Setup g_setup never was)
+        b.s = gsu;
         b.palbase = palv_base;
         if (fast && b.v.capacity() == 0) b.v.reserve(8192);
         b.minx = b.miny = 1e9f;
@@ -5127,6 +5397,18 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     default:
         break;
+    }
+    if (atl) {
+        // The slot, its region, the wrap modes and the s, t scale ride in attribute 3.
+        const float tw = static_cast<float>(1u << g_setup.tw), th = static_cast<float>(1u << g_setup.th);
+        const float pa = static_cast<float>(atl_slot->ax + 1024u * atl_slot->ay);
+        const float pb = static_cast<float>(atl_slot->kw + 512u * atl_slot->kh + 262144u * ((g_setup.wms != 0) + 2u * (g_setup.wmt != 0)));  // modes: 0 repeat, 1 clamp (a region clamps within the region)
+        const float pc = static_cast<float>(atl_slot->x0 + 1024u * atl_slot->y0);
+        const float pd = s.fst ? 1.0f + 2048.0f : tw + 2048.0f * th;
+        for (std::size_t i = had; i < b.v.size(); ++i) {
+            GLVertex &o = b.v[i];
+            o.atl_a = pa, o.atl_b = pb, o.atl_c = pc, o.atl_d = pd;
+        }
     }
     if (s.palv) {
         for (std::size_t i = had; i < b.v.size(); ++i) b.v[i].f = (s.fge ? b.v[i].f : 0.0f) + 256.0f * static_cast<float>(palv_row - b.palbase);
@@ -6066,13 +6348,39 @@ void stats() {
             std::string dl;
             for (std::size_t i = 0; i < d.size() && i < 24; ++i) {
                 std::string names;
-                for (int b = 0; b < 10; ++b)
+                for (int b = 0; b < 14; ++b)
                     if (!(d[i].second & 0x10000u) && d[i].second & (1u << b)) names += (names.empty() ? "" : "+") + std::string(kDfName[b]);
                 if (d[i].second & 0x10000u) names = "CLUT-break batch tme/indexed/palv/fge/bilinear/gpuclut/lut bits " + std::to_string(d[i].second & 0xFFFFu);
                 else if (names.empty()) names = "none (kind/serial only)";
                 dl += (dl.empty() ? "" : "; ") + std::to_string(d[i].first) + " x " + names;
             }
             std::fprintf(stderr, "[hw] state-change breaks by differing fields: %s\n", dl.c_str());
+            std::fprintf(stderr, "[hw] state-change breaks by texture sequence: same texture %llu, A-B-A %llu, one of the last 8 %llu, new %llu; only tex addr/CLUT differ %llu\n",
+                         static_cast<unsigned long long>(g_brk.seq_same), static_cast<unsigned long long>(g_brk.seq_aba), static_cast<unsigned long long>(g_brk.seq_recent8),
+                         static_cast<unsigned long long>(g_brk.seq_new), static_cast<unsigned long long>(g_brk.atlas_only));
+            if (atlas_on()) {
+                std::vector<std::pair<std::uint64_t, std::uint32_t>> k;
+                for (const auto &kv : g_brk.plain_kind) k.push_back({kv.second, kv.first});
+                std::sort(k.begin(), k.end(), [](const auto &x, const auto &y) { return x.first > y.first; });
+                std::string kl;
+                for (std::size_t i = 0; i < k.size() && i < 12; ++i) {
+                    const std::uint32_t q = k[i].second;
+                    char part[160];
+                    std::snprintf(part, sizeof part, "%s%llu x tme %u psm %02X %s palv %u bil %u wms %u wmt %u gpuclut %u lut %u fst %u", kl.empty() ? "" : "; ", static_cast<unsigned long long>(k[i].first),
+                                  q & 1u, (q >> 1) & 0xFFu, (q >> 9) & 1u ? "big" : "small", (q >> 10) & 1u, (q >> 11) & 1u, (q >> 12) & 3u, (q >> 14) & 3u, (q >> 16) & 1u, (q >> 17) & 1u, (q >> 18) & 1u);
+                    kl += part;
+                }
+                std::fprintf(stderr, "[hw] state-change breaks into non-atlas draws by texture kind: %s\n", kl.c_str());
+            }
+            if (atlas_on())
+                std::fprintf(stderr, "[hw] state-change breaks by atlas use (old batch -> new draw): plain->plain %llu, plain->atlas %llu, atlas->plain %llu, atlas->atlas %llu\n",
+                             static_cast<unsigned long long>(g_brk.atl_pair[0]), static_cast<unsigned long long>(g_brk.atl_pair[1]), static_cast<unsigned long long>(g_brk.atl_pair[2]),
+                             static_cast<unsigned long long>(g_brk.atl_pair[3]));
+            if (atlas_on())
+                std::fprintf(stderr, "[hw] texture atlas: %llu draws joined; left out: %llu (texture in a target) %llu (other), %llu slots made (%llu texels), %llu unchanged by fingerprint, %llu pages handed out again, %u pages\n",
+                             static_cast<unsigned long long>(g_atl.draws), static_cast<unsigned long long>(g_atl.fb_target),
+                             static_cast<unsigned long long>(g_atl.fb_other), static_cast<unsigned long long>(g_atl.slots), static_cast<unsigned long long>(g_atl.texels),
+                             static_cast<unsigned long long>(g_atl.same), static_cast<unsigned long long>(g_atl.resets), static_cast<unsigned>(g_atlas_pages.size()));
             std::fprintf(stderr, "[hw] extra GL passes from batches: alpha-test stages %llu, blend twice %llu, alpha-writes-later %llu\n",
                          static_cast<unsigned long long>(g_brk.mp_atst), static_cast<unsigned long long>(g_brk.mp_twice), static_cast<unsigned long long>(g_brk.mp_alpha));
             g_brk = BrkStats{};

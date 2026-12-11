@@ -86,6 +86,8 @@ PS2_GPU_BOUNCE=1
 PS2_TEX_SUBIMAGE=1
 # PS2_PAL_VTX: palette row per vertex (CLUT loads and CLUT changes no longer end batches; batches -39%, passes -32% on the t70 race capture, picture + GS memory identical on PC). Needs a device check (fog slot carries fog + 256 * row)
 PS2_PAL_VTX=1
+# PS2_TEX_ATLAS (needs PS2_PAL_VTX): small indexed textures share atlas pages, batches -15% on t70; picture hash equal but GS memory hash differs, untested on Vita: left off
+#PS2_TEX_ATLAS=1
 
 # Low effects (default ON; =0 restores the old picture): the 128x256 map is redrawn every 4th frame, full-screen blended render-target post passes dropped (races only).
 PS2_LOW_FX=1

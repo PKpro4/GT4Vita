@@ -8,6 +8,7 @@
 #include "framecap.hpp"
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
+#include "gs/hw/hw.hpp"
 #include "gs/queue.hpp"
 #include "render/render.hpp"
 #include "ps2/system.hpp"
@@ -364,6 +365,8 @@ int main(int argc, char **argv) {
             hm = hp = 1469598103934665603ull;
             const std::uint8_t *mm = ps2::gs::memory();
             for (u32 k = 0; k < ps2::gs::kMemorySize; ++k) hm = (hm ^ mm[k]) * 1099511628211ull;
+            if (const char *mp = std::getenv("GSA_MEMDUMP"))  // GS memory as hashed (before the display read-back of this function), to find which pages two runs disagree on
+                if (std::FILE *f = std::fopen(mp, "wb")) { std::fwrite(mm, 1, ps2::gs::kMemorySize, f); std::fclose(f); }
             std::vector<std::uint32_t> rgba;
             u32 w = 0, hh = 0;
             if (ps2::gs::display(rgba, w, hh)) for (std::uint32_t v : rgba) hp = (hp ^ v) * 1099511628211ull;
@@ -421,12 +424,19 @@ int main(int argc, char **argv) {
             const double dt_all = cpu_ms() - t0, dt = dt_all - vu_ms;
             u64 hm, hp;
             hash_all(hm, hp);
+            u64 hs = 0;
+            if (std::getenv("GSA_SYNC")) {  // GSA_SYNC=1: also the hash of GS memory after every GPU-held page was read back (RAM may lag the GPU by when downloads happen, batching moves that)
+                ps2::gs::hw::before_read(0, ps2::gs::kMemorySize);
+                hs = 1469598103934665603ull;
+                const std::uint8_t *mm = ps2::gs::memory();
+                for (u32 k = 0; k < ps2::gs::kMemorySize; ++k) hs = (hs ^ mm[k]) * 1099511628211ull;
+            }
             if (it > 0) { best = std::min(best, dt); total += dt; times.push_back(dt); }
             if (native_mode) std::printf("  (VU-thread decode %.2f ms/frame, not counted)\n", vu_ms / std::max(1u, nframes));
-            std::printf("loop %2d: %.2f ms CPU (%.2f ms/frame over %u frames) mem %016llX pic %016llX\n", it, dt, dt / std::max(1u, nframes), nframes, (unsigned long long)hm, (unsigned long long)hp);
+            std::printf("loop %2d: %.2f ms CPU (%.2f ms/frame over %u frames) mem %016llX pic %016llX", it, dt, dt / std::max(1u, nframes), nframes, (unsigned long long)hm, (unsigned long long)hp);
+            if (std::getenv("GSA_SYNC")) std::printf(" synced %016llX", (unsigned long long)hs);
+            std::printf("\n");
         }
-        if (const char *mp = std::getenv("GSA_MEMDUMP"))  // GS memory after the last loop, to find which pages two runs disagree on
-            if (std::FILE *f = std::fopen(mp, "wb")) { std::fwrite(ps2::gs::memory(), 1, ps2::gs::kMemorySize, f); std::fclose(f); }
         if (const char *pp = std::getenv("GSA_PPM")) {  // the displayed picture of the last loop as PPM
             std::vector<std::uint32_t> rgba;
             u32 w = 0, hh = 0;

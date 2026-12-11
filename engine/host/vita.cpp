@@ -281,4 +281,4 @@ void vita_setup(int &argc, char **&argv) {
 // Room for vita-elf-create's tables after the code (see CMakeLists.txt, max-page-size): with
 // the data segment on a 64 KB boundary this moves the code's end off the boundary it hit in
 // test 49. If "Cannot allocate N bytes for SCE data" comes back, change the size.
-extern "C" __attribute__((used)) const unsigned char gt4vita_link_pad[8192] = {1};
+extern "C" __attribute__((used)) const unsigned char gt4vita_link_pad[16384] = {1};
