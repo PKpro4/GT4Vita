@@ -427,7 +427,7 @@ struct Counters {
     std::uint64_t filter_cluts;  // race colour filter: strip CLUT loads not done (filter_skips_clut)
     std::uint64_t zswap, alpha_index;  // draws sampling a target in place: Z/colour swapped, PSMT8H alpha indices
     std::uint64_t gpu_uploads;  // uploads drawn from a staging texture (upload)
-    std::uint64_t partial_writes, partial_sent;  // CPU writes sent to GL by their pixels (PartialWrite)
+    std::uint64_t partial_writes, partial_sent, upload_target_writes, upload_target_rects;  // CPU writes sent to GL by their pixels (PartialWrite)
     std::uint64_t regrows, regrows_in_place;  // targets made again for more rows (depth lost unless PS2_KEEP_DEPTH), grown inside their texture
     std::uint64_t depth_on, fb_switches, fb_switch_px;  // lends that turned depth on; draws into another framebuffer than the last, and its pixels
 } g_count{};
@@ -904,6 +904,25 @@ bool no_in_place() {
 bool gpu_cluts_off() {
     static const bool v = std::getenv("PS2_NO_GPU_CLUT") != nullptr;
     return v;
+}
+// PS2_UPLOAD_TO_TARGET=1 (see upload_to_target): CPU writes over drawn pages go into the target's GL texture instead of reading it back.
+bool upload_to_target_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_UPLOAD_TO_TARGET");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_UPLOAD_TO_TARGET %s (CPU writes over drawn pages go into the target's texture, no read-back)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
+}
+// PS2_MOVE_NEED=1 (default off, needs PS2_UPLOAD_TO_TARGET): a GPU page move is allowed over pages of the old target that have a CPU write pending
+// (fresh blocks) instead of reading the old target back (overlap downloads). Changes the GS memory hash (pages 217-223 of the capture), not the picture.
+bool move_need_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_MOVE_NEED");
+        return upload_to_target_on() && e && *e && *e != '0';
+    }();
+    return on;
 }
 // PS2_NO_WRITE_SKIP=1: CPU writes download every page they touch, as before test 26.
 bool no_write_skip() {
@@ -2454,6 +2473,8 @@ const std::uint32_t *scaled_download(const Target &t, const std::uint32_t *tex_m
 }
 
 // Sends GL the pixels x0..x1, y0..y1 (exclusive ends) of t from RAM.
+GLuint target_fbo(Target &t);
+std::uint8_t g_up_mask = 0xF;  // PS2_UPLOAD_TO_TARGET: the colour channels (bit 0 = R) the next upload() writes; the others keep GL's pixels
 void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1, int why) {
     const Timed timed(g_us.upload, "uploads to GL", true);
     x1 = std::min(x1, t.w);
@@ -2485,7 +2506,8 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
     // GPU wait (test 49; on the Vita each wait cost about 5 ms, 30 a race frame). vitaGL frees a
     // re-specified texture only once the GPU is done with it. PS2_UPLOAD_WAIT=1: the old way.
     static const bool wait_upload = std::getenv("PS2_UPLOAD_WAIT") != nullptr;
-    if (!wait_upload && t.slot >= 0 && g_slots[t.slot].owner == &t) {
+    if (g_up_mask != 0xF && !(t.slot >= 0 && g_slots[t.slot].owner == &t)) target_fbo(t);  // a masked upload is a draw: it needs the framebuffer
+    if ((!wait_upload || g_up_mask != 0xF) && t.slot >= 0 && g_slots[t.slot].owner == &t) {
         static GLuint staging = 0;
         if (!staging) glGenTextures(1, &staging);
         g_pixels.resize(static_cast<std::size_t>(w) * (y1 - y0));
@@ -2518,7 +2540,7 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
         glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glColorMask(g_up_mask & 1 ? GL_TRUE : GL_FALSE, g_up_mask & 2 ? GL_TRUE : GL_FALSE, g_up_mask & 4 ? GL_TRUE : GL_FALSE, g_up_mask & 8 ? GL_TRUE : GL_FALSE);
         glUseProgram(g_copy);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, quad);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, quad + 2);
@@ -2526,6 +2548,7 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
         glEnableVertexAttribArray(1);
         glDisableVertexAttribArray(2);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (g_up_mask != 0xF) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         g_gpu_busy = true;
         ++g_count.gpu_uploads;
         ++g_count.uploads;
@@ -3296,7 +3319,11 @@ template <class F> bool each_move(const Target &o, const Target &t, Pages shared
         const std::uint64_t cols = o.cols[r] & columns(shared, r, oper);
         for (std::uint32_t c = 0; c < 64; ++c) {
             if (!(cols >> c & 1)) continue;
-            if ((o.need >> r & 1) && (o.need_cols[r] >> c & 1)) return false;  // RAM changed there too
+            if ((o.need >> r & 1) && (o.need_cols[r] >> c & 1)) {
+                // PS2_MOVE_NEED: on a page GL holds drawing on, a need bit is only what a CPU write left: its fresh blocks (move_pages
+                // sends them first, flush_fresh) or its pixels (apply_written already sent them); a page is never sent whole over drawing.
+                if (!move_need_on() || g_cpu_pages) return false;  // RAM changed there too
+            }
             const std::int64_t kt = static_cast<std::int64_t>(r) * oper + c + diff / 32;
             if (kt < 0) return false;
             const std::uint32_t tr = static_cast<std::uint32_t>(kt) / tper, tc = static_cast<std::uint32_t>(kt) % tper;
@@ -3544,6 +3571,7 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
 struct PartialWrite {
     Target *t;
     std::uint32_t x0, y0, x1, y1;
+    std::uint8_t mask = 0xF;  // channels the pixels' RAM bytes replace (PS2_UPLOAD_TO_TARGET)
 };
 std::vector<PartialWrite> g_partial;
 void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1, int why);
@@ -3557,7 +3585,9 @@ void apply_written() {
         for (const PartialWrite &w : todo)
             for (auto &tp : g_targets)
                 if (tp.get() == w.t && !w.t->stale) {
+                    g_up_mask = w.mask;
                     upload(*w.t, w.x0, w.y0, w.x1, w.y1, kUpChanged);
+                    g_up_mask = 0xF;
                     ++g_count.partial_sent;
                 }
     }
@@ -5928,6 +5958,103 @@ bool partial_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::u
     return true;
 }
 
+// PS2_UPLOAD_TO_TARGET (default OFF): a CPU write (image transfer, any of CT32/CT16/CT16S/T8/T4) over pages one 32-bit colour
+// target holds drawing on. Every 32-bit word the write covers whole (all 8 nibbles) on a page GL holds newer is a pixel of the
+// target: those pixels go to GL from RAM by themselves (apply_written, as PartialWrite), the page's other pixels stay GL's, and the
+// target is not read back. A word the write covers only in part on such a page (RAM would need GL's other bits) -> false, read back.
+bool upload_to_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h,
+                      std::uint32_t first, std::uint32_t end) {
+    if (!upload_to_target_on() || !bw || !w || !h || w * h > 256 * 256) return false;
+    std::uint32_t nibbles;  // per pixel
+    switch (psm) {
+    case PSMCT32: nibbles = 8; break;
+    case PSMCT16: case PSMCT16S: nibbles = 4; break;
+    case PSMT8: nibbles = 2; break;
+    case PSMT4: nibbles = 1; break;
+    default: return false;
+    }
+    Target *only = nullptr;
+    for (auto &tp : g_targets) {
+        Target &t = *tp;
+        if (!t.dirty || t.stale || !t.span.hits(first, end) || !dirty_in(t, pages_in(t, first, end))) continue;
+        if (only || t.psm != PSMCT32 || t.bp % 32 || t.scaled) return false;
+        only = &t;
+    }
+    if (!only) return false;
+    static const std::vector<std::uint16_t> where = [] {
+        std::vector<std::uint16_t> v(2048);
+        for (std::uint32_t py = 0; py < 32; ++py)
+            for (std::uint32_t px = 0; px < 64; ++px) v[(address32(0, 1, px, py) & 8191u) / 4] = static_cast<std::uint16_t>(px | py << 8);
+        return v;
+    }();
+    // (word index << 3 | nibble within the word) of every nibble the write sets.
+    std::vector<std::uint32_t> nib;
+    nib.reserve(static_cast<std::size_t>(w) * h * nibbles);
+    for (std::uint32_t j = 0; j < h; ++j)
+        for (std::uint32_t i = 0; i < w; ++i) {
+            const std::uint32_t xx = (x + i) & 0x7FFu, yy = (y + j) & 0x7FFu;
+            std::uint32_t n;  // first nibble address
+            if (psm == PSMT4) n = address4(bp, bw, xx, yy);
+            else n = pixel_address(psm, bp, bw, xx, yy) * 2;
+            for (std::uint32_t k = 0; k < nibbles; ++k) nib.push_back((n + k) % (kMemorySize * 2));
+        }
+    std::sort(nib.begin(), nib.end());
+    nib.erase(std::unique(nib.begin(), nib.end()), nib.end());
+    const Target &t = *only;
+    const std::uint32_t per_row = pages_per_row(t), base = t.bp / 32;
+    struct Run {
+        std::uint32_t y, x0, x1, mask;
+    };
+    struct Px {
+        std::uint32_t y, x, mask;
+        bool operator<(const Px &o) const { return mask != o.mask ? mask < o.mask : y != o.y ? y < o.y : x < o.x; }
+    };
+    std::vector<Run> runs;
+    std::vector<Px> px;  // covered words on dirty pages: where, and which bytes the write sets
+    for (std::size_t i = 0; i < nib.size();) {
+        const std::uint32_t word = nib[i] / 8;
+        std::size_t e = i;
+        while (e < nib.size() && nib[e] / 8 == word) ++e;
+        const std::uint32_t a = word * 4, pg = a / kPage;
+        std::uint32_t row, col;
+        const bool drawn = pg >= base && page_dirty(t, pg, row, col);
+        if (drawn) {
+            unsigned m = 0;
+            for (std::size_t q = i; q < e; ++q) m |= 1u << (nib[q] & 7u);
+            unsigned bytes = 0;  // bytes of the word the write sets whole; one nibble of a byte -> GL's other nibble is needed
+            for (unsigned b = 0; b < 4; ++b) {
+                const unsigned pair = m >> (2 * b) & 3u;
+                if (pair == 3u) bytes |= 1u << b;
+                else if (pair) return false;
+            }
+            if (bytes != 0xFu && (std::getenv("PS2_UPLOAD_WAIT") || !target_fbo(*only))) return false;  // a masked upload is a draw
+            const std::uint32_t k = pg - base, at = where[(a % kPage) / 4];
+            const std::uint32_t tx = (k % per_row) * 64 + (at & 255u), ty = (k / per_row) * 32 + (at >> 8);
+            if (tx < t.w && ty < t.h) px.push_back({ty, tx, bytes});
+        }
+        i = e;
+    }
+    if (px.empty()) return false;
+    std::sort(px.begin(), px.end());
+    for (std::size_t i = 0; i < px.size();) {
+        std::size_t e = i + 1;
+        while (e < px.size() && px[e].mask == px[i].mask && px[e].y == px[i].y && px[e].x == px[e - 1].x + 1) ++e;
+        runs.push_back({px[i].y, px[i].x, px[e - 1].x + 1, px[i].mask});
+        i = e;
+    }
+    std::sort(runs.begin(), runs.end(), [](const Run &a, const Run &b) { return a.mask != b.mask ? a.mask < b.mask : a.x0 != b.x0 ? a.x0 < b.x0 : a.x1 != b.x1 ? a.x1 < b.x1 : a.y < b.y; });
+    for (std::size_t i = 0; i < runs.size();) {
+        std::size_t e = i + 1;
+        while (e < runs.size() && runs[e].mask == runs[i].mask && runs[e].x0 == runs[i].x0 && runs[e].x1 == runs[i].x1 && runs[e].y == runs[e - 1].y + 1) ++e;
+        g_partial.push_back({only, runs[i].x0, runs[i].y, runs[i].x1, runs[e - 1].y + 1, static_cast<std::uint8_t>(runs[i].mask)});
+        ++g_count.upload_target_rects;
+        i = e;
+    }
+    ++g_count.upload_target_writes;
+    trace("  CPU write psm %02X kept for GL as %u words of bp %u", psm, static_cast<unsigned>(px.size()), t.bp);
+    return true;
+}
+
 void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) {
     if (!g_ready) return;
     std::uint32_t first, end;
@@ -5938,7 +6065,8 @@ void before_write(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::ui
     flush();  // draws so far land before the transfer
     apply_written();
     if (!no_write_skip()) forget_overwritten(bp, bw, psm, x, y, w, h);
-    if (!fresh_write(bp, bw, psm, x, y, w, h, first, end) && !partial_write(bp, bw, psm, x, y, w, h, first, end)) before_read(first, end, kWhyWrite);
+    if (!fresh_write(bp, bw, psm, x, y, w, h, first, end) && !partial_write(bp, bw, psm, x, y, w, h, first, end) &&
+        !upload_to_target(bp, bw, psm, x, y, w, h, first, end)) before_read(first, end, kWhyWrite);
     if (first < end) g_written.push_back({first, end});
 }
 
@@ -6719,6 +6847,11 @@ void stats() {
         if (g_count.partial_writes != pw)
             std::fprintf(stderr, "[hw] since last: small CPU writes sent to GL as their pixels instead of reading the target back: %llu (%llu uploads)\n",
                          static_cast<unsigned long long>(g_count.partial_writes - pw), static_cast<unsigned long long>(g_count.partial_sent - ps));
+        static std::uint64_t uw = 0, ur = 0;
+        if (g_count.upload_target_writes != uw)
+            std::fprintf(stderr, "[hw] since last: CPU writes put into the target's texture (PS2_UPLOAD_TO_TARGET) instead of reading it back: %llu (%llu rectangles)\n",
+                         static_cast<unsigned long long>(g_count.upload_target_writes - uw), static_cast<unsigned long long>(g_count.upload_target_rects - ur));
+        uw = g_count.upload_target_writes, ur = g_count.upload_target_rects;
         pw = g_count.partial_writes, ps = g_count.partial_sent;
         writes = g_count.fresh_writes, blocks = g_count.fresh_blocks, sent = g_count.fresh_sent, reads = g_count.fresh_reads;
     }

@@ -94,6 +94,10 @@ PS2_PAL_VTX=1
 #PS2_DEPTH_PER_ZBP=1
 # PS2_GPU_GROW: a target that needs more rows grows by a GPU copy (no download, bookkeeping kept); untested on Vita, left off
 #PS2_GPU_GROW=1
+# PS2_UPLOAD_TO_TARGET: CPU writes over pages a 32-bit target holds are put into its GL texture by their pixels, no read-back; untested on Vita, left off
+#PS2_UPLOAD_TO_TARGET=1
+# PS2_MOVE_NEED: (with PS2_UPLOAD_TO_TARGET) page moves between targets also over pages with a CPU write pending, no overlap read-back; changes GS memory of effect pages, left off
+#PS2_MOVE_NEED=1
 # PS2_GL_THREAD: GL calls run on their own thread (core PS2_GL_THREAD_CORE, default 2 = the VU1 core), the render thread only records; PC replay: producer 39 vs 64 ms/frame, hashes equal; never run on the Vita: left off
 #PS2_GL_THREAD=1
 
