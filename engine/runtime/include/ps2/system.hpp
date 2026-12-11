@@ -186,6 +186,8 @@ Rendered render_pending(bool surface, const std::function<void(const std::uint32
                         const std::function<void()> &before_present, double budget_ms);
 void wait_render_work(int timeout_ms);
 void wake_render_thread();
+// PS2_GL_THREAD: runs fn (the buffer swap) on the GL thread, in order; false = the GL thread is off, run it here.
+bool gl_thread_post(void (*fn)());
 bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 bool parse_press(const std::string &spec, Press &press);
 bool parse_axis(const std::string &spec, AxisPress &press);

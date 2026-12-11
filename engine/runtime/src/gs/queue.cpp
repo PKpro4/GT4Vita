@@ -33,12 +33,12 @@ constexpr std::uint64_t align16(std::uint64_t n) { return (n + 15) & ~15ull; }
 
 Ring g_render, g_vu;
 thread_local Role g_role = Role::Emulation;
-std::atomic<std::uint64_t> g_waited_us[3] = {};
+std::atomic<std::uint64_t> g_waited_us[4] = {};
 
 // What each role waits on right now (for describe_waits), set for the length of a wait.
-std::atomic<const char *> g_waiting_on[3] = {};
-std::atomic<std::uint32_t> g_waiting_seen[3] = {};
-std::atomic<const std::atomic<std::uint32_t> *> g_waiting_value[3] = {};
+std::atomic<const char *> g_waiting_on[4] = {};
+std::atomic<std::uint32_t> g_waiting_seen[4] = {};
+std::atomic<const std::atomic<std::uint32_t> *> g_waiting_value[4] = {};
 
 struct WaitTimer {  // platform::clock_us: steady_clock is a slow system call on the Vita
     std::uint64_t start = platform::clock_us();
@@ -143,9 +143,9 @@ void spin_report() {
 const char *waiting_on(Role role) { return g_waiting_on[static_cast<int>(role)].load(std::memory_order_relaxed); }
 
 std::string describe_waits() {
-    static const char *const kRole[3] = {"emulation", "vu", "render"};
+    static const char *const kRole[4] = {"emulation", "vu", "render", "gl"};
     std::string out;
-    for (int r = 0; r < 3; ++r) {
+    for (int r = 0; r < 4; ++r) {
         const char *what = g_waiting_on[r].load();
         const std::atomic<std::uint32_t> *value = g_waiting_value[r].load();
         char line[160];
@@ -204,13 +204,44 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
             break;
         }
         producer_waiting_.store(1);
-        if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen, this == &g_vu ? "space in the vu ring" : "space in the render ring");
+        if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen, space_name_ ? space_name_ : this == &g_vu ? "space in the vu ring" : "space in the render ring");
     }
     std::uint8_t *at = buffer_.get() + head % capacity_;
     const Header h{type, bytes, arg0, arg1};
     std::memcpy(at, &h, sizeof h);
     if (bytes) std::memcpy(at + sizeof h, data, bytes);
     head_.store(head + need, std::memory_order_release);
+    posted_.fetch_add(1);
+    wake_consumer();
+}
+
+std::uint8_t *Ring::reserve(Type type, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t max_bytes) {
+    const std::uint64_t need = sizeof(Header) + align16(max_bytes);
+    std::uint64_t head = head_.load(std::memory_order_relaxed);
+    for (;;) {
+        const std::uint64_t pos = head % capacity_;
+        const std::uint64_t pad = pos + need > capacity_ ? capacity_ - pos : 0;
+        const std::uint32_t seen = freed_.load(std::memory_order_acquire);
+        if (head + pad + need - tail_.load(std::memory_order_acquire) <= capacity_) {
+            if (pad) {
+                const Header wrap{kWrap, 0, 0, 0};
+                std::memcpy(buffer_.get() + pos, &wrap, sizeof wrap);
+                head += pad;
+            }
+            break;
+        }
+        producer_waiting_.store(1);
+        if (head + pad + need - tail_.load() > capacity_) wait(freed_, seen, space_name_ ? space_name_ : "space in the render ring");
+    }
+    reserved_at_ = head;
+    reserved_ = Header{type, 0, arg0, arg1};
+    return buffer_.get() + head % capacity_ + sizeof(Header);
+}
+
+void Ring::publish(std::uint32_t used_bytes) {
+    reserved_.bytes = used_bytes;
+    std::memcpy(buffer_.get() + reserved_at_ % capacity_, &reserved_, sizeof reserved_);
+    head_.store(reserved_at_ + sizeof(Header) + align16(used_bytes), std::memory_order_release);
     posted_.fetch_add(1);
     wake_consumer();
 }
@@ -254,7 +285,7 @@ void Ring::wait_for_work(int timeout_ms) {
         consumer_waiting_.store(0);
         return;
     }
-    const WaitTimer timer(this == &g_vu ? "work in the vu ring" : "work in the render ring");
+    const WaitTimer timer(work_name_ ? work_name_ : this == &g_vu ? "work in the vu ring" : "work in the render ring");
 #ifdef __EMSCRIPTEN__
     if (emscripten_is_main_browser_thread()) ps2_wait_async(&posted_, seen, timeout_ms);
     else emscripten_futex_wait(&posted_, seen, timeout_ms);

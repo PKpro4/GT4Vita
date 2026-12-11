@@ -2459,7 +2459,10 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
     const std::uint64_t start = platform::clock_us();
     struct StageGuard { ~StageGuard() { flush_image_stage(); } } stage_guard;  // PS2_IMG_MERGE: nothing stays staged past this call
     for (std::uint32_t n = 1; queue::render().peek(h, payload); ++n) {
-        if (!(n & 7u) && static_cast<double>(platform::clock_us() - start) / 1000.0 > budget_ms) return Rendered::busy;
+        if (!(n & 7u) && static_cast<double>(platform::clock_us() - start) / 1000.0 > budget_ms) {
+            hw::gl_commit();
+            return Rendered::busy;
+        }
         if (h.type != queue::kGif) flush_image_stage();
         bool presented = false, skipped = false;
         const std::uint64_t began = platform::clock_us();
@@ -2536,9 +2539,13 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         if (presented) {
             g_presented.fetch_add(1);
             queue::notify(g_presented);
-            if (!skipped) return Rendered::presented;
+            if (!skipped) {
+                hw::gl_commit();
+                return Rendered::presented;
+            }
         }
     }
+    hw::gl_commit();
     return Rendered::idle;
 }
 

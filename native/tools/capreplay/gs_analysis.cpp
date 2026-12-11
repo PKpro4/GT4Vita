@@ -331,6 +331,8 @@ void prof_dump(const char *path) {
 }
 }  // namespace
 
+extern "C" double ps2_gl_thread_cpu_ms();
+extern "C" void ps2_gl_fence();
 int main(int argc, char **argv) {
     if (argc < 2 || !load(argv[1])) { std::fprintf(stderr, "usage: gs_analysis cap.bin\n"); return 2; }
     if (!std::getenv("PS2_GS")) setenv("PS2_GS", "none", 1);  // no drawing: memory identity of uploads outside draw targets is exact; PS2_GS=cpu to include draws
@@ -390,7 +392,8 @@ int main(int argc, char **argv) {
                 ps2::restore_capture_state(state->body, state->size, m.state_version, vt);
             }
             if (prof && it == 1) prof_start();
-            const double t0 = cpu_ms();
+            const double t0 = cpu_ms(), gl0 = ps2_gl_thread_cpu_ms();
+            timespec w0; clock_gettime(CLOCK_MONOTONIC, &w0);
             double vu_ms = 0;
             bool pending = false;
             u32 nposted = 0;
@@ -421,6 +424,10 @@ int main(int argc, char **argv) {
             }
             drain();
             ps2::gs::flush_and_wait();
+            const double prod_ms = cpu_ms() - t0;  // producer thread CPU (with PS2_GL_THREAD=1: GL calls are on the other thread)
+            ps2_gl_fence();  // the GL thread has run everything recorded so far
+            timespec w1; clock_gettime(CLOCK_MONOTONIC, &w1);
+            const double wall_ms = (w1.tv_sec - w0.tv_sec) * 1e3 + (w1.tv_nsec - w0.tv_nsec) / 1e6, gl_ms = ps2_gl_thread_cpu_ms() - gl0;
             const double dt_all = cpu_ms() - t0, dt = dt_all - vu_ms;
             u64 hm, hp;
             hash_all(hm, hp);
@@ -435,6 +442,7 @@ int main(int argc, char **argv) {
             }
             if (it > 0) { best = std::min(best, dt); total += dt; times.push_back(dt); }
             if (native_mode) std::printf("  (VU-thread decode %.2f ms/frame, not counted)\n", vu_ms / std::max(1u, nframes));
+            if (ps2_gl_thread_cpu_ms() > 0) std::printf("  (GL thread on: producer %.2f ms/frame CPU, GL thread %.2f ms/frame CPU, wall %.2f ms/frame)\n", prod_ms / std::max(1u, nframes), gl_ms / std::max(1u, nframes), wall_ms / std::max(1u, nframes));
             std::printf("loop %2d: %.2f ms CPU (%.2f ms/frame over %u frames) mem %016llX pic %016llX", it, dt, dt / std::max(1u, nframes), nframes, (unsigned long long)hm, (unsigned long long)hp);
             if (std::getenv("GSA_SYNC")) std::printf(" synced %016llX", (unsigned long long)hs);
             std::printf("\n");

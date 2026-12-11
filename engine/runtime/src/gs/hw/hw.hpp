@@ -59,6 +59,12 @@ bool present(const DisplayRegs &regs, std::uint32_t width, std::uint32_t height)
 // A vblank passed (the Vita presents once per vblank).
 void frame_shown();
 void flush();
+// PS2_GL_THREAD: publishes the GL commands recorded so far (the producer goes idle).
+void gl_commit();
+// PS2_GL_THREAD: runs fn on the GL thread after everything recorded so far; false (nothing done) when the GL thread is off.
+bool gl_post(void (*fn)());
+// PS2_GL_THREAD: CPU ms of the GL thread so far (0 when off), for the benchmark.
+double gl_thread_cpu_ms();
 // Forgets every target and texture (GS memory was cleared or replaced).
 void reset();
 void stats();
@@ -83,6 +89,9 @@ inline void range(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, st
 inline bool present(const DisplayRegs &, std::uint32_t, std::uint32_t) { return false; }
 inline void frame_shown() {}
 inline void flush() {}
+inline void gl_commit() {}
+inline bool gl_post(void (*)()) { return false; }
+inline double gl_thread_cpu_ms() { return 0; }
 inline void reset() {}
 inline void stats() {}
 

@@ -8,6 +8,7 @@
 #include <arm_neon.h>
 #endif
 #include "gl.hpp"
+#include "gl_thread.hpp"
 
 #include "ps2/platform.hpp"
 #include "ps2/system.hpp"
@@ -41,6 +42,8 @@ extern "C" void (*vgl_scene_hook)(int kind, uint32_t value, uint32_t fb);  // to
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "gl_names.inc"  // PS2_GL_THREAD: from here GL calls are glt:: calls
 
 namespace ps2::gs { extern int g_fast_gif; }  // gs.cpp: PS2_FAST_GIF, 1 once read and on
 
@@ -282,23 +285,40 @@ inline void tex_param(GLenum filter, GLenum ws, GLenum wt) {
 }  // namespace glcache
 
 // From here on every GL call of this file goes through the shadow state above.
+#undef glActiveTexture
 #define glActiveTexture(u) glcache::active_texture(u)
+#undef glBindTexture
 #define glBindTexture(t, x) glcache::bind_texture(t, x)
+#undef glDeleteTextures
 #define glDeleteTextures(n, p) glcache::delete_textures(n, p)
+#undef glUseProgram
 #define glUseProgram(p) glcache::use_program(p)
+#undef glBindFramebuffer
 #define glBindFramebuffer(t, f) glcache::bind_framebuffer(t, f)
+#undef glViewport
 #define glViewport(x, y, w, h) glcache::viewport(x, y, w, h)
+#undef glScissor
 #define glScissor(x, y, w, h) glcache::scissor(x, y, w, h)
+#undef glEnable
 #define glEnable(c) glcache::enable_cap(c, true)
+#undef glDisable
 #define glDisable(c) glcache::enable_cap(c, false)
+#undef glColorMask
 #define glColorMask(r, g, b, a) glcache::color_mask(r, g, b, a)
+#undef glDepthMask
 #define glDepthMask(m) glcache::depth_mask(m)
+#undef glDepthFunc
 #define glDepthFunc(f) glcache::depth_func(f)
+#undef glBlendEquationSeparate
 #define glBlendEquationSeparate(e, a) glcache::blend_equation(e, a)
+#undef glBlendFuncSeparate
 #define glBlendFuncSeparate(s, d, sa, da) glcache::blend_func(s, d, sa, da)
+#undef glBlendFunc
 #define glBlendFunc(s, d) glcache::blend_func2(s, d)
+#undef glBlendEquation
 #define glBlendEquation(e) glcache::blend_equation1(e)
-#define glTexImage2D(...) (glcache::forget_texture_params(), glTexImage2D(__VA_ARGS__))
+#undef glTexImage2D
+#define glTexImage2D(...) (glcache::forget_texture_params(), glt::glTexImage2D(__VA_ARGS__))
 
 // PS2_TEX_SUBIMAGE=1 (default off): a texture that already has this size is refilled with glTexSubImage2D instead of glTexImage2D
 // (vitaGL's glTexImage2D frees and reallocates the CDRAM block and copies; glTexSubImage2D keeps the block, but copies the whole
@@ -369,14 +389,18 @@ struct Timed {  // platform::clock_us: steady_clock is a slow system call on the
 void trace(const char *fmt, ...);
 bool g_gpu_busy = false;
 std::uint64_t g_gpu_epoch = 1;  // bumped by each real glFinish: GL work issued in an earlier epoch is done
-void gpu_wait() {
+void gpu_wait(bool cpu_writes = false) {
     if (!g_gpu_busy) return;
     trace("  GPU wait");
     const Timed timed(g_us.wait, "GPU wait", true);
     g_gpu_busy = false;
     ++g_gpu_epoch;
 #ifdef __vita__
-    glFinish();
+    // PS2_GL_THREAD: when the CPU only writes next (cpu_writes) the wait is a record on the GL thread, in order; a CPU read needs the fence.
+    if (cpu_writes) glt::finish_async();
+    else glFinish();
+#else
+    (void)cpu_writes;
 #endif
 }
 
@@ -725,7 +749,8 @@ bool wait_scene(const Target &t) {
         ++gsdbg::c.fn_done;
         return true;
     }
-    const std::uint32_t cur = vglSceneFlush();  // ends the open scene (does not wait)
+    std::uint32_t cur = 0;
+    glt::sync([&] { cur = vglSceneFlush(); });  // ends the open scene (does not wait)
     if (static_cast<std::int32_t>(v - cur) > 0) return false;
     const std::uint64_t t0 = platform::clock_us();
     while (static_cast<std::int32_t>(*done - v) < 0) {
@@ -758,7 +783,7 @@ void gpu_wait_for(const Target &t, bool cpu_writes, int who) {
     }
     const std::uint64_t before = g_us.wait;
     const bool busy = g_gpu_busy;
-    gpu_wait();
+    gpu_wait(cpu_writes);
     if (busy) {
         ++g_gpu_notes.waits[who];
         g_gpu_notes.wait_us[who] += g_us.wait - before;
@@ -2346,7 +2371,10 @@ bool make_context() { return true; }  // the frontend brought vitaGL up
 bool ensure() {
     if (g_ready) return true;
     if (g_broken || !g_wanted) return false;
-    if (!make_context()) {
+    glt::start();  // PS2_GL_THREAD: the context is made (and every GL call runs) on the GL thread from here
+    bool context_ok = false;
+    glt::sync([&] { context_ok = make_context(); });
+    if (!context_ok) {
         std::fprintf(stderr, "[hw] no GLES2 context; using the software renderer\n");
         g_broken = true;
         return false;
@@ -2397,11 +2425,8 @@ void upload_scaled_cpu(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint3
     glBindTexture(GL_TEXTURE_2D, t.tex);
 #ifdef __vita__
     gpu_wait_for(t, true, 0);
-    std::uint32_t *out = static_cast<std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D)) + static_cast<std::size_t>(dy0) * t.gw + dx0;
-    for (int y = 0; y < sh; ++y, out += t.gw) std::memcpy(out, scaled.data() + static_cast<std::size_t>(y) * sw, static_cast<std::size_t>(sw) * 4);
-#else
-    glTexSubImage2D(GL_TEXTURE_2D, 0, dx0, dy0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, scaled.data());
 #endif
+    glt::tex_rect(dx0, dy0, sw, sh, static_cast<int>(t.gw), scaled.data(), false);
 }
 
 // A scaled target, CPU side: logical pixels x0..x1, y0..y1 of t, bilinear from its texture (tex_mem: the texture memory on the
@@ -2514,6 +2539,31 @@ void upload(Target &t, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std
         return;
     }
     glBindTexture(GL_TEXTURE_2D, t.tex);
+    if (glt::on()) {
+        // PS2_GL_THREAD: the rows are decoded into a blob of the GL ring and the GL thread copies them into the texture (in order, after the wait).
+#ifdef __vita__
+        gpu_wait_for(t, true, 0);
+#endif
+        const std::size_t count = static_cast<std::size_t>(w) * (y1 - y0);
+        std::uint32_t *blob = static_cast<std::uint32_t *>(glt::stage(count * 4));
+        const bool staged = blob != nullptr;
+        if (!staged) {
+            g_pixels.resize(count);
+            blob = g_pixels.data();
+        }
+        std::uint32_t *at = blob;
+        for (std::uint32_t y = y0; y < y1; ++y, at += w) {
+            read_row(t.psm, t.bp, t.bw, x0, y, w, g_row);
+            if (is16(t.psm))
+                for (std::uint32_t x = 0; x < w; ++x) g_row[x] = to_gl(t.psm, g_row[x]);
+            std::memcpy(at, g_row, static_cast<std::size_t>(w) * 4);
+        }
+        glt::tex_rect(static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(w), static_cast<int>(y1 - y0), static_cast<int>(t.w), blob, staged);
+        ++g_count.uploads;
+        g_count.upload_px += static_cast<std::uint64_t>(w) * (y1 - y0);
+        rc_drawn(t, static_cast<int>(x0), static_cast<int>(y0), static_cast<int>(x1), static_cast<int>(y1));
+        return;
+    }
 #ifdef __vita__
     // Straight into the texture memory: vitaGL's glTexSubImage2D moves a recently sampled
     // texture to new memory, and the framebuffer it is attached to would keep the old one.
@@ -2794,7 +2844,9 @@ void download(Target &t, int why, Pages want = kAllPages) {
             bool bounced = false;
             if (g_gpu_bounce && !t.scaled && vglReadTexRect) {
                 g_bounce.resize(static_cast<std::size_t>(w) * (y1 - y0));
-                if (vglReadTexRect(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), g_bounce.data(), w * 4)) {
+                GLboolean got = GL_FALSE;
+                glt::sync([&] { got = vglReadTexRect(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), g_bounce.data(), w * 4); });
+                if (got) {
                     in = g_bounce.data();
                     stride = w;
                     bounced = true;
@@ -3568,7 +3620,7 @@ std::uint32_t palette_index(const std::uint32_t *row) {
     }
     if (g_palette_next == kPaletteRows) {
         flush();  // PS2_PAL_VTX: an open batch names rows by number: it is drawn before they are handed out again
-        gpu_wait();  // the draws reading the old rows are done
+        gpu_wait(true);  // the draws reading the old rows are done
         ++g_palette_gen;
         g_palette_rows.clear();
         g_palette_next = 0;
@@ -3576,13 +3628,8 @@ std::uint32_t palette_index(const std::uint32_t *row) {
     const std::uint32_t r = g_palette_next++;
     std::memcpy(&g_palette_data[static_cast<std::size_t>(r) * 256], row, bytes);
     glBindTexture(GL_TEXTURE_2D, g_palettes);
-#ifdef __vita__
-    // Straight into the texture memory (rows are 256 texels): glTexSubImage2D would move a
-    // texture the GPU still reads to new memory.
-    std::memcpy(static_cast<std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D)) + static_cast<std::size_t>(r) * 256, row, bytes);
-#else
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, static_cast<GLint>(r), 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
-#endif
+    // Vita: straight into the texture memory (rows are 256 texels): glTexSubImage2D would move a texture the GPU still reads to new memory.
+    glt::tex_rect(0, static_cast<int>(r), 256, 1, 256, row, false);
     g_palette_rows[print] = r;
     ++g_count.palettes;
     return r;
@@ -4057,7 +4104,7 @@ bool atlas_alloc(std::uint32_t w, std::uint32_t h, int &page, std::uint32_t &x, 
     } else {
         // All pages are full: the one after the current (the oldest) is handed out again.
         flush();  // the open batch may name its slots
-        gpu_wait();
+        gpu_wait(true);
         AtlasPage &pg = g_atlas_pages[(g_atlas_next + 1) % g_atlas_pages.size()];
         ++pg.gen;
         pg.sx = pg.sy = pg.shelf = 0;
@@ -4111,14 +4158,7 @@ AtlasSlot *atlas_slot(const Setup &s) {
     std::uint32_t x = 0, y = 0;
     if (!atlas_alloc(kw, kh, page, x, y)) return ++g_atl.fb_other, nullptr;
     glBindTexture(GL_TEXTURE_2D, g_atlas_pages[static_cast<std::size_t>(page)].tex);
-#ifdef __vita__
-    {
-        std::uint32_t *out = static_cast<std::uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D)) + static_cast<std::size_t>(y) * kAtlasSize + x;
-        for (std::uint32_t r = 0; r < kh; ++r) std::memcpy(out + static_cast<std::size_t>(r) * kAtlasSize, &blk[static_cast<std::size_t>(r) * kw], kw * sizeof(std::uint32_t));
-    }
-#else
-    glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(x), static_cast<GLint>(y), static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), GL_RGBA, GL_UNSIGNED_BYTE, blk.data());
-#endif
+    glt::tex_rect(static_cast<int>(x), static_cast<int>(y), static_cast<int>(kw), static_cast<int>(kh), static_cast<int>(kAtlasSize), blk.data(), false);
     e.page = page;
     e.gen = g_atlas_pages[static_cast<std::size_t>(page)].gen;
     e.ax = x, e.ay = y;
@@ -4520,6 +4560,7 @@ void run(Batch &b) {
     }
 
     const GLVertex *v = b.v.data();
+    glt::vertex_cache(true);  // PS2_GL_THREAD: the batch's passes share one copy of the vertices
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex), &v->x);
     glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GLVertex), &v->r);
     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GLVertex), &v->s);
@@ -4621,6 +4662,7 @@ void run(Batch &b) {
         ++g_count.passes;
         note_program_pixels(p.bits, b, mode);
     }
+    glt::vertex_cache(false);
     if (s.atlas) glDisableVertexAttribArray(3);
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -4652,6 +4694,7 @@ void run(Batch &b) {
     }
     ++g_count.batches;
     if (s.lut) ++g_count.filter_batches;
+    glt::commit_if_idle();
 }
 
 void grow(Batch &b, float x, float y) {
@@ -5812,7 +5855,7 @@ void note_slow_frame() {
     g_frame_mark = {g_us, g_compile_ms, g_programs.size(), g_count.downloads, g_count.uploads, g_count.decodes, now, true};
 }
 
-bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
+static bool present_draw(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     if (!ensure()) return false;
     note_slow_frame();
     const Timed timed(g_us.present, "present");
@@ -5870,6 +5913,32 @@ bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
     texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
     return true;
 }
+
+bool present(const DisplayRegs &r, std::uint32_t width, std::uint32_t height) {
+    const bool shown = present_draw(r, width, height);
+    if (glt::on()) {
+        static const int ahead = [] {
+            const char *e = std::getenv("PS2_GL_AHEAD");
+            return e && *e ? std::max(1, std::atoi(e)) : 2;
+        }();
+        glt::frame_marker(ahead);  // at most `ahead` presented frames of GL work wait on the GL thread
+    }
+    return shown;
+}
+
+void gl_commit() { glt::commit(); }
+bool gl_post(void (*fn)()) {
+    if (!glt::on()) return false;
+    glt::post_fn(fn);
+    return true;
+}
+double gl_thread_cpu_ms() { return glt::on() ? glt::gl_cpu_ms() : 0.0; }
+
+}  // namespace ps2::gs::hw
+// For native/tools/capreplay/gs_analysis.cpp (built without PS2_HW, so it cannot call the hw:: functions).
+extern "C" double ps2_gl_thread_cpu_ms() { return ps2::gs::hw::gl_thread_cpu_ms(); }
+extern "C" void ps2_gl_fence() { glt::sync([] {}); }
+namespace ps2::gs::hw {
 
 // Called at each vblank, on the thread that renders. The Vita presents (and vitaGL collects
 // garbage) once per vblank, and frees each frame's deletions FRAME_PURGE_FREQ (4) presents
@@ -6075,6 +6144,20 @@ void stats() {
                      static_cast<unsigned long long>(g_lfc.post_passes - g_lfc_shown.post_passes), static_cast<unsigned long long>(g_lfc.post_prims - g_lfc_shown.post_prims),
                      g_race_fbp, static_cast<unsigned long long>(g_rd.detections));
     g_lfc_shown = g_lfc;
+    gpu_time::report();
+    if (glt::on()) {
+        static glt::Stats shown;
+        const glt::Stats &n = glt::g_stats;
+        const auto d = [](std::uint64_t x, std::uint64_t y) { return static_cast<unsigned long long>(x - y); };
+        std::fprintf(stderr,
+                     "[hw] GL thread since last: %llu commands in %llu chunks (%.1f MB, of which blobs %.1f MB, %llu too big for the ring), fences %llu (producer waited %.0f ms), "
+                     "ring space waits %.0f ms, frame waits %llu (%.0f ms), vertex copies shared %llu / made %llu; GL thread ran %llu commands, busy %.0f ms\n",
+                     d(n.cmds, shown.cmds), d(n.chunks, shown.chunks), (n.chunk_bytes - shown.chunk_bytes) / 1e6, (n.blob_bytes - shown.blob_bytes) / 1e6, d(n.blob_big, shown.blob_big),
+                     d(n.syncs, shown.syncs), (n.sync_us - shown.sync_us) / 1e3, (n.ring_waits_us - shown.ring_waits_us) / 1e3, d(n.frame_waits, shown.frame_waits),
+                     (n.frame_wait_us - shown.frame_wait_us) / 1e3, d(n.vcache_hits, shown.vcache_hits), d(n.vcache_miss, shown.vcache_miss), d(n.exec_cmds, shown.exec_cmds),
+                     (n.busy_us - shown.busy_us) / 1e3);
+        shown = n;
+    }
     gpu_time::report();
     report_render_scale();
     report_program_pixels();

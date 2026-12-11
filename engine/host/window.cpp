@@ -352,7 +352,7 @@ void present() {
     if (g_gpu_present) {
         ps2::present_frame();
 #if defined(__vita__) && defined(PS2_HW)
-        if (g_vitagl) swap_adaptive();
+        if (g_vitagl && !ps2::gl_thread_post(swap_adaptive)) swap_adaptive();
 #endif
         return;
     }
@@ -947,7 +947,7 @@ int run_window(const std::function<int()> &emulate) {
 #if defined(__vita__) && defined(PS2_HW)
         if (rendered == ps2::Rendered::presented && g_vitagl) {
             if (ps2::framecap::screenshot_wanted()) capture_screenshot();
-            swap_adaptive();
+            if (!ps2::gl_thread_post(swap_adaptive)) swap_adaptive();  // PS2_GL_THREAD: the swap runs on the GL thread, after the frame's commands
         }
 #endif
         if (rendered == ps2::Rendered::idle) ps2::wait_render_work(4);
