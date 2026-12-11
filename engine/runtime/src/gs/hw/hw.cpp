@@ -404,6 +404,7 @@ struct Counters {
     std::uint64_t zswap, alpha_index;  // draws sampling a target in place: Z/colour swapped, PSMT8H alpha indices
     std::uint64_t gpu_uploads;  // uploads drawn from a staging texture (upload)
     std::uint64_t partial_writes, partial_sent;  // CPU writes sent to GL by their pixels (PartialWrite)
+    std::uint64_t regrows, regrows_in_place;  // targets made again for more rows (depth lost unless PS2_KEEP_DEPTH), grown inside their texture
     std::uint64_t depth_on, fb_switches, fb_switch_px;  // lends that turned depth on; draws into another framebuffer than the last, and its pixels
 } g_count{};
 
@@ -2890,6 +2891,20 @@ void drop_target(std::size_t i) {
     g_targets.erase(g_targets.begin() + static_cast<std::ptrdiff_t>(i));
 }
 
+// PS2_KEEP_DEPTH (default off): a target's depth lives only on the GPU with its framebuffer slot, so a target that had to be made again for more
+// rows (find_target: download, drop, make) started with a fresh Z buffer; on the PS2 Z stays in VRAM. With the switch a target's texture (and so its
+// slot and depth buffer, which are sized by the texture) is made at least min(512 rows, what VRAM leaves from its base) high, so a draw that
+// needs more rows grows it in place and the depth survives.
+bool keep_depth_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_KEEP_DEPTH");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_KEEP_DEPTH %s (targets get up to 512 rows of texture at once so growing keeps their depth)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
+}
+
 std::uint32_t texture_rows(std::uint32_t height) {
     std::uint32_t rows = 64;
     while (rows < height) rows *= 2;
@@ -3013,6 +3028,15 @@ Target *make_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
     t.w = bw * 64;
     t.h = height;
     t.ah = texture_rows(height);
+    if (keep_depth_on() && t.ah < 512) {
+        std::uint32_t pw, ph;
+        page_dims(psm, pw, ph);
+        const std::uint32_t pages_left = bp < 16384u ? (16384u - bp) / 32u : 0u;
+        const std::uint32_t vram_rows = bw ? pages_left / bw * ph : 0u;
+        std::uint32_t want = 512;
+        while (want > t.ah && want > vram_rows) want /= 2;  // a power of two, as texture_rows makes them
+        t.ah = std::max(t.ah, want);
+    }
     t.span = span_of(bp, bw, psm, 0, 0, t.w, t.h);
     t.uid = ++g_target_uids;
     t.stale = true;  // filled from RAM by find_target
@@ -3212,10 +3236,12 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
         } else if (t.ah >= height) {
             // Grows on its own surface: the new rows come from RAM below.
             grown_from = t.h;
+            ++g_count.regrows_in_place;
             t.h = height;
             t.span = span_of(bp, bw, psm, 0, 0, t.w, t.h);
             found = &t;
         } else {
+            ++g_count.regrows;
             download(t, kWhyGrow);  // grows: made again below and filled from RAM
             drop_target(i);
         }
@@ -6338,6 +6364,11 @@ void stats() {
                          static_cast<unsigned long long>(g_count.fresh_writes - writes), static_cast<unsigned long long>(g_count.fresh_blocks - blocks),
                          static_cast<unsigned long long>(g_count.fresh_sent - sent), static_cast<unsigned long long>(g_count.fresh_reads - reads),
                          no_fresh() ? " (off: PS2_NO_FRESH)" : "");
+        static std::uint64_t rg = 0, rgi = 0;
+        if (g_count.regrows != rg || g_count.regrows_in_place != rgi)
+            std::fprintf(stderr, "[hw] since last: targets made again for more rows (depth lost): %llu, grown inside their texture (depth kept): %llu%s\n",
+                         static_cast<unsigned long long>(g_count.regrows - rg), static_cast<unsigned long long>(g_count.regrows_in_place - rgi), keep_depth_on() ? " (PS2_KEEP_DEPTH)" : "");
+        rg = g_count.regrows, rgi = g_count.regrows_in_place;
         static std::uint64_t pw = 0, ps = 0;
         if (g_count.partial_writes != pw)
             std::fprintf(stderr, "[hw] since last: small CPU writes sent to GL as their pixels instead of reading the target back: %llu (%llu uploads)\n",

@@ -430,6 +430,8 @@ int main(int argc, char **argv) {
                 hs = 1469598103934665603ull;
                 const std::uint8_t *mm = ps2::gs::memory();
                 for (u32 k = 0; k < ps2::gs::kMemorySize; ++k) hs = (hs ^ mm[k]) * 1099511628211ull;
+                if (const char *mp = std::getenv("GSA_MEMDUMP"))  // and the synced memory next to it (<path>.sync)
+                    if (std::FILE *f = std::fopen((std::string(mp) + ".sync").c_str(), "wb")) { std::fwrite(mm, 1, ps2::gs::kMemorySize, f); std::fclose(f); }
             }
             if (it > 0) { best = std::min(best, dt); total += dt; times.push_back(dt); }
             if (native_mode) std::printf("  (VU-thread decode %.2f ms/frame, not counted)\n", vu_ms / std::max(1u, nframes));
