@@ -34,6 +34,10 @@ struct Stats {
     std::uint64_t ring_waits_us = 0;              // waiting for ring space (the GL thread is behind)
     std::uint64_t frame_waits = 0, frame_wait_us = 0;  // waiting for the GL thread to be at most N presents behind
     std::uint64_t vcache_hits = 0, vcache_miss = 0;
+    std::uint64_t copy_vtx_bytes = 0, lent_vtx_bytes = 0, lent_batches = 0;  // vertices memcpy'd into the ring / handed to the GL thread in place
+    std::uint64_t copy_tex_bytes = 0, inplace_tex_bytes = 0;                 // texture pixels memcpy'd into the ring / decoded straight into it
+    std::uint64_t fence_by[8] = {};                                          // fences by kind (fence_kind)
+    std::uint64_t fence_us_by[8] = {};
     // GL thread
     std::uint64_t busy_us = 0, exec_cmds = 0, exec_chunks = 0;
 };
@@ -41,6 +45,7 @@ extern bool g_on;
 extern Stats g_stats;
 
 inline bool on() { return g_on; }
+bool zerocopy();                // PS2_GL_ZEROCOPY=0 turns off lent vertices, in-place texture decode and the asynchronous texture id pool (default on with the thread)
 bool enabled();                 // PS2_GL_THREAD=1 was asked for
 bool start();                   // starts the thread (once); true when the mode is on
 void commit();                  // publishes the open chunk
@@ -51,6 +56,10 @@ void frame_marker(int max_ahead);  // end of a presented frame: waits while the 
 void *alloc(std::size_t bytes);  // record memory (8-aligned) in the open chunk
 void *stage(std::size_t bytes, std::size_t extra = 256);  // `extra`: room guaranteed after it in the same chunk for the records that name it; blob (16-aligned) in the open chunk; nullptr when the mode is off or it is too big for the ring
 void sync_raw(void (*fn)(void *), void *arg);
+// What the next fence is for (statistics only): 0 other, 1 download (glReadPixels / vglReadTexRect), 2 CLUT read from a target, 3 GL objects (glGen*), 4 scene flush / finish.
+inline constexpr const char *kFenceName[8] = {"other", "download", "CLUT read", "GL objects (glGen*)", "scene flush", "glGetUniformLocation", "glFinish", "other GL call"};
+void fence_kind(int k);
+int g_fence_kind_get();
 
 template <class F>
 void sync(F &&f) {
@@ -110,6 +119,10 @@ template <class R, class... P, R (*Fn)(P...)>
 struct S<Fn> {
     static R call(P... p) {
         if (!g_on) return Fn(p...);
+        if (g_fence_kind_get() != 0) {}
+        else if ((void *)Fn == (void *)&::glGetUniformLocation) fence_kind(5);
+        else if ((void *)Fn == (void *)&::glFinish) fence_kind(6);
+        else fence_kind(7);
         if constexpr (std::is_void_v<R>) {
             sync([&] { Fn(p...); });
         } else {
@@ -197,9 +210,16 @@ void draw_arrays(GLenum mode, GLint first, GLsizei count);
 void tex_image(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt, GLenum type, const void *px);
 void tex_sub_image(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, const void *px);
 // The vertices of every draw between begin and end are the same memory: one copy serves all of a batch's passes.
-void vertex_cache(bool on);
+// lend: the draws may name the producer's own memory (no copy) until lent_taken() / lend_release(): the caller must not touch that memory
+// until the release record ran on the GL thread.
+void vertex_cache(bool on, bool lend = false);
+bool lend_room(std::size_t bytes);                                    // another `bytes` may be lent now
+bool lent_taken();                                                    // a draw since vertex_cache(true, true) used the memory in place (clears the flag)
+void lend_release(void (*fn)(void *), void *arg, std::size_t bytes);  // recorded after those draws: fn(arg) runs on the GL thread once they ran
+void lent_returned(std::size_t bytes);                                // from that fn, on the GL thread
 // Pixels (w x h, tightly packed RGBA) into the bound texture at x, y; the texture is `texw` texels wide. On the Vita straight into the
 // texture memory (vitaGL's glTexSubImage2D may move a texture the GPU still reads), elsewhere glTexSubImage2D. `staged`: px came from stage().
+// glTexImage2D / glTexSubImage2D / tex_rect given the pointer stage() returned last (no publish since) do not copy it again.
 void tex_rect(int x, int y, int w, int h, int texw, const std::uint32_t *px, bool staged);
 
 inline void glGenTextures(GLsizei n, GLuint *ids) {

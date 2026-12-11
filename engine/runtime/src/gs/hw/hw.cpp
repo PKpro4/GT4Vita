@@ -750,6 +750,7 @@ bool wait_scene(const Target &t) {
         return true;
     }
     std::uint32_t cur = 0;
+    glt::fence_kind(4);
     glt::sync([&] { cur = vglSceneFlush(); });  // ends the open scene (does not wait)
     if (static_cast<std::int32_t>(v - cur) > 0) return false;
     const std::uint64_t t0 = platform::clock_us();
@@ -2443,6 +2444,7 @@ const std::uint32_t *scaled_download(const Target &t, const std::uint32_t *tex_m
     for (int y = 0; y < sh; ++y) std::memcpy(from.data() + static_cast<std::size_t>(y) * sw, tex_mem + static_cast<std::size_t>(sy0 + y) * gw + sx0, static_cast<std::size_t>(sw) * 4);
 #else
     (void)tex_mem;
+    glt::fence_kind(1);
     glReadPixels(sx0, sy0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, from.data());
 #endif
     up.resize(static_cast<std::size_t>(x1 - x0) * (y1 - y0));
@@ -2845,6 +2847,7 @@ void download(Target &t, int why, Pages want = kAllPages) {
             if (g_gpu_bounce && !t.scaled && vglReadTexRect) {
                 g_bounce.resize(static_cast<std::size_t>(w) * (y1 - y0));
                 GLboolean got = GL_FALSE;
+                glt::fence_kind(1);
                 glt::sync([&] { got = vglReadTexRect(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), g_bounce.data(), w * 4); });
                 if (got) {
                     in = g_bounce.data();
@@ -2857,6 +2860,7 @@ void download(Target &t, int why, Pages want = kAllPages) {
             std::uint32_t stride = w;
             if (!t.scaled) {
                 g_pixels.resize(static_cast<std::size_t>(w) * (y1 - y0));
+                glt::fence_kind(1);
                 glReadPixels(static_cast<GLint>(x0), static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(y1 - y0), GL_RGBA, GL_UNSIGNED_BYTE,
                              g_pixels.data());
                 in = g_pixels.data();
@@ -3654,6 +3658,7 @@ void materialize_clut(int why) {
     if (!g_read_fbo) glGenFramebuffers(1, &g_read_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, g_read_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c.t->tex, 0);
+    glt::fence_kind(2);
     glReadPixels(static_cast<GLint>(c.ox), static_cast<GLint>(c.oy), 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px);
 #endif
     ++g_clut_stamp;
@@ -3993,8 +3998,22 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
                                              static_cast<std::uint64_t>(palette ? 1 : 0) << 45;
             e.fingerprinted = cheap;
             e.fingerprint = print;
-            g_pixels.resize(static_cast<std::size_t>(kw) * kh);
-            std::uint32_t *px = g_pixels.data();
+            // PS2_GL_THREAD: the texture and its bind come first, then the pixels are decoded straight into the GL ring (nothing may publish between
+            // that and glTexImage2D); otherwise into g_pixels.
+            if (!e.tex) {
+                glGenTextures(1, &e.tex);
+                ++g_count.decode_new;
+                e.texels = kw * kh;
+                g_texture_texels += e.texels;
+            }
+            glBindTexture(GL_TEXTURE_2D, e.tex);
+            std::uint32_t *const dst = static_cast<std::uint32_t *>(glt::zerocopy() ? glt::stage(static_cast<std::size_t>(kw) * kh * 4) : nullptr);
+            std::uint32_t *px = dst;
+            if (!dst) {
+                g_pixels.resize(static_cast<std::size_t>(kw) * kh);
+                px = g_pixels.data();
+            }
+            const std::uint32_t *const pix0 = px;
             for (std::uint32_t y = y0; y < y1; ++y, px += kw) {
                 read_row(s.tpsm, s.tbp, s.tbw, x0, y, kw, px);
                 if (!palette) {
@@ -4006,19 +4025,12 @@ bool bind_texture(const Setup &s, Target &into, Bound &out) {
             }
             if (gsdbg::on()) {
                 std::uint64_t h = 1469598103934665603ull;
-                for (const std::uint32_t v : g_pixels) h = (h ^ v) * 1099511628211ull;
+                for (std::size_t i = 0, n = static_cast<std::size_t>(kw) * kh; i < n; ++i) h = (h ^ pix0[i]) * 1099511628211ull;
                 e.dbg_hash = h;
             }
-            if (!e.tex) {
-                glGenTextures(1, &e.tex);
-                ++g_count.decode_new;
-                e.texels = kw * kh;
-                g_texture_texels += e.texels;
-            }
-            glBindTexture(GL_TEXTURE_2D, e.tex);
             {
                 const Timed timed_gl(g_us.teximage, "glTexImage2D");
-                tex_image_rgba(static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), g_pixels.data(), e.iw, e.ih);
+                tex_image_rgba(static_cast<GLsizei>(kw), static_cast<GLsizei>(kh), pix0, e.iw, e.ih);
             }
             if (kw * kh <= 1024) ++g_count.decode_small;
             e.span = span;
@@ -4560,7 +4572,8 @@ void run(Batch &b) {
     }
 
     const GLVertex *v = b.v.data();
-    glt::vertex_cache(true);  // PS2_GL_THREAD: the batch's passes share one copy of the vertices
+    // PS2_GL_THREAD: the batch's passes share one copy of the vertices; a big batch of g_batch is lent to the GL thread instead of copied (flush hands the vector over).
+    glt::vertex_cache(true, &b == &g_batch && b.v.size() * sizeof(GLVertex) >= 16384 && glt::lend_room(b.v.capacity() * sizeof(GLVertex)));
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex), &v->x);
     glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(GLVertex), &v->r);
     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(GLVertex), &v->s);
@@ -5080,6 +5093,29 @@ bool into_page(Batch &b) {
     return true;
 }
 
+// PS2_GL_THREAD: vertex vectors lent to the GL thread (see flush); the GL thread gives them back here.
+std::mutex g_lent_mu;
+std::vector<std::vector<GLVertex> *> g_lent_free;
+std::vector<GLVertex> *lent_pool_take() {
+    {
+        std::lock_guard<std::mutex> lk(g_lent_mu);
+        if (!g_lent_free.empty()) {
+            std::vector<GLVertex> *v = g_lent_free.back();
+            g_lent_free.pop_back();
+            return v;
+        }
+    }
+    return new std::vector<GLVertex>();
+}
+void lent_pool_give(void *p) {  // on the GL thread
+    std::vector<GLVertex> *v = static_cast<std::vector<GLVertex> *>(p);
+    glt::lent_returned(v->capacity() * sizeof(GLVertex));
+    v->clear();
+    std::lock_guard<std::mutex> lk(g_lent_mu);
+    if (g_lent_free.size() < 8) g_lent_free.push_back(v);
+    else delete v;
+}
+
 void flush() {
     if (!g_batch.open) {
         g_brk_next = kBrkOther;
@@ -5143,6 +5179,12 @@ void flush() {
                          static_cast<unsigned long long>(n.upload_px - before.upload_px), static_cast<unsigned long long>(n.downloads - before.downloads),
                          rects.c_str());
         }
+    }
+    if (glt::lent_taken()) {
+        // The GL thread reads these vertices in place: the vector goes with the draws and comes back (cleared, capacity kept) once they ran.
+        std::vector<GLVertex> *own = lent_pool_take();
+        own->swap(g_batch.v);
+        glt::lend_release(&lent_pool_give, own, own->capacity() * sizeof(GLVertex));
     }
     g_batch.v.clear();
 }
@@ -6156,6 +6198,16 @@ void stats() {
                      d(n.syncs, shown.syncs), (n.sync_us - shown.sync_us) / 1e3, (n.ring_waits_us - shown.ring_waits_us) / 1e3, d(n.frame_waits, shown.frame_waits),
                      (n.frame_wait_us - shown.frame_wait_us) / 1e3, d(n.vcache_hits, shown.vcache_hits), d(n.vcache_miss, shown.vcache_miss), d(n.exec_cmds, shown.exec_cmds),
                      (n.busy_us - shown.busy_us) / 1e3);
+        std::string fences;
+        for (int k = 0; k < 8; ++k)
+            if (n.fence_by[k] != shown.fence_by[k]) {
+                char f[96];
+                std::snprintf(f, sizeof f, "%s%s %llu (%.0f ms)", fences.empty() ? "" : ", ", glt::kFenceName[k], d(n.fence_by[k], shown.fence_by[k]), (n.fence_us_by[k] - shown.fence_us_by[k]) / 1e3);
+                fences += f;
+            }
+        std::fprintf(stderr, "[hw] GL thread fences by kind since last: %s; blob copies on the producer: vertices %.1f MB (lent in place %.1f MB in %llu batches), texture pixels %.1f MB (decoded in place %.1f MB)\n",
+                     fences.c_str(), (n.copy_vtx_bytes - shown.copy_vtx_bytes) / 1e6, (n.lent_vtx_bytes - shown.lent_vtx_bytes) / 1e6, d(n.lent_batches, shown.lent_batches),
+                     (n.copy_tex_bytes - shown.copy_tex_bytes) / 1e6, (n.inplace_tex_bytes - shown.inplace_tex_bytes) / 1e6);
         shown = n;
     }
     gpu_time::report();

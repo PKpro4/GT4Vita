@@ -162,12 +162,52 @@ std::size_t elem_bytes(const Attrib &a) { return static_cast<std::size_t>(a.size
 
 std::vector<GLuint> g_tex_pool;
 
+// zero-copy: the last blob stage() handed out, and the chunk it is in
+const void *g_last_stage = nullptr;
+std::uint32_t g_last_stage_gen = 0;
+std::size_t g_last_stage_bytes = 0;
+int g_fence_kind = 0;
+bool g_vlend = false, g_lent_used = false;
+std::atomic<std::size_t> g_lent_bytes{0};
+#ifdef __vita__
+constexpr std::size_t kLentMax = 3u << 20;
+#else
+constexpr std::size_t kLentMax = 24u << 20;
+#endif
+
+// px if it is the blob stage() returned last and its chunk is still open; else a staged copy of px. nullptr: too big for the ring.
+void *take_blob(const void *px, std::size_t bytes, std::uint64_t Stats::*copied, std::uint64_t Stats::*inplace) {
+    if (px && px == g_last_stage && g_last_stage_bytes == bytes) {
+        if (g_last_stage_gen != g_gen) {
+            std::fprintf(stderr, "[hw] PS2_GL_THREAD: a staged blob outlived its chunk (bug)\n");
+            std::abort();
+        }
+        g_stats.*inplace += bytes;
+        g_last_stage = nullptr;
+        return const_cast<void *>(px);
+    }
+    void *blob = stage(bytes);
+    if (!blob) return nullptr;
+    std::memcpy(blob, px, bytes);
+    g_stats.*copied += bytes;
+    g_last_stage = nullptr;
+    return blob;
+}
+
 }  // namespace
 
 bool enabled() {
     static const bool v = [] {
         const char *e = std::getenv("PS2_GL_THREAD");
         return e && *e == '1';
+    }();
+    return v;
+}
+
+bool zerocopy() {
+    static const bool v = [] {
+        const char *e = std::getenv("PS2_GL_ZEROCOPY");
+        return !(e && *e == '0');
     }();
     return v;
 }
@@ -268,11 +308,15 @@ void *stage(std::size_t bytes, std::size_t extra) {
     void *p = g_base + g_used;
     g_used += (bytes + 15) & ~std::size_t{15};
     g_stats.blob_bytes += bytes;
+    g_last_stage = p, g_last_stage_gen = g_gen, g_last_stage_bytes = bytes;
     return p;
 }
 
 void sync_raw(void (*fn)(void *), void *arg) {
     ++g_stats.syncs;
+    const int kind = g_fence_kind;
+    g_fence_kind = 0;
+    ++g_stats.fence_by[kind];
     const std::uint64_t t0 = now_us();
     const std::uint32_t seen = g_sync_done.load();
     void *mem = alloc(sizeof(SyncRec));
@@ -280,7 +324,11 @@ void sync_raw(void (*fn)(void *), void *arg) {
     publish();
     while (g_sync_done.load() == seen) ps2::gs::queue::wait(g_sync_done, seen, "the GL thread (fence)");
     g_stats.sync_us += now_us() - t0;
+    g_stats.fence_us_by[kind] += now_us() - t0;
 }
+
+void fence_kind(int k) { g_fence_kind = k; }
+int g_fence_kind_get() { return g_fence_kind; }
 
 void post_fn(void (*fn)()) {
     if (!g_on) {
@@ -310,16 +358,60 @@ void frame_marker(int max_ahead) {
     }
 }
 
+// Texture ids: the pool is refilled by a record the GL thread runs (32 ids into a shared buffer) before it runs dry, so the producer rarely waits.
+GLuint g_gen_buf[2][32];
+std::atomic<std::uint32_t> g_gen_done{0};
+std::uint32_t g_gen_req = 0, g_gen_got = 0;
+void gen_run(GLuint *dst) {
+    ::glGenTextures(32, dst);
+    g_gen_done.fetch_add(1);
+    ps2::gs::queue::notify(g_gen_done);
+}
+void gen_collect() {
+    const std::uint64_t t0 = now_us();
+    bool waited = false;
+    for (;;) {
+        const std::uint32_t done = g_gen_done.load();
+        if (done != g_gen_got) break;
+        waited = true;
+        ps2::gs::queue::wait(g_gen_done, done, "the GL thread (texture ids)");
+    }
+    if (waited) {
+        ++g_stats.syncs;
+        ++g_stats.fence_by[3];
+        g_stats.sync_us += now_us() - t0;
+        g_stats.fence_us_by[3] += now_us() - t0;
+    }
+    const GLuint *src = g_gen_buf[g_gen_got & 1];
+    ++g_gen_got;
+    for (int i = 31; i >= 0; --i) g_tex_pool.push_back(src[i]);
+}
+void gen_request() {
+    rec<GLuint *>(&gen_run, g_gen_buf[g_gen_req & 1]);
+    ++g_gen_req;
+    publish();
+}
+
 void gen_textures(GLsizei n, GLuint *ids) {
     if (n != 1) {
+        g_fence_kind = 3;
         sync([&] { ::glGenTextures(n, ids); });
         return;
     }
-    if (g_tex_pool.empty()) {
-        GLuint fresh[32];
-        sync([&] { ::glGenTextures(32, fresh); });
-        for (int i = 31; i >= 0; --i) g_tex_pool.push_back(fresh[i]);
+    if (!zerocopy()) {
+        if (g_tex_pool.empty()) {
+            g_fence_kind = 3;
+            GLuint fresh[32];
+            sync([&] { ::glGenTextures(32, fresh); });
+            for (int i = 31; i >= 0; --i) g_tex_pool.push_back(fresh[i]);
+        }
+        ids[0] = g_tex_pool.back();
+        g_tex_pool.pop_back();
+        return;
     }
+    if (g_gen_req != g_gen_got && g_gen_done.load() != g_gen_got && g_tex_pool.size() <= 24) gen_collect();
+    if (g_tex_pool.size() <= 24 && g_gen_req == g_gen_got) gen_request();
+    if (g_tex_pool.empty()) gen_collect();
     ids[0] = g_tex_pool.back();
     g_tex_pool.pop_back();
 }
@@ -351,10 +443,26 @@ void attrib_array(GLuint idx, bool enable) {
     maybe_publish();
 }
 
-void vertex_cache(bool on) {
+void vertex_cache(bool on, bool lend) {
     g_vcache = on;
     g_vc_base = nullptr;
+    g_vlend = on && lend && g_on;
+    if (g_vlend) g_lent_used = false;
 }
+
+bool lend_room(std::size_t bytes) { return g_on && zerocopy() && g_lent_bytes.load() + bytes <= kLentMax; }
+bool lent_taken() {
+    const bool u = g_lent_used;
+    g_lent_used = false;
+    return u;
+}
+void lend_release(void (*fn)(void *), void *arg, std::size_t bytes) {
+    g_lent_bytes.fetch_add(bytes);
+    ++g_stats.lent_batches;
+    rec<void *>(fn, arg);
+    maybe_publish();
+}
+void lent_returned(std::size_t bytes) { g_lent_bytes.fetch_sub(bytes); }
 
 void draw_arrays(GLenum mode, GLint first, GLsizei count) {
     const Attrib *use[8];
@@ -387,7 +495,11 @@ void draw_arrays(GLenum mode, GLint first, GLsizei count) {
         return;
     }
     std::uint8_t *copy = nullptr;
-    if (g_vcache && g_vc_base == base && g_vc_span == span && g_vc_gen == g_gen && g_vc_copy && g_base && g_used + 1024 <= g_cap) {
+    if (g_vlend) {  // the producer's memory stays put until the release record: no copy
+        copy = const_cast<std::uint8_t *>(base);
+        g_lent_used = true;
+        g_stats.lent_vtx_bytes += span;
+    } else if (g_vcache && g_vc_base == base && g_vc_span == span && g_vc_gen == g_gen && g_vc_copy && g_base && g_used + 1024 <= g_cap) {
         copy = g_vc_copy;
         ++g_stats.vcache_hits;
     } else {
@@ -401,6 +513,7 @@ void draw_arrays(GLenum mode, GLint first, GLsizei count) {
             return;
         }
         std::memcpy(copy, base, span);
+        g_stats.copy_vtx_bytes += span;
         ++g_stats.vcache_miss;
         if (g_vcache) {
             g_vc_base = base, g_vc_span = span, g_vc_gen = g_gen, g_vc_copy = copy;
@@ -422,23 +535,21 @@ void tex_image(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLi
         rec<GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *>(&::glTexImage2D, target, level, ifmt, w, h, border, fmt, type, nullptr);
         return;
     }
-    void *blob = fmt == GL_RGBA && type == GL_UNSIGNED_BYTE ? stage(static_cast<std::size_t>(w) * h * 4) : nullptr;
+    void *blob = fmt == GL_RGBA && type == GL_UNSIGNED_BYTE ? take_blob(px, static_cast<std::size_t>(w) * h * 4, &Stats::copy_tex_bytes, &Stats::inplace_tex_bytes) : nullptr;
     if (!blob) {
         sync([&] { ::glTexImage2D(target, level, ifmt, w, h, border, fmt, type, px); });
         return;
     }
-    std::memcpy(blob, px, static_cast<std::size_t>(w) * h * 4);
     rec<GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *>(&::glTexImage2D, target, level, ifmt, w, h, border, fmt, type, blob);
     maybe_publish();
 }
 
 void tex_sub_image(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, const void *px) {
-    void *blob = fmt == GL_RGBA && type == GL_UNSIGNED_BYTE ? stage(static_cast<std::size_t>(w) * h * 4) : nullptr;
+    void *blob = fmt == GL_RGBA && type == GL_UNSIGNED_BYTE ? take_blob(px, static_cast<std::size_t>(w) * h * 4, &Stats::copy_tex_bytes, &Stats::inplace_tex_bytes) : nullptr;
     if (!blob) {
         sync([&] { ::glTexSubImage2D(target, level, x, y, w, h, fmt, type, px); });
         return;
     }
-    std::memcpy(blob, px, static_cast<std::size_t>(w) * h * 4);
     rec<GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *>(&::glTexSubImage2D, target, level, x, y, w, h, fmt, type, blob);
     maybe_publish();
 }
@@ -455,9 +566,8 @@ void tex_rect(int x, int y, int w, int h, int texw, const std::uint32_t *px, boo
         return;
     }
     if (!staged) {
-        void *blob = stage(static_cast<std::size_t>(w) * h * 4);
+        void *blob = take_blob(px, static_cast<std::size_t>(w) * h * 4, &Stats::copy_tex_bytes, &Stats::inplace_tex_bytes);
         if (blob) {
-            std::memcpy(blob, px, static_cast<std::size_t>(w) * h * 4);
             px = static_cast<const std::uint32_t *>(blob);
             staged = true;
         }
