@@ -31,7 +31,7 @@ const char *const kKnown[] = {
 const char *const kExperimental[] = {"PS2_RENDERER",      "PS2_NATIVE_BATCH",  "PS2_STATE_CACHE",     "PS2_CLUT_CACHE",  "PS2_CLUT_SAME",
                                      "PS2_STATIC_MODELS", "PS2_GPU_EPOCH_WAIT", "PS2_GPU_FRESH_MERGE", "PS2_RENDER_SCALE", "PS2_CLUT_NOFLUSH",
                                      "PS2_AUDIO_RT",      "PS2_HOT_CHECKHIT",   "PS2_HOT_SYMNAME",     "PS2_VU_MEMO",      "PS2_VU_CHECK_THROTTLE", "PS2_RING_SPIN_LONG", "PS2_GPU_FENCE",
-                                     "PS2_IMG_MERGE",     "PS2_SHADER_WARM",   "PS2_RENDER_GPU_XFORM", "PS2_P4_VIEWPORT", "PS2_P4_UNIFORMS", "PS2_P4_PROGRAM_MEMO", "PS2_P4_LEAN_DRAW", "PS2_GPU_BOUNCE", "PS2_TEX_SUBIMAGE", "PS2_PAL_VTX", "PS2_TEX_ATLAS", "PS2_KEEP_DEPTH", "PS2_GL_THREAD", "PS2_CAPTURE"};
+                                     "PS2_IMG_MERGE",     "PS2_SHADER_WARM",   "PS2_RENDER_GPU_XFORM", "PS2_P4_VIEWPORT", "PS2_P4_UNIFORMS", "PS2_P4_PROGRAM_MEMO", "PS2_P4_LEAN_DRAW", "PS2_GPU_BOUNCE", "PS2_TEX_SUBIMAGE", "PS2_PAL_VTX", "PS2_TEX_ATLAS", "PS2_KEEP_DEPTH", "PS2_DEPTH_PER_ZBP", "PS2_GPU_GROW", "PS2_GL_THREAD", "PS2_CAPTURE"};
 // Switches that are on by default in the code: PS2_SAFE=1 sets them to 0.
 const char *const kDefaultOn[] = {"PS2_RACE_DETECT", "PS2_GL_CACHE", "PS2_ADAPTIVE_VSYNC", "PS2_DISC_CACHE", "PS2_RING_SPIN", "PS2_LOW_FX"};
 

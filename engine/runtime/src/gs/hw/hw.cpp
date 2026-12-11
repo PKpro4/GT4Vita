@@ -1153,6 +1153,7 @@ constexpr std::size_t kTextureEntries = PS2_TEXTURE_ENTRIES;
 // before, every lend with depth from the start.
 struct Slot {
     GLuint fbo = 0, depth = 0;
+    GLuint attached = 0;  // PS2_DEPTH_PER_ZBP: the renderbuffer in the fbo's depth attachment (depth, or a g_zdepth one)
     std::uint32_t w = 0, h = 0;
     const Target *owner = nullptr;
     std::uint64_t used = 0;
@@ -2961,6 +2962,33 @@ bool keep_depth_on() {
     return on;
 }
 
+// PS2_DEPTH_PER_ZBP (default off): depth buffers keyed by (ZBP, ZPSM, width) instead of one per framebuffer slot, so two Z buffers drawn into one
+// colour target no longer see each other's Z, and Z survives a slot being lent to another target (the PS2 keeps Z in VRAM at ZBP). A draw that uses depth
+// attaches the right renderbuffer to its slot's framebuffer (attachment swap, no extra framebuffers: those cost GXM render targets on the Vita).
+bool depth_per_zbp_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_DEPTH_PER_ZBP");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_DEPTH_PER_ZBP %s (depth buffers keyed by ZBP, ZPSM and width)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
+}
+// PS2_GPU_GROW (default off): a target that needs more rows than its texture has is grown on the GPU (new taller texture, colour copied by a draw)
+// instead of find_target's download, drop and make again; the Target object stays, so its RAM / dirty / need bookkeeping stays as it was.
+bool gpu_grow_on() {
+    static const bool on = [] {
+        const char *e = std::getenv("PS2_GPU_GROW");
+        const bool b = e && *e && *e != '0';
+        std::fprintf(stderr, "[hw] PS2_GPU_GROW %s (targets grow by a GPU copy instead of a download)\n", b ? "on" : "off");
+        return b;
+    }();
+    return on;
+}
+struct ZDepthStats {
+    std::uint64_t made = 0, remade = 0, attaches = 0, gpu_grows = 0, gpu_grow_failed = 0;
+} g_zstats, g_zstats_shown;
+
 std::uint32_t texture_rows(std::uint32_t height) {
     std::uint32_t rows = 64;
     while (rows < height) rows *= 2;
@@ -2995,6 +3023,100 @@ void depth_on(Target &t) {
 #endif
     clear_depth();
     ++g_count.depth_on;
+}
+
+// PS2_DEPTH_PER_ZBP: the pool of Z renderbuffers. On the Vita a renderbuffer must match its colour texture exactly, so there the key includes the rows
+// (a grown target gets a new Z buffer); elsewhere a Z buffer is made at least 512 rows tall (unscaled) so growing a target keeps its Z.
+struct ZDepth {
+    std::uint32_t zbp, zpsm, w, rows;
+    GLuint rb;
+    std::uint64_t used;
+};
+std::vector<ZDepth> g_zdepth;
+#ifdef __vita__
+constexpr std::size_t kZDepthMax = 8;
+#else
+constexpr std::size_t kZDepthMax = 24;
+#endif
+
+void attach_depth(Slot &l, GLuint rb) {
+    if (l.attached == rb) return;
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
+#ifndef __vita__
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
+#endif
+    l.attached = rb;
+}
+
+void zdepth_forget(std::size_t i) {
+    for (Slot &l : g_slots)
+        if (l.attached == g_zdepth[i].rb) l.attached = 0;
+    glDeleteRenderbuffers(1, &g_zdepth[i].rb);
+    g_zdepth.erase(g_zdepth.begin() + static_cast<std::ptrdiff_t>(i));
+}
+
+void zdepth_reset() {
+    while (!g_zdepth.empty()) zdepth_forget(g_zdepth.size() - 1);
+}
+
+// t's framebuffer is bound: gives it the Z buffer for s.zbp / s.zpsm (cleared when new).
+void depth_attach(Target &t, const Setup &s) {
+    if (t.slot < 0) return;
+    Slot &l = g_slots[t.slot];
+    if (!l.depth_on) {
+        l.depth_on = true;
+#ifdef __vita__
+        vglSetFramebufferDepthOff(l.fbo, GL_FALSE);
+#endif
+        ++g_count.depth_on;
+    }
+#ifdef __vita__
+    const std::uint32_t want_rows = t.gh;
+#else
+    const std::uint32_t want_rows = t.scaled ? t.gh : std::max<std::uint32_t>(t.gh, 512);
+#endif
+    std::size_t at = g_zdepth.size();
+    bool remake = false;
+    for (std::size_t i = 0; i < g_zdepth.size(); ++i) {
+        const ZDepth &z = g_zdepth[i];
+        if (z.zbp != s.zbp || z.zpsm != s.zpsm || z.w != t.gw) continue;
+#ifdef __vita__
+        if (z.rows != t.gh) continue;
+#else
+        if (z.rows < t.gh) {
+            at = i, remake = true;  // too short (a target grew past it): made again, Z lost
+            break;
+        }
+#endif
+        at = i;
+        break;
+    }
+    bool fresh = false;
+    if (at == g_zdepth.size() || remake) {
+        if (remake) {
+            ++g_zstats.remade;
+            zdepth_forget(at);
+        } else {
+            ++g_zstats.made;
+            if (g_zdepth.size() >= kZDepthMax) {
+                std::size_t old = 0;
+                for (std::size_t i = 1; i < g_zdepth.size(); ++i)
+                    if (g_zdepth[i].used < g_zdepth[old].used) old = i;
+                zdepth_forget(old);
+            }
+        }
+        ZDepth z{s.zbp, s.zpsm, t.gw, want_rows, 0, 0};
+        glGenRenderbuffers(1, &z.rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, z.rb);
+        glRenderbufferStorage(GL_RENDERBUFFER, kDepthFormat, static_cast<GLsizei>(z.w), static_cast<GLsizei>(z.rows));
+        g_zdepth.push_back(z);
+        at = g_zdepth.size() - 1;
+        fresh = true;
+    }
+    g_zdepth[at].used = ++g_use_clock;
+    if (l.attached != g_zdepth[at].rb) ++g_zstats.attaches;
+    attach_depth(l, g_zdepth[at].rb);
+    if (fresh) clear_depth();
 }
 
 // The framebuffer target t draws through, 0 if no render target can be had right now.
@@ -3038,6 +3160,7 @@ GLuint target_fbo(Target &t) {
             ++g_deleted[g_deleted_at];
             return 0;
         }
+        l.attached = l.depth;
         g_slots.push_back(l);
         pick = static_cast<int>(g_slots.size()) - 1;
     } else if (pick < 0 && same >= 0) {
@@ -3062,6 +3185,7 @@ GLuint target_fbo(Target &t) {
     ++g_lent;
     glBindFramebuffer(GL_FRAMEBUFFER, l.fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
+    if (depth_per_zbp_on()) attach_depth(l, l.depth);  // a pooled Z buffer may not fit this colour size: a draw that needs Z attaches its own again
     // Depth starts cleared, as for a new target: now, or at the first pass that needs it.
     if (depth_always()) {
         l.depth_on = true;
@@ -3274,6 +3398,68 @@ void move_pages(Target &o, Target &t, Pages shared) {
           std::min(shared.hi, 9999u));
 }
 
+// PS2_GPU_GROW: t (rows h of its texture are valid, its texture has ah < height rows) gets a taller texture with its colour copied on the GPU. The Target
+// stays the same object (pointers, uid, dirty / need bookkeeping, kept CLUT stay as they are): rows below h hold what they held, the rows from h up are
+// filled from RAM by the caller (upload kUpGrow) as for a target grown inside its texture. false: nothing changed, the caller does the old download.
+bool grow_on_gpu(Target &t, std::uint32_t height) {
+    if (t.scaled || !g_copy) return false;
+    const GLuint old_tex = t.tex;
+    const std::uint32_t old_ah = t.ah, old_gh = t.gh, old_h = t.h;
+    const int old_slot = t.slot;
+    std::uint32_t ah = texture_rows(height);
+    if (keep_depth_on() && ah < 512) ah = 512;
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(t.gw), static_cast<GLsizei>(ah), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    if (t.slot >= 0 && g_slots[t.slot].owner == &t) g_slots[t.slot].owner = nullptr;
+    t.slot = -1;
+    t.tex = tex, t.ah = ah, t.gh = ah;
+    const GLuint fbo = target_fbo(t);
+    if (!fbo) {
+        t.tex = old_tex, t.ah = old_ah, t.gh = old_gh;
+        t.slot = old_slot;  // owner is gone: target_fbo lends again later
+        glDeleteTextures(1, &tex);
+        ++g_zstats.gpu_grow_failed;
+        return false;
+    }
+    gpu_sampled(t);  // the old texture is read
+    const Timed timed(g_us.copy, "target copies");
+    const float th = static_cast<float>(ah), sh = static_cast<float>(old_ah);
+    const float ay = -1.0f, by = static_cast<float>(old_h) / th * 2 - 1, v1 = static_cast<float>(old_h) / sh;
+    const float q[16] = {-1, ay, 0, 0, 1, ay, 1, 0, -1, by, 0, v1, 1, by, 1, v1};
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gpu_time::label(fbo, t.bp, t.bw, t.psm, t.h, t.sk);
+    if (fbo != g_last_fbo) {
+        g_last_fbo = fbo;
+        ++g_count.fb_switches;
+        g_count.fb_switch_px += static_cast<std::uint64_t>(t.gw) * t.gh;
+    }
+    glViewport(0, 0, static_cast<GLsizei>(t.gw), static_cast<GLsizei>(t.gh));
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(g_copy);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, old_tex);
+    texture_params(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, q);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, q + 2);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    g_gpu_busy = true;
+    gpu_drew(t);
+    if (g_read_copy.of == &t) g_read_copy.of = nullptr;
+    glDeleteTextures(1, &old_tex);
+    ++g_zstats.gpu_grows;
+    trace("  bp %u bw %u psm %02X grown on the GPU from %u to %u rows (texture %u to %u)", t.bp, t.bw, t.psm, old_h, height, old_ah, ah);
+    return true;
+}
+
 // The target for frame buffer bp/bw/psm, at least `height` rows, holding what RAM holds.
 // One target owns any page at a time: others that overlap it hand their pixels to RAM and
 // go stale (kept, and reloaded when drawn into again).
@@ -3291,6 +3477,12 @@ Target *find_target(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, std::
             found = &t;
         } else if (t.ah >= height) {
             // Grows on its own surface: the new rows come from RAM below.
+            grown_from = t.h;
+            ++g_count.regrows_in_place;
+            t.h = height;
+            t.span = span_of(bp, bw, psm, 0, 0, t.w, t.h);
+            found = &t;
+        } else if (gpu_grow_on() && grow_on_gpu(t, height)) {
             grown_from = t.h;
             ++g_count.regrows_in_place;
             t.h = height;
@@ -3371,7 +3563,7 @@ void apply_written() {
     }
     if (g_written.empty()) return;
     for (const Span &w : g_written) {
-        bump(w);
+            bump(w);
         for (auto &tp : g_targets) {
             Target &t = *tp;
             if (!t.stale && t.span.hits(w.first, w.end)) mark_needed(t, w.first, w.end);
@@ -4361,7 +4553,7 @@ void run(Batch &b) {
         if (std::none_of(g_depth.begin(), g_depth.end(), [&](const Span &d) { return d.first == z.first && d.end == z.end; })) g_depth.push_back(z);
     }
     if (s.zte && t->zbp != s.zbp) {
-        if (t->zbp != ~0u) warn("a target drawn with two Z buffers (they share one depth buffer)");
+        if (t->zbp != ~0u && !depth_per_zbp_on()) warn("a target drawn with two Z buffers (they share one depth buffer)");
         t->zbp = s.zbp;
     }
 
@@ -4536,7 +4728,10 @@ void run(Batch &b) {
     glViewport(0, 0, static_cast<GLsizei>(t->gw), static_cast<GLsizei>(t->gh));
     for (const Pass &p : passes)
         if (p.depth_write || (p.depth_test && p.depth_func != GL_ALWAYS)) {
-            depth_on(*t);
+            if (depth_per_zbp_on() && s.zte)
+                depth_attach(*t, s);
+            else
+                depth_on(*t);
             break;
         }
     glEnable(GL_SCISSOR_TEST);
@@ -6102,6 +6297,7 @@ void reset() {
     for (auto &t : g_targets) glDeleteTextures(1, &t->tex);
     g_targets.clear();
     g_read_copy.of = nullptr;
+    zdepth_reset();
     for (auto &l : g_slots) l.owner = nullptr;  // kept: deleting them would cost render targets
     for (auto &e : g_textures) glDeleteTextures(1, &e.second.tex);
     g_textures.clear();
@@ -6504,6 +6700,14 @@ void stats() {
             std::fprintf(stderr, "[hw] since last: targets made again for more rows (depth lost): %llu, grown inside their texture (depth kept): %llu%s\n",
                          static_cast<unsigned long long>(g_count.regrows - rg), static_cast<unsigned long long>(g_count.regrows_in_place - rgi), keep_depth_on() ? " (PS2_KEEP_DEPTH)" : "");
         rg = g_count.regrows, rgi = g_count.regrows_in_place;
+        if (g_zstats.made != g_zstats_shown.made || g_zstats.remade != g_zstats_shown.remade || g_zstats.gpu_grows != g_zstats_shown.gpu_grows ||
+            g_zstats.gpu_grow_failed != g_zstats_shown.gpu_grow_failed)
+            std::fprintf(stderr, "[hw] since last: Z buffers made %llu, made again (too short) %llu, attached %llu (pool %llu%s); targets grown by a GPU copy %llu (failed %llu%s)\n",
+                         static_cast<unsigned long long>(g_zstats.made - g_zstats_shown.made), static_cast<unsigned long long>(g_zstats.remade - g_zstats_shown.remade),
+                         static_cast<unsigned long long>(g_zstats.attaches - g_zstats_shown.attaches), static_cast<unsigned long long>(g_zdepth.size()),
+                         depth_per_zbp_on() ? ", PS2_DEPTH_PER_ZBP" : "", static_cast<unsigned long long>(g_zstats.gpu_grows - g_zstats_shown.gpu_grows),
+                         static_cast<unsigned long long>(g_zstats.gpu_grow_failed - g_zstats_shown.gpu_grow_failed), gpu_grow_on() ? ", PS2_GPU_GROW" : "");
+        g_zstats_shown = g_zstats;
         static std::uint64_t pw = 0, ps = 0;
         if (g_count.partial_writes != pw)
             std::fprintf(stderr, "[hw] since last: small CPU writes sent to GL as their pixels instead of reading the target back: %llu (%llu uploads)\n",
