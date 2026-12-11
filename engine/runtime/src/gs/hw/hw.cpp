@@ -5309,6 +5309,27 @@ inline bool lowfx_drop(const State &st, const Vertex *v, int count, bool fast) {
     return true;
 }
 
+AtlasSlot *g_atlas_last = nullptr;  // the slot of the last atlas draw in the open batch (null: none, or a plain draw)
+
+// True when, run draw by draw, the draw `v` would find its target too short and make it grow after the open batch ran (see draw).
+bool atlas_would_grow(const Batch &b, const Setup &s, const State &st, const Vertex *v, int count) {
+    if (!s.zte) return false;
+    float maxy = -1e9f;
+    const int n = std::min(count, (st.prim & 7u) == 6 ? 2 : 3);
+    for (int i = 0; i < n; ++i) maxy = std::max(maxy, (static_cast<float>(v[i].y) - g_ofy) / 16.0f + 0.5f);
+    const int bottom_new = std::min(static_cast<int>(s.scay1), static_cast<int>(std::ceil(maxy)));
+    if (bottom_new < 0) return false;
+    std::uint32_t pw, ph;
+    const std::uint32_t cls = storage(s.fpsm);
+    page_dims(cls, pw, ph);
+    (void)pw;
+    const auto rows = [&](int bottom) { return std::min<std::uint32_t>((static_cast<std::uint32_t>(std::max(bottom, 0)) + 1 + ph - 1) / ph * ph, 2048u); };
+    std::uint32_t have = rows(std::min(static_cast<int>(b.s.scay1), static_cast<int>(std::ceil(b.maxy))));
+    for (const auto &t : g_targets)
+        if (t->bp == s.fbp && t->bw == s.fbw && t->psm == cls) have = std::max(have, t->h);
+    return rows(bottom_new) > have;
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     if (!g_ready && !ensure()) return;
     const bool fast = ps2::gs::g_fast_gif > 0;
@@ -5346,7 +5367,11 @@ void draw(const State &st, const Vertex *v, int count) {
             else if (!atl) g_batch_serial = g_setup_serial;  // equal: the batch holds this Setup (a no-op for the old path, which never reads it)
         }
     }
+    // PS2_TEX_ATLAS: where the old path ends a batch because the texture changes, a target that would have to grow for this draw has its depth buffer
+    // made again by the growth (find_target drops and remakes it): the earlier draws' Z is gone for this one. A joined batch would keep it, so it ends here.
+    if (b.open && atl && g_atlas_last && g_atlas_last != atl_slot && atlas_would_grow(b, g_setup, st, v, count)) g_brk_next = kBrkOther, flush();
     if (!b.open) {
+        g_atlas_last = nullptr;
         b.open = true;
         g_batch_serial = atl ? 0u : g_setup_serial;  // 0: no Setup serial matches (an atlas batch holds a Setup g_setup never was)
         b.s = gsu;
@@ -5355,6 +5380,7 @@ void draw(const State &st, const Vertex *v, int count) {
         b.minx = b.miny = 1e9f;
         b.maxx = b.maxy = -1e9f;
     }
+    g_atlas_last = atl ? atl_slot : nullptr;
     const Setup &s = b.s;
     const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
     ++g_count.prims;
